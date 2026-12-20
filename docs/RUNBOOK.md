@@ -1,0 +1,174 @@
+# WSL Resource Monitor: step-by-step runbook
+
+Use this guide as a human operator or give it to an AI agent working in your WSL terminal. It covers version **0.3.0**. The examples use the default installation path; replace it with the path printed by the installer if you chose a custom prefix.
+
+The monitor observes Linux processes visible inside the current WSL distribution. It can place **new commands** under CPU, memory, swap, task and time limits. Existing processes are observation-only. Windows applications, remote inference and automatic intervention against unknown software are outside its control. GPU readings are shared device telemetry; there is no per-agent GPU accounting or GPU/VRAM quota.
+
+## 1. Obtain and verify the release
+
+Open the [repository](https://github.com/TingAnWang/wsl-resource-monitor) while signed in with an account that has access. If the repository is private, its owner must grant access or share the three release files directly. GitHub CLI is optional.
+
+Download these files into a fresh directory under your WSL Linux home:
+
+- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.3.0/wsl-resource-0.3.0.tar.gz?raw=true)
+- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.3.0/wsl-resource-0.3.0.tar.gz.sha256?raw=true)
+- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.3.0/wsl-resource-0.3.0.manifest.sha256?raw=true)
+
+In Windows PowerShell, run `wsl.exe --list --verbose` and confirm your distribution uses version 2. In its Linux terminal, run `python3 --version`; installation requires Python 3.12 or newer. The tested baseline is Ubuntu 24.04, Python 3.12 and systemd 255 on WSL 2. Other machines still need their own preflight.
+
+**Upgrading from 0.2.0?** Follow [upgrade from 0.2.0](INSTALL_WSL.md#upgrade-from-020), including verification and old-version removal, instead of the fresh-install commands below. Keep existing state settings. After the upgrade, resume at **step 2** of this runbook. Do not install over an ownership conflict.
+
+For a fresh installation, run each command below in order from the directory containing the downloads. Stop if verification or installation fails.
+
+```sh
+sha256sum -c wsl-resource-0.3.0.tar.gz.sha256
+tar -xzf wsl-resource-0.3.0.tar.gz
+cd wsl-resource-0.3.0
+sha256sum -c MANIFEST.sha256
+python3 install.py
+"$HOME/.local/bin/wsl-resource" --version
+```
+
+Expected: checksum checks say `OK`, installation prints its executable path, and the version is `0.3.0`. Checksums detect changed bytes; obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
+
+## 2. Check capabilities and the record directory
+
+```sh
+"$HOME/.local/bin/wsl-resource" doctor
+"$HOME/.local/bin/wsl-resource" doctor --json
+```
+
+Read the feature results separately. Exit 0 means controlled-job prerequisites passed; exit 1 means at least one failed. Process monitoring can still work when controlled jobs cannot. `doctor` changes no system settings and launches no workload. Its JSON includes feature-specific `next_steps`.
+
+Use the same Linux user and state selection in every terminal. New installations normally use `~/.local/state/wsl-resource` (or the corresponding XDG location). A sole legacy store is reused. If `WSL_RESOURCE_STATE_DIR` or `DELTA_RESOURCE_STATE_DIR` is already set, preserve that choice; conflicting settings or two default stores need an explicit selection. See [state selection](INSTALL_WSL.md#choose-a-record-directory). Changing the path can hide existing records from view without deleting them.
+
+## 3. Inspect usage without Orca
+
+```sh
+"$HOME/.local/bin/wsl-resource" processes status --sort memory --limit 10
+"$HOME/.local/bin/wsl-resource" processes monitor --interval 2 --duration 10 --sort cpu --limit 10
+```
+
+The first command shows process names, memory and threads. The second compares samples to show CPU and storage-I/O rates. The first rate sample is a baseline; `?` or JSON `null` means unknown. The duration bounds repeated sampling, with collection overhead possible. These commands do not change process limits.
+
+By default, only your Linux user's visible processes are included. For other readable processes, explicitly add `--scope all-readable`. Permission gaps and collection caps can omit processes, so check coverage before interpreting an empty list. To investigate an unexplained rise, compare CPU, memory, read and write sorting over several samples. A busy unknown process remains observe-only; this tool cannot automatically throttle or stop it.
+
+Use `--agents-only` to filter the text table to recognized candidates. Built-in names and [custom rules](PROCESSES.md#label-agent-candidates) are hints, not proof of an agent, model or session. `--json` returns the full bounded snapshot; text filters and sorting do not restrict JSON output.
+
+## 4. Open the interactive dashboard
+
+In a terminal you can leave running:
+
+```sh
+"$HOME/.local/bin/wsl-resource" dashboard --discovery process --interval 2
+```
+
+Open the **complete link printed by this server**, including its token. A plain address is insufficient in a new browser tab. Keep the link private. If the port is occupied, rerun with `--port 0` to select a free port.
+
+1. In **Processes**, search by name or PID and sort by CPU, RSS or storage I/O.
+2. Select a process to inspect its history and coverage. Wait for two usable samples before interpreting rates.
+3. Inspect host readings and **Shared GPU**, when available. GPU readings can include activity outside WSL and cannot identify which agent used the device.
+4. Use **Pause view** or the sample slider to inspect a past frame. Sampling continues; browser history is bounded and is not a persistent record.
+5. Switch to **Simulation** to explore CPU throttling, memory/task limits, timeouts and unavailable telemetry. These illustrations do not run workloads or prove enforcement on this machine.
+6. Return to Live to observe actual readings.
+
+The dashboard is read-only. Ctrl-C in its server terminal stops monitoring and leaves agents and controlled jobs running. Closing the browser alone does not stop the server. For automatic inclusion of available Orca trees, omit `--discovery process`. See [dashboard details](DASHBOARD.md).
+
+## 5. Verify one small controlled job
+
+Proceed only after `doctor` reports controlled jobs ready. This optional smoke command sleeps for one second under explicit small limits; it does not stress the laptop or test every failure mode.
+
+```sh
+"$HOME/.local/bin/wsl-resource" run --profile review --name first-check \
+  --session-id first-check --assignment-id setup-check \
+  --cpu-percent 25 --memory-mib 64 --swap-mib 0 --tasks 8 --wall-seconds 8 \
+  --batch -- /usr/bin/sleep 1
+"$HOME/.local/bin/wsl-resource" status --json
+"$HOME/.local/bin/wsl-resource" sessions report declared:first-check
+```
+
+Expected: the command succeeds, prints a generated job ID on stderr, and appears with a successful receipt and verified budgets. CPU percent is relative to **one logical CPU**; memory includes cgroup-charged cache and tasks include threads. A short sampled CPU rate can exceed its nominal quota.
+
+All controlled jobs of this Linux UID also share one aggregate budget, even when their record directories differ. This example leaves the default aggregate settings unchanged. If another job has a different active aggregate budget, launch is refused; inspect it instead of changing or stopping someone else's work. Limits are ceilings, not resource reservations. See [monitoring semantics](MONITOR.md).
+
+## 6. Start your actual work under a budget
+
+Choose limits suitable for the workload. The default `agent` profile allows 200% CPU, 2 GiB memory, zero swap, 256 tasks and 7,200 seconds. To start a new shell whose ordinary child commands share those limits:
+
+```sh
+"$HOME/.local/bin/wsl-resource" run --profile agent --name review-work \
+  --session-id review-work --agent shell --assignment-id review-1 \
+  -- /bin/bash --noprofile --norc
+```
+
+Run your usual Linux commands inside that shell; use `exit` when finished. To start an agent directly, replace the command after `--` with its installed Linux CLI and arguments. This starts a new process; it cannot adopt an already-running agent. All wrapper options go before `--`. Use `run --help` for overrides.
+
+The wrapper defaults to cooperative GPU hiding. A workload needing GPU visibility can use `--gpu inherit` before `--`; neither setting enforces a GPU quota. Session `--model` and `--effort` fields are labels only and do not configure or verify the agent's actual model. A new nested `wsl-resource run` creates another job budget; ordinary children of the original command share its existing one.
+
+## 7. Observe, stop and read the outcome
+
+From a second terminal with the same user and state settings:
+
+```sh
+"$HOME/.local/bin/wsl-resource" status --json
+"$HOME/.local/bin/wsl-resource" monitor --interval 2 --duration 10
+"$HOME/.local/bin/wsl-resource" sessions report declared:review-work
+```
+
+To stop a job you intend to terminate, replace `JOB_ID` below with its full generated ID from `status`. A PID, process label or session key is not a job ID.
+
+```sh
+"$HOME/.local/bin/wsl-resource" stop JOB_ID
+"$HOME/.local/bin/wsl-resource" status --json
+```
+
+Wait for the original `run` launcher to finish, or confirm that `status --json` contains a consistent completed receipt for this exact job ID. A successful stop can precede report creation. Then read the report:
+
+```sh
+"$HOME/.local/bin/wsl-resource" report JOB_ID
+```
+
+If no receipt arrives, preserve the diagnostics and inspect the original launcher and manager. Do not repeat `stop` just to produce a report.
+
+`stop` verifies ownership and the current service identity. Refusal or unverified cleanup is a problem to inspect, not permission to kill the recorded PID. A normal completed job needs no stop command. Its files include `manifest.json`, `events.jsonl`, `receipt.json` and `REPORT.md` in the selected private store.
+
+Check the recorded outcome, systemd result, payload exit and cleanup evidence together. Typical wrapper exits are 124 for timeout, 137 for recorded OOM and 143 for an accepted stop. An exit number alone does not establish the cause. Saved counters can precede exit and sampled peaks need not capture the lifetime peak. See [records and recovery](RECORDS.md).
+
+## 8. Optional Orca session recording
+
+Skip this step if you do not use Orca. With the trusted local Orca IDE CLI available:
+
+```sh
+"$HOME/.local/bin/wsl-resource" sessions status
+"$HOME/.local/bin/wsl-resource" sessions monitor --interval 2 --duration 10 --record
+"$HOME/.local/bin/wsl-resource" sessions report
+```
+
+The default CLI candidate is `~/.orca/cli/bin/orca`. If necessary, pass its full trusted path with `--orca-cli` on status/monitor; avoid the unrelated `/usr/bin/orca` screen reader. Recording saves observations without controlling existing agents. Process discovery has no automatic persistent history. Controlled jobs save their records independently of this option. Do not sum overlapping process, Orca-tree and job measurements. See [sessions](SESSIONS.md).
+
+## 9. Troubleshoot and finish
+
+| Symptom | Next step |
+| --- | --- |
+| `wsl-resource` is not found | Use the full installed path shown above or the custom path printed by the installer. No PATH edit is required. |
+| Controls unavailable | Read `doctor --json` and [WSL prerequisites](INSTALL_WSL.md#when-controlled-jobs-are-blocked). Monitoring may remain available. |
+| Dashboard authentication fails | Reopen the full link from the currently running server; a restart creates a new token. |
+| CPU rate or process is missing | Wait for two samples; inspect scope, identity and coverage. Unknown is not zero. |
+| NVIDIA readings unavailable | Read the feature diagnostics. CPU/RAM/process monitoring can continue without GPU support. |
+| Expected history is absent | Check the Linux user and state settings; do not delete, merge or move stores to resolve ambiguity. |
+| Launch reports an active shared-budget conflict | Inspect current jobs and coordinate their completion or use their agreed settings; do not alter a running sibling's limits. |
+| Stop or final status is unverified | Preserve diagnostics and records, inspect manager connectivity and identity; do not claim cleanup succeeded. |
+
+Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop your controlled jobs separately. To remove the program, use `python3 install.py --uninstall` from the extracted release, repeating any custom `--prefix`. Removal preserves records. WSL restart, boot configuration and system-wide changes require separate coordination: `wsl.exe --shutdown` stops all running distributions.
+
+## Checklist for an AI operator
+
+1. Confirm the intended WSL distribution, Linux user, installed path and existing state selection. Read this runbook and `doctor --json` before proposing controls.
+2. Start with read-only, finite-duration observations. Report coverage and missing values; keep dashboard tokens, raw records and identifying diagnostics private.
+3. Distinguish observation from enforcement. Only a newly wrapped, verified owned job is controlled. An agent-name match is not ownership.
+4. Before starting work, use the authorized command and suitable explicit limits. Do not launch a paid model, repeated stress test, installer or WSL restart merely to demonstrate monitoring.
+5. Record generated job IDs and use exact IDs for reports or authorized stops. Session/model labels do not confer stop authority or configure the provider.
+6. When a command fails, report the diagnostic and unknowns. Do not bypass preflight, silently raise budgets, select another record store, or substitute PID killing.
+7. At completion, check receipts and cleanup; report measured usage with its scope and gaps. Leave unrelated work alone and avoid rerunning accepted checks without a new reason.
+
+For the already completed low-limit checks and their scope, see [validation](VALIDATION.md). This runbook and validation summary are maintained in the repository alongside the unchanged 0.3.0 download; that archive contains the installation and individual feature guides.

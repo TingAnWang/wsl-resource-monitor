@@ -11,6 +11,14 @@ Find out which Linux processes are using CPU, memory and storage I/O in WSL 2. O
 
 **Version 0.3.0** adds process discovery without Orca, candidate agent labels and the `wsl-resource` command. If you used Delta Resource 0.2.0, follow the [upgrade steps](docs/INSTALL_WSL.md#upgrade-from-020) to keep your history available.
 
+## Start here
+
+Use the [step-by-step runbook](docs/RUNBOOK.md) for installation, preflight, process and GPU observation, the dashboard, a small controlled job, reports, troubleshooting and an AI-operator checklist. Orca and GitHub CLI are optional.
+
+The [validation summary](docs/VALIDATION.md) records 313 passing tests with 14 optional live skips, plus the independently accepted five-case low-limit pass: 17.02 seconds elapsed across six jobs, 3.795773 recorded job CPU-seconds, and a 64 MiB maximum single-job kernel memory peak. Another physical WSL machine remains untested. These are local results, not GitHub Actions results.
+
+The runbook and validation summary are repository documentation added after the frozen 0.3.0 archive. The archive and its checksum are unchanged and include the installation and individual feature guides. This repository currently requires access permission; its owner can grant access or share the release files directly.
+
 ## Install offline
 
 Use Python 3.12 or newer in your WSL distribution. Copy the archive and checksum to a fresh directory on the Linux filesystem. Run the following commands there as your normal user, stopping if a check fails.
