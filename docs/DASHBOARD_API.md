@@ -1,8 +1,10 @@
 # Local dashboard API
 
-Run `bin/wsl-resource dashboard` from the project directory. The defaults are `--port 8765 --interval 2 --discovery auto --process-scope user`. Port `0` asks the OS for a free port. The interval uses the monitor's finite range of 0.1 to 31,536,000 seconds.
+Run `bin/wsl-resource dashboard` from the project directory. The defaults are `--port 8765 --interval 2 --session-interval 6 --discovery auto --process-scope user`. Port `0` asks the OS for a free port. Both interval options accept finite values from 0.1 to 31,536,000 seconds.
 
-`--discovery auto` samples individual Linux processes and queries Orca when a trusted CLI is available. An absent optional Orca CLI alone is not a coverage failure. `--discovery process` never queries Orca; `--discovery orca` retains only the existing Orca discovery. All modes retain host and controlled-job monitoring. Supply `--orca-cli PATH` to select a trusted local Orca **IDE** executable; a bare program name is rejected. Explicitly selecting an unavailable executable produces a warning. `--process-scope all-readable` includes other readable Linux users; the default samples your user. `--agent-rules PATH` loads exact recognition rules once at startup and is valid only with auto or process discovery. Invalid rules refuse startup. See [process discovery](PROCESSES.md).
+`--discovery auto` samples individual Linux processes and queries Orca when a trusted CLI is available. If the optional CLI is absent, `session_sampling.status` reports `unavailable` and the other sources can remain healthy. `--discovery process` disables Orca. `--discovery orca` disables individual process discovery. All modes retain host and controlled-job monitoring.
+
+Use `--orca-cli PATH` to select a trusted local Orca **IDE** executable. A bare program name is rejected. Explicitly selecting an unavailable executable produces a warning. `--process-scope all-readable` includes other readable Linux users. The default samples your user. `--agent-rules PATH` loads exact recognition rules once at startup and is valid only with auto or process discovery. Invalid rules refuse startup. See [process discovery](PROCESSES.md).
 
 Open the complete link printed at startup. Each launch chooses a new random 32-byte bearer secret. The link has the form `http://127.0.0.1:PORT/#token=SECRET`. Keep it private, including terminal scrollback. This credential authorizes local monitoring **and real test actions**. The browser removes the fragment and uses tab session storage. An API client must send the secret in the `Authorization` header. A restart requires the new link.
 
@@ -81,18 +83,35 @@ Check each selected case and cleanup together. Failure, inconclusive evidence or
 
 ## Reading a frame
 
-`schema` remains `delta-resource/dashboard-v1` for compatibility. A frame contains `sequence`, `timestamp_utc`, `interval_seconds`, `sampling`, `host`, `aggregate`, `jobs`, `sessions` and `events`. Version 0.3 adds `processes` and `process_discovery`; clients accept their absence in older frames. Sequence 0 has no timestamp, no measurements and a null age. Polling clients can use `sequence` to avoid adding duplicate chart points. Always recheck `sampling` even when the sequence has not changed. The scope and metric fields are described below; clients must tolerate null values and empty collections.
+`schema` remains `delta-resource/dashboard-v1`. The top-level fields include `sequence`, `timestamp_utc`, `interval_seconds`, `sampling`, `host`, `aggregate`, `jobs`, `sessions` and `events`. Version 0.3 added `processes` and `process_discovery`. Version 0.6 adds [`session_sampling`](#orca-source-metadata). Clients should accept older frames missing those additions, null values and empty collections. Global sequence 0 has no published frame timestamp or age. An Orca attempt can already have its own timestamp and status.
 
-One foreground loop calls `cli.snapshot` for the host, shared slice and jobs, then the enabled Orca and generic process probes. HTTP handlers read the most recent published frame without waiting for probes. The target interval is measured between starts. Slow probes run serially and can delay the next start. Host, cgroup and process measurements have separate sampling windows. The frame timestamp is UTC at the start of collection. The server computes age from that same start using a monotonic clock, including collection time.
+One foreground loop checks whether Orca is due, then samples the host, shared slice, jobs and enabled individual processes each base cycle. HTTP handlers read the latest published data without waiting for probes. The target interval is measured between starts. Probes run serially and can delay the next start. Host, cgroup and process measurements have separate sampling windows. The frame timestamp is UTC at the start of collection. The server computes age from that same start using a monotonic clock, including collection time.
 
 | `sampling.status` | Interpretation |
 | --- | --- |
 | `waiting` | No frame is ready yet. |
 | `ok` | Probes returned without a detected coverage problem. Check each numeric field for null, including CPU baselines and unsupported metrics. |
-| `partial` | Read `warnings` and row `coverage`. One source may be missing, truncated or delayed. A failed source has empty rows and loses its baseline. |
-| `error` | Every enabled source failed, or there is no fresh frame after the larger of five seconds and two target intervals. Treat any retained data as stale. Complete failure preserves the previous sequence, timestamp and age origin. A stalled first sample can also produce this status. |
+| `partial` | Read `warnings` and row `coverage`. One source may be missing, truncated or delayed. Inspect the Orca status separately. |
+| `error` | No source supplied a fresh usable sample, or no fresh frame arrived after the larger of five seconds and two base intervals. Treat retained data as stale. Complete failure preserves the global sequence, timestamp and age origin. A stalled first sample can also produce this status. |
 
 A fresh frame increments `sequence` once. Warnings and coverage use fixed descriptions. Raw probe output, arguments, environments, transcripts, diagnostics, process members, cgroup paths, task text and provider declarations are excluded. Keep credentials and private material out of public job names and identifiers. The local evidence store is user-editable and consistency checks cannot authenticate its contents.
+
+## Orca source metadata
+
+Read both `sampling` and top-level `session_sampling` on every GET, even when the global sequence is unchanged. The latter describes the latest Orca attempt, including failures. When due, the sampler checks the CLI and collects available agent and terminal metadata and the associated Linux process trees together. Between attempts, frames reuse that source's rows, status and warnings. GET requests do not trigger probes.
+
+| `session_sampling` field | Meaning |
+| --- | --- |
+| `sequence` | Starts at 0. Increments once per Orca attempt including failure. Cached frames leave it unchanged. |
+| `timestamp_utc` | UTC start time of that attempt, or null before the first attempt. |
+| `interval_seconds` | Effective target in seconds, `max(--interval, --session-interval)`. The default is 6. The first base cycle at or after the target can run the next observation. |
+| `age_seconds` | Elapsed time since the start of that attempt, computed at read time using the server's monotonic clock. Null before the first attempt. |
+| `status` | `waiting` before an enabled source's first result, `disabled` for process-only discovery, `ok` or `partial` for an observation, `unavailable` for missing source or insufficient metadata, `error` for a failed probe. |
+| `warnings` | Safe descriptions for the current source attempt. Check them even when the overall frame is healthy. |
+
+For example, with two-second frames and a six-second Orca target, the first three frames can all carry Orca sequence 1. Use the source timestamp for the session chart and add at most one point for that sequence. The host can continue updating during an Orca outage. Conversely, cached sessions alone cannot advance a failed global frame. An explicit failed Orca attempt still updates the source metadata and breaks its trend even if the global sequence stays fixed. A missing optional CLI in `auto` can leave the global frame healthy while Orca reports `unavailable`.
+
+Use only `ok` or `partial` attempts with valid row identity and available metrics for session trends. Start a new segment after failed or unavailable observations, missing measurements or an identity change. Session CPU uses actual elapsed observation time and comparable verified tree membership. Do not substitute the base interval for elapsed time. When reading a pre-0.6 frame without `session_sampling`, use the original frame timestamp and sequence for the session rows.
 
 ## Scope and units
 
@@ -116,7 +135,7 @@ Cumulative CPU usage and throttling time are seconds. `throttled_periods` and `o
 
 ## Shared GPU devices
 
-`host.gpu.devices` belongs to the same sampled frame as the other host readings. Its rows remain available when the session and job lists are empty. These readings can include work outside WSL. Neither job nor session metrics acquire GPU charges. The dashboard never exports raw GPU UUIDs, compute-process rows or driver diagnostics.
+`host.gpu.devices` belongs to the same sampled frame as the other host readings. Its rows remain available when the session and job lists are empty. These readings can include work outside WSL. Neither job nor session metrics acquire GPU charges. The dashboard skips the NVIDIA compute-process query and never exports raw GPU UUIDs, compute-process rows or driver diagnostics.
 
 | Device field | Meaning |
 | --- | --- |
@@ -134,6 +153,6 @@ An unsupported optional sensor may be null in an otherwise `ok` frame, including
 
 ## Retention and events
 
-The server retains the latest frame, bounded probe baselines and up to 96 events in memory. The browser holds up to 180 frames. At most 64 jobs are projected, prioritizing running and stopping jobs and then recent history. Host output is capped at 16 GPU rows. Session discovery already limits observations to 64 rows and 1,024 total members. Duplicate session keys are omitted. Truncation is reported. The existing job probe still scans its store before projection, so a large history or a held record lock can delay a frame.
+The server retains the latest frame, the last Orca result, bounded probe baselines and up to 96 events in memory. The browser holds up to 180 frames, including while live chart drawing is deferred. Cached sessions do not generate new observation events. At most 64 jobs are projected, prioritizing running and stopping jobs and then recent history. Host output is capped at 16 GPU rows. Session discovery already limits observations to 64 rows and 1,024 total members. Duplicate session keys are omitted. Truncation is reported. The existing job probe still scans its store before projection, so a large history or a held record lock can delay a frame.
 
 Events are ordered oldest first. IDs are unique within a server run. UTC timestamps identify the observing frame. Job and Orca-session status changes, first sightings after startup and session instance changes describe what the probes saw. Individual process changes do not generate controller events. A disappearance cannot prove an exit. Positive changes in throttled periods or OOM kills require two consecutive live readings with the same boot, cgroup path and device/inode identity, and increasing sample time. Initial totals, resets and final receipts create no counter deltas. A job and its parent slice may both report an increase. This bounded history can miss short-lived activity.

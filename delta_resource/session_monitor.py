@@ -542,8 +542,18 @@ def _boot(proc):
         return None
 
 
-def probe_sessions(previous=None, *, orca_cli=None, proc_root="/proc"):
-    """Take a bounded local snapshot. No process metadata can authorize intervention."""
+def probe_sessions(previous=None, *, orca_cli=None, proc_root="/proc", optional=False):
+    """Take a bounded local observation. Optional discovery returns None without a usable CLI."""
+    # Resolve afresh for each pair. A missing optional client should cost no
+    # procfs work, while explicit session commands still receive a typed gap.
+    try:
+        executable = _executable(orca_cli)
+        if optional and not os.access(executable, os.X_OK):
+            return None
+    except (OSError, RuntimeError, TypeError, ValueError, OverflowError):
+        if optional:
+            return None
+        executable = None
     proc, warnings = Path(proc_root), []
     boot = _boot(proc)
     coverage = {"partial": False, "truncated": False, "metadata_complete": True,
@@ -551,8 +561,11 @@ def probe_sessions(previous=None, *, orca_cli=None, proc_root="/proc"):
                 "clock_ticks_per_second": os.sysconf("SC_CLK_TCK")}
     sources, runtimes = {}, []
     for kind in ("agent", "terminal"):
+        if executable is None:
+            warnings.append(f"{kind} metadata unavailable or invalid")
+            continue
         try:
-            rows, complete, truncated, runtime = _metadata(_executable(orca_cli), kind)
+            rows, complete, truncated, runtime = _metadata(executable, kind)
             sources[kind] = rows
             runtimes.append(runtime)
             coverage["truncated"] |= truncated

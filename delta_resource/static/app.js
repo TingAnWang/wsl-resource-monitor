@@ -42,6 +42,12 @@
     return prefix + [d.getHours(), d.getMinutes(), d.getSeconds()].map(pad).join(":");
   }
 
+  function sampleTime(frame) {
+    if (!frame) return dash;
+    frame.localTime ??= time(frame.timestamp, true);
+    return frame.localTime;
+  }
+
   function node(tag, className, text) {
     const item = document.createElement(tag);
     if (className) item.className = className;
@@ -79,7 +85,7 @@
     return {
       key: (job ? "job/" : "session/") + row.id, job, active, archived, inconsistent,
       id: row.id, name: row.name || row.id, session: job ? row.session_id : null,
-      instance: job ? null : row.instance_key, source,
+      instance: !job && validText(row.instance_key) && row.instance_key.trim() ? row.instance_key : null, source,
       state: inconsistent ? "inconsistent" : words(job ? row.outcome || row.status : row.mapping_status),
       metrics: (active || archived) && row.metrics || {},
       limits: source && row.limits || {},
@@ -150,17 +156,43 @@
     });
   }
 
-  function frameFor(data) {
-    const rows = [];
-    for (const job of [false, true]) {
-      for (const row of list(job ? data.jobs : data.sessions)) {
-        if (validText(row?.id)) rows.push(workload(row, job));
-      }
+  function workloads(items, job) {
+    return list(items).filter(row => validText(row?.id)).map(row => workload(row, job));
+  }
+
+  // One Orca attempt can span several host samples. Share its normalized
+  // rows, but snapshot the reported age separately for the paused inspector.
+  function sessionSample(data, previous, now, globalStamp) {
+    const info = data.session_sampling;
+    if (info === undefined) return null; // Older dashboard-v1 servers.
+    const { sequence, timestamp_utc: timestamp, interval_seconds: interval, age_seconds: age } = info || {};
+    const stamp = previous && previous.timestamp === timestamp ? previous.stamp :
+      validText(timestamp) ? Date.parse(timestamp) : NaN;
+    const attempted = Number.isSafeInteger(sequence) && sequence > 0 && Number.isFinite(stamp);
+    const status = ["waiting", "disabled"].includes(info?.status) ||
+      (attempted && ["ok", "partial", "unavailable", "error"].includes(info?.status)) ? info.status : "error";
+    const usable = status === "ok" || status === "partial";
+    const same = attempted && previous?.sequence === sequence && previous.timestamp === timestamp;
+    let sampleAt = known(age) ? now - age * 1000 : null;
+    if (same && previous.sampleAt !== null) {
+      sampleAt = sampleAt === null ? previous.sampleAt : Math.min(sampleAt, previous.sampleAt);
     }
+    const cached = attempted && (stamp < globalStamp || (usable && data.sampling.status === "error") ||
+      (same && (previous.cached || data.sequence !== live.sequence)));
+    return {
+      sequence, timestamp, stamp, interval, status, usable, cached, sampleAt,
+      age: sampleAt === null ? null : (now - sampleAt) / 1000,
+      warnings: list(info?.warnings).filter(validText),
+      rows: !usable ? [] : same && previous.usable ? previous.rows : workloads(data.sessions, false)
+    };
+  }
+
+  function frameFor(data, session, stamp) {
+    const rows = (session?.rows || workloads(data.sessions, false)).concat(workloads(data.jobs, true));
     rows.sort((a, b) => Number(b.active) - Number(a.active));
     return {
-      sequence: data.sequence, timestamp: data.timestamp_utc, interval: data.interval_seconds,
-      gapAfter: data.sampling.status === "error",
+      sequence: data.sequence, timestamp: data.timestamp_utc, stamp, interval: data.interval_seconds,
+      gapAfter: data.sampling.status === "error", session,
       host: hostSample(data.host || {}), devices: gpuDevices(data), aggregate: data.aggregate,
       events: list(data.events).filter(e => e?.message),
       warnings: list(data.sampling.warnings).filter(validText),
@@ -169,11 +201,11 @@
   }
 
   const live = {
-    frames: [], paused: null, sequences: [], filter: "all", selected: null,
+    frames: [], paused: null, sequences: [], filter: "all", selected: null, inspectedKey: null,
     process: { selected: null, page: 0, sort: "cpu_percent_one_core", descending: true, query: "", agentsOnly: false },
     gpuRef: null, gpuPinned: false,
     sequence: -1, interval: 2, state: "connecting", sampleAt: null, received: null,
-    warnings: []
+    warnings: [], session: null
   };
   let simulating = false;
 
@@ -192,7 +224,28 @@
     unknown: ["Age unknown", "Sample freshness is unknown."]
   };
 
+  function sessionHealth() {
+    const source = live.paused ? live.paused.session : live.session;
+    const note = $("sessionSampling");
+    note.hidden = !source;
+    if (!source) return;
+    const age = live.paused || source.sampleAt === null ? source.age : (performance.now() - source.sampleAt) / 1000;
+    const stale = source.usable && known(age) && age > Math.max(5, 2 * source.interval);
+    const parts = ["Orca · " + source.status];
+    if (source.cached) parts.push("cached");
+    if (stale) parts.push("stale");
+    if (!["waiting", "disabled"].includes(source.status)) {
+      parts.push(time(source.timestamp), (live.paused ? "age at read " : "age ") +
+        (known(age) ? Math.floor(age) + " s" : "unknown"));
+      if (known(source.interval) && source.interval > 0) parts.push(seconds(source.interval) + " target");
+    }
+    note.dataset.warning = String(stale || ["partial", "error", "unavailable"].includes(source.status));
+    setText(note, parts.concat(source.warnings).join(" · "));
+  }
+
   function health() {
+    if (document.hidden) return;
+    if (!simulating) sessionHealth();
     const now = performance.now();
     const age = live.sampleAt === null ? null : (now - live.sampleAt) / 1000;
     let state = live.state;
@@ -236,7 +289,11 @@
       live.gpuRef = null;
       live.gpuPinned = false;
       live.sampleAt = null;
+      live.session = null;
     }
+    const previousSession = live.session;
+    const stamp = changed || !live.frames.length ? Date.parse(data.timestamp_utc) : live.frames.at(-1).stamp;
+    live.session = sessionSample(data, previousSession, now, stamp);
     live.sequence = data.sequence;
     live.state = data.sampling.status;
     if (known(data.interval_seconds) && data.interval_seconds > 0) live.interval = data.interval_seconds;
@@ -247,6 +304,10 @@
     const latest = live.frames.at(-1);
     const duplicate = latest?.sequence === data.sequence;
     if (duplicate && live.state === "error") latest.gapAfter = true;
+    // An unsuccessful source attempt can be published over the last good
+    // global frame. Preserve that frame for inspection, and split its trend.
+    if (duplicate && live.session && !live.session.usable) latest.sessionGapAfter = true;
+    if (duplicate && !live.paused && previousSession?.usable !== live.session?.usable) updateWorkloads();
     if (live.state === "waiting" || (live.state === "error" && !data.timestamp_utc)) {
       if (!simulating && !live.paused && !live.frames.length) renderLive();
       return;
@@ -254,7 +315,7 @@
     if (changed || live.sampleAt === null) live.sampleAt = known(age) ? now - age * 1000 : null;
     else if (known(age)) live.sampleAt = Math.min(live.sampleAt, now - age * 1000);
     if (duplicate) return;
-    live.frames.push(frameFor(data));
+    live.frames.push(frameFor(data, live.session, stamp));
     // A paused sample occupies one of the same 180 slots. Only its sequence
     // numbers and cursor are retained for the slider, never a second history.
     if (live.frames.length > capacity) live.frames.splice(live.frames[0] === live.paused ? 1 : 0, 1);
@@ -375,20 +436,24 @@
         (symbol === "ram" ? "Available " : "Free ") + bytes(free));
   }
 
+  function gpuCard(device) {
+    const gpu = device?.metrics || {};
+    const util = gpu.utilization_percent;
+    return gauge("gpu", "Shared GPU" + (known(gpu.index) ? " " + gpu.index : ""),
+      percent(util), device ? "VRAM " + vram(gpu.memory_used_bytes) + " / " + vram(gpu.memory_total_bytes) : "Unavailable",
+      known(util) ? util / 100 : null, gpu.name || "Device use only · No GPU quota");
+  }
+
   function renderOverview(frame, device) {
     const host = frame?.host || hostSample({});
     const cpu = host.metrics.cpu;
     const cpus = host.capacity.cpu;
-    const gpu = device?.metrics || {};
-    const util = gpu.utilization_percent;
     const cards = [
       gauge("cpu", "CPU", percent(cpu), "All cores", known(cpu) ? cpu / 100 : null,
         known(cpus) ? number(cpus) + (cpus === 1 ? " logical CPU" : " logical CPUs") : "Logical CPU count unknown"),
       memoryCard("ram", "RAM", host, host.available),
       memoryCard("swap", "Swap", host, host.free),
-      gauge("gpu", "Shared GPU" + (known(gpu.index) ? " " + gpu.index : ""),
-        percent(util), device ? "VRAM " + vram(gpu.memory_used_bytes) + " / " + vram(gpu.memory_total_bytes) : "Unavailable",
-        known(util) ? util / 100 : null, gpu.name || "Device use only · No GPU quota")
+      gpuCard(device)
     ];
     $("host").replaceChildren(...cards);
     const slice = frame?.aggregate;
@@ -415,7 +480,8 @@
   function renderOverall(frames, index) {
     const frame = frames[index];
     const note = $("overallNote");
-    $("overallTime").textContent = frame ? (live.paused ? "Paused · " : "Sample · ") + time(frame.timestamp, true) : "";
+    $("overallTime").textContent = frame ? (live.paused ? "Paused · " : "Sample · ") + sampleTime(frame) : "";
+    if ($("overallDetails").hidden) return;
     $("overallData").hidden = !frame;
     if (!frame) {
       note.textContent = "Waiting for the first WSL sample.";
@@ -423,9 +489,7 @@
       for (const id of ["overallCpuChart", "overallRamChart", "overallSwapChart"]) $(id).replaceChildren();
       return;
     }
-    const points = frames.map((sample, i) => ({
-      row: sample.host, gap: gapBefore(frames, i), label: time(sample.timestamp)
-    }));
+    const points = series(frames, sample => sample.host);
     const { capacity, metrics, available, free } = frame.host;
     const changed = [];
     function plot(id, field, label, subtitle) {
@@ -496,15 +560,14 @@
   function renderGpu(frames, index, device) {
     const frame = frames[index];
     const gpu = device?.metrics || {};
-    $("gpuTime").textContent = frame ? (live.paused ? "Paused · " : "Sample · ") + time(frame.timestamp, true) : "";
+    $("gpuTime").textContent = frame ? (live.paused ? "Paused · " : "Sample · ") + sampleTime(frame) : "";
+    if ($("gpuDetails").hidden) return;
     $("gpuBusy").textContent = percent(gpu.memory_utilization_percent);
     $("gpuTemp").textContent = known(gpu.temperature_celsius) ? number(gpu.temperature_celsius) + " °C" : dash;
     $("gpuPower").textContent = watts(gpu.power_draw_watts);
     $("gpuPowerLimit").textContent = watts(gpu.power_limit_watts);
-    const points = !live.gpuRef ? [] : frames.map((sample, i) => ({
-      row: i === index ? device : sample.devices.find(d => d.identified && d.ref === live.gpuRef),
-      gap: gapBefore(frames, i), label: time(sample.timestamp)
-    }));
+    const points = !live.gpuRef ? [] : series(frames, (sample, i) =>
+      i === index ? device : sample.devices.find(d => d.identified && d.ref === live.gpuRef));
     const hasHistory = points.some(point => point.row);
     let note = "";
     if (!frame) note = "No live GPU sample yet.";
@@ -582,8 +645,32 @@
 
   // Keep row buttons mounted across polls so keyboard focus survives live updates.
   const rowNodes = new Map();
-  function renderRows(visible, selected, message) {
+  function markSelected(tr, selected) {
+    if (!tr) return;
+    pressed(tr.cells[0].firstChild, selected);
+    tr.className = selected ? "selected" : "";
+  }
+
+  function selectWorkload(key, pid) {
+    if (pid) {
+      live.process.selected = { key, pid };
+      live.process.selectedPage = live.process.page;
+      $("locateProcess").hidden = true;
+    } else live.selected = key;
+    updatePanel((frames, index) => {
+      if (key === live.inspectedKey) return;
+      const frame = frames[index];
+      const row = pid ? frame.discovery.rows.get(pid) : frame.rows.get(key);
+      if (row?.key !== key) return;
+      markSelected(rowNodes.get(live.inspectedKey), false);
+      markSelected(rowNodes.get(key), true);
+      renderInspector(frames, index, row);
+    });
+  }
+
+  function renderRows(visible, selected, message, sameFrame) {
     const table = $("rows");
+    const focused = document.activeElement;
     const keys = new Set(visible.map(row => row.key));
     for (const [key, tr] of rowNodes) {
       if (!keys.has(key)) {
@@ -593,20 +680,19 @@
     }
     visible.forEach((row, index) => {
       let tr = rowNodes.get(row.key);
+      const reuse = sameFrame && tr;
       if (!tr) {
         tr = node("tr");
         const button = node("button");
         const { key, pid } = row;
-        tr.addEventListener("click", () => {
-          if (pid) live.process.selected = { key, pid };
-          else live.selected = key;
-          renderLive();
-        });
+        tr.addEventListener("click", () => selectWorkload(key, pid));
         tr.append(node("td"), node("td"), node("td"));
         tr.cells[0].append(button);
         rowNodes.set(key, tr);
       }
       if (table.children[index] !== tr) table.insertBefore(tr, table.children[index] || null);
+      if (!reuse || (tr.className === "selected") !== (row === selected)) markSelected(tr, row === selected);
+      if (reuse) return;
       const button = tr.cells[0].firstChild;
       const title = node("span");
       const scope = row.archived ? "Job record" : row.job ? "Controlled" : "Orca · Observe only";
@@ -621,8 +707,6 @@
         button.replaceChildren(icon(row.job ? "job" : "terminal"), title);
         button.title = row.id;
       }
-      pressed(button, row === selected);
-      tr.className = row === selected ? "selected" : "";
       // A final reading isn't comparable with current interval rates.
       tr.cells[1].textContent = row.archived ? "Past" : percent(row.metrics.cpu_percent_one_core);
       tr.cells[2].textContent = row.archived ? dash : bytes(row.metrics.memory_bytes);
@@ -631,6 +715,8 @@
         tr.cells[2].append(node("small", "", "Write " + rate(row.metrics.write_bytes_per_second)));
       }
     });
+    // Moving a row with insertBefore can detach a focused button.
+    if (focused && document.activeElement !== focused && table.contains(focused)) focused.focus({ preventScroll: true });
     $("table").hidden = !visible.length;
     const empty = $("noRows");
     empty.hidden = Boolean(visible.length);
@@ -639,7 +725,7 @@
   }
 
   const scopes = ["all", "processes", "sessions", "jobs"];
-  function renderTable(frame) {
+  function renderTable(frame, sameFrame = false) {
     const discovery = frame?.discovery;
     const enabled = discovery && discovery.status !== "disabled";
     // The legacy All view combines the two original lists. Keep process
@@ -651,13 +737,15 @@
     for (const id of scopes) pressed($(id), id === live.filter);
     const processes = live.filter === "processes";
     $("processTools").hidden = !processes;
-    $("processPages").hidden = true;
+    if (!processes) $("processPages").hidden = true;
     $("nameColumn").textContent = processes ? "Name / PID" : "Name / status";
     $("memoryColumn").textContent = processes ? "RSS" : "Memory";
     $("table").className = processes ? "processTable" : "";
     $("table").dataset.sort = processes ? live.process.sort : "";
-    const rows = frame ? Array.from(frame.rows.values()) : [];
+    const source = live.paused ? frame.session : live.session;
+    let rows = frame ? Array.from(frame.rows.values()) : [];
     const jobs = rows.filter(r => r.job);
+    if (source && !source.usable) rows = jobs;
     $("allCount").textContent = rows.length;
     $("jobCount").textContent = jobs.length;
     $("sessionCount").textContent = rows.length - jobs.length;
@@ -667,7 +755,7 @@
         "Storage I/O rates can differ from physical disk activity. After a parent waits for a child, " +
         "the parent’s counters may include I/O already shown in the child’s row.";
       const page = processPage(discovery);
-      return renderRows(page.visible, page.selected, page.empty);
+      return renderRows(page.visible, page.selected, page.empty, sameFrame);
     }
     $("scopeNote").textContent = "Session RSS can overlap. Jobs use cgroup charges. Keep these scopes separate." +
       (discovery?.status === "disabled" ? " Process discovery is off." : "");
@@ -678,26 +766,51 @@
     const empty = !frame ? "No live samples loaded yet." : live.filter === "jobs" ?
       "No controlled jobs in this sample. Jobs launched with wsl-resource run appear here." :
       live.filter === "sessions" && discovery?.mode === "process" ? "Orca discovery is off in process mode." :
+      live.filter === "sessions" && source && !source.usable ? "No current Orca readings." :
       live.filter === "sessions" ? "No Orca sessions in this sample. Check the CLI connection if you expected one." :
       "No sessions or jobs in this sample. Workloads appear here when detected.";
-    return renderRows(visible, selected, empty);
+    return renderRows(visible, selected, empty, sameFrame);
   }
 
-  // Omit disconnected samples entirely from a path. A changed session instance,
-  // missing sequence, or unreadable counter must not create a continuous trend.
-  function gapBefore(frames, index) {
-    const frame = frames[index];
-    const prev = frames[index - 1];
-    return !prev || prev.gapAfter || frame.sequence !== prev.sequence + 1 ||
-      Date.parse(frame.timestamp) - Date.parse(prev.timestamp) > frame.interval * 3000;
+  // Share parsed times and lazy labels across plots. Check the actual neighbor
+  // each time because an outage or eviction can change a retained frame's edge.
+  function series(frames, reading) {
+    return frames.map((frame, i) => {
+      const prev = frames[i - 1];
+      const gap = !prev || prev.gapAfter || frame.sequence !== prev.sequence + 1 ||
+        frame.stamp - prev.stamp > frame.interval * 3000;
+      frame.label ??= time(frame.timestamp);
+      return { row: reading(frame, i), gap, label: frame.label };
+    });
+  }
+
+  // Project the global inspection cursor onto distinct Orca attempts. Keep
+  // failures as empty points and carry any intervening outage to the next edge.
+  function sessionHistory(frames, index) {
+    const samples = [];
+    let cursor;
+    frames.forEach((frame, i) => {
+      const source = frame.session;
+      const last = samples.at(-1);
+      if (source && last?.session && source.sequence === last.sequence && source.timestamp === last.timestamp) {
+        if (frame.gapAfter || frame.sessionGapAfter || !source.usable) last.gapAfter = true;
+      } else {
+        if (last && (Boolean(source) !== last.session || (source && source.stamp <= last.stamp))) last.gapAfter = true;
+        const { sequence, timestamp, stamp, interval } = source || frame;
+        samples.push({ sequence, timestamp, stamp, interval, rows: frame.rows, session: Boolean(source),
+          gapAfter: frame.gapAfter || frame.sessionGapAfter });
+      }
+      if (i === index) cursor = samples.length - 1;
+    });
+    return { frames: samples, index: cursor };
   }
 
   function trend(frames, current) {
-    return frames.map((frame, i) => {
+    return series(frames, frame => {
       const row = current.process ? frame.discovery?.rows.get(current.pid) : frame.rows.get(current.key);
       const same = row && row.active && (row.job ||
         (row.instance && row.instance === current.instance) || row === current);
-      return { row: same ? row : null, gap: gapBefore(frames, i), label: time(frame.timestamp) };
+      return same ? row : null;
     });
   }
 
@@ -845,6 +958,8 @@
       if (row.archived) context.push("Last sample and totals");
     } else {
       context.push("Mapping · " + row.state, "Sampled process tree");
+      const source = live.paused ? live.paused.session : live.session;
+      if (source) context.push("Orca " + (source.cached ? "cached · " : "") + time(source.timestamp));
     }
     $("context").textContent = context.join("  /  ");
     if (row.active) {
@@ -896,11 +1011,49 @@
 
   const liveSliders = [$("history"), $("gpuHistory"), $("overallHistory")];
 
-  function renderLive() {
+  function liveWindow() {
     const frames = live.paused ? live.frames.filter(f => f.sequence <= live.sequences.at(-1)) : live.frames;
-    live.sequences = frames.map(f => f.sequence);
     const index = live.paused ? frames.indexOf(live.paused) : frames.length - 1;
+    return { frames, index };
+  }
+
+  let viewDirty = false;
+  function updatePanel(draw) {
+    if (simulating) return;
+    if (document.hidden) {
+      viewDirty = true;
+      return;
+    }
+    const { frames, index } = liveWindow();
+    // A long pause may have evicted part of the slider's original window.
+    // Synchronize every cursor when the time axis itself has changed.
+    if (frames.length !== live.sequences.length) renderLive();
+    else draw(frames, index);
+  }
+
+  function renderInspector(frames, index, row) {
+    live.inspectedKey = row?.key;
+    const history = row?.active && !row.process && !row.job && frames.some(f => f.session) ?
+      sessionHistory(frames, index) : { frames, index };
+    details(row, row?.active ? trend(history.frames, row) : [], history.index, frames);
+  }
+
+  function updateWorkloads() {
+    updatePanel((frames, index) => {
+      const row = renderTable(frames[index], true);
+      if (!row || row.key !== live.inspectedKey) renderInspector(frames, index, row);
+    });
+  }
+
+  function renderLive() {
+    if (document.hidden) {
+      viewDirty = true;
+      return;
+    }
+    const { frames, index } = liveWindow();
+    live.sequences = frames.map(f => f.sequence);
     const frame = frames[index];
+    sessionHealth();
     $("freeze").disabled = !frame;
     $("freeze").replaceChildren(icon(live.paused ? "play" : "pause"), live.paused ? "Resume view" : "Pause view");
     $("overallFreeze").disabled = !frame;
@@ -912,7 +1065,7 @@
     $("inspect").hidden = !live.paused && frames.length < 2;
     $("latest").hidden = !live.paused;
     $("inspectLabel").hidden = Boolean(live.paused);
-    $("sampleTime").textContent = frame ? (live.paused ? "Paused · " : "") + time(frame.timestamp, true) : "";
+    $("sampleTime").textContent = frame ? (live.paused ? "Paused · " : "") + sampleTime(frame) : "";
     const device = selectGpu(frame?.devices || []);
     renderOverview(frame, device);
     renderOverall(frames, index);
@@ -924,10 +1077,10 @@
       slider.max = String(Math.max(0, frames.length - 1));
       slider.disabled = frames.length < 2;
       slider.value = String(Math.max(0, index));
-      slider.setAttribute("aria-valuetext", time(frame?.timestamp, true));
+      slider.setAttribute("aria-valuetext", sampleTime(frame));
     }
     $("window").textContent = time(frame?.timestamp) + " · " + frames.length + " / " + capacity;
-    details(row, row?.active ? trend(frames, row) : [], index, frames);
+    renderInspector(frames, index, row);
     events(frame?.events || []);
   }
 
@@ -987,6 +1140,10 @@
   }
 
   function renderSimulation() {
+    if (document.hidden) {
+      viewDirty = true;
+      return;
+    }
     const { scenario, t } = sim;
     const end = scenario.end || 30;
     const ended = t === scenario.end;
@@ -1148,6 +1305,11 @@
   }
 
   function renderTestReport(data) {
+    if (document.hidden) {
+      tests.reportDirty = true;
+      return;
+    }
+    tests.reportDirty = false;
     const rows = data.selection && data.selection !== "all" ?
       data.cases.filter(item => item.id === data.selection) : data.cases;
     const results = rows.map(outcome);
@@ -1194,6 +1356,7 @@
   }
 
   function renderLimitControls() {
+    if (document.hidden) return;
     const data = tests.status;
     const { active, busy, stale, fresh, start, retry, stop } = testControls();
     if (active && planFor(data.selection)) $("limitCase").value = data.selection;
@@ -1372,7 +1535,17 @@
     mode(true);
     $("limitTitle").focus?.();
   });
-  document.addEventListener("visibilitychange", () => pollTests(true));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    if (viewDirty) {
+      viewDirty = false;
+      if (simulating) renderSimulation();
+      else renderLive();
+    }
+    if (tests.reportDirty) renderTestReport(tests.status);
+    health();
+    pollTests(true);
+  });
 
   function mode(simulation) {
     simulating = simulation;
@@ -1398,13 +1571,13 @@
       if (live.filter !== filter) live.selected = null;
       live.filter = filter;
       $("workloadScroll").scrollTop = 0;
-      renderLive();
+      updateWorkloads();
     });
   }
   function showProcessPage(page) {
     live.process.page = page;
     $("workloadScroll").scrollTop = 0;
-    renderLive();
+    updateWorkloads();
   }
   function filterProcesses() {
     live.process.query = $("processSearch").value.trim().toLowerCase();
@@ -1438,7 +1611,11 @@
   $("gpuSelect").addEventListener("change", event => {
     live.gpuRef = event.target.value;
     live.gpuPinned = true;
-    renderLive();
+    updatePanel((frames, index) => {
+      const device = selectGpu(frames[index]?.devices || []);
+      $("host").lastElementChild.replaceWith(gpuCard(device));
+      renderGpu(frames, index, device);
+    });
   });
   for (const [toggle, details, label] of [
     [$("gpuToggle"), $("gpuDetails"), "details"], [$("overallToggle"), $("overallDetails"), "charts"]
@@ -1447,6 +1624,9 @@
       details.hidden = !details.hidden;
       toggle.setAttribute("aria-expanded", String(!details.hidden));
       toggle.textContent = (details.hidden ? "Show " : "Hide ") + label;
+      if (details.hidden) return;
+      if (toggle === $("overallToggle")) updatePanel(renderOverall);
+      else updatePanel((frames, index) => renderGpu(frames, index, selectGpu(frames[index]?.devices || [])));
     });
   }
   for (const id of ["latest", "gpuLatest", "overallFreeze"]) $(id).addEventListener("click", () => $("freeze").click());

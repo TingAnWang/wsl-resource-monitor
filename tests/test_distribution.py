@@ -25,7 +25,7 @@ from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
 
@@ -134,6 +134,7 @@ class DistributionTests(unittest.TestCase):
         for module in ("delta_resource/limit_tests.py", "delta_resource/_limit_payload.py"):
             self.assertEqual((root / module).read_bytes(), (source / module).read_bytes())
         self.assertIn("wsl-resource", self.invoke(self.tool, "--help").stdout)
+        self.assertIn("--session-interval", self.invoke(self.tool, "dashboard", "--help").stdout)
         snapshot = json.loads(self.invoke(self.tool, "processes", "status", "--json",
                                           "--agent-rules", source / "examples/agents.toml").stdout)
         self.assertEqual(snapshot["schema"], "resource-monitor/process-observation-v1")
@@ -151,8 +152,9 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse(list((self.prefix / "lib").iterdir()))
 
     def check_dashboard(self, source):
-        proc = subprocess.Popen([self.tool, "dashboard", "--port", "0", "--discovery", "process"], env=self.env,
-                                cwd=self.base, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        proc = subprocess.Popen([self.tool, "dashboard", "--port", "0", "--discovery", "process",
+                                 "--session-interval", "7"], env=self.env, cwd=self.base,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True)
         try:
             self.assertTrue(select.select([proc.stdout], [], [], 10)[0])
@@ -180,6 +182,11 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(frame["schema"], "delta-resource/dashboard-v1")
             self.assertIn("processes", frame)
             self.assertEqual(frame["process_discovery"]["mode"], "process")
+            sessions = frame["session_sampling"]
+            self.assertEqual(sessions["status"], "disabled")
+            self.assertEqual(sessions["sequence"], 0)
+            self.assertEqual(sessions["interval_seconds"], 7)
+            self.assertIsNone(sessions["age_seconds"])
             # Viewing status on a relocated installation must never start a test.
             for _ in range(2):
                 tests = json.loads(request("/api/limit-tests", headers=auth))
@@ -281,6 +288,10 @@ class DistributionTests(unittest.TestCase):
     def test_migrate_with_matching_040_uninstaller(self):
         self.check_upgrade("wsl-resource", "0.4.0",
                            "74983643e18cf4b5cdcab802b4e103c734e903ad0719fd94ef99c7017ac7daee")
+
+    def test_migrate_with_matching_050_uninstaller(self):
+        self.check_upgrade("wsl-resource", "0.5.0",
+                           "19d900e75bd609a440f438e0bdc95cd7939aa426642c19c47afd848ce415dafc")
 
     def check_upgrade(self, command, version, digest):
         def contents(directory):

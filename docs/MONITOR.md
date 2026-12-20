@@ -65,7 +65,7 @@ Job accounting follows Linux cgroup membership. Existing Orca sessions, provider
 
 ## NVIDIA telemetry
 
-The host probe looks for `nvidia-smi` in `/usr/lib/wsl/lib`, `/usr/bin` and `/usr/local/bin`. It normally makes one read-only device query and one compute-process query. The [NVIDIA SMI reference](https://docs.nvidia.com/deploy/nvidia-smi/index.html) describes device utilization, memory and power reporting.
+The host probe looks for `nvidia-smi` in `/usr/lib/wsl/lib`, `/usr/bin` and `/usr/local/bin`. The regular CLI host snapshot normally makes a read-only device query and a compute-process query. The dashboard requests only shared device telemetry and skips the compute-process query. It retains the device fallback and timeout handling below. Python callers of `probe_host()` can opt out of the process query with `include_gpu_processes=False`. The [NVIDIA SMI reference](https://docs.nvidia.com/deploy/nvidia-smi/index.html) describes device utilization, memory and power reporting.
 
 | Field on each `host.gpu.devices` row | Meaning |
 | --- | --- |

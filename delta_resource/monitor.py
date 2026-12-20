@@ -420,7 +420,7 @@ def _host_devices(executable):
     return _gpu_rows(output, _DEVICE_FIELDS + _EXTRA_FIELDS)
 
 
-def _gpu(*, job=False):
+def _gpu(*, job=False, include_gpu_processes=True):
     # The Windows driver's PID namespace cannot be assumed to match Linux /proc.
     reasons = {}
     gpu = {"scope": "driver", "devices": None, "reasons": reasons}
@@ -428,7 +428,7 @@ def _gpu(*, job=False):
     if job:
         gpu["job_memory_used_bytes"] = None
         reasons["job_memory_used_bytes"] = "driver observations cannot establish job ownership"
-    else:
+    elif include_gpu_processes:
         queries.append(("processes", _PROCESS_QUERY, ("gpu_uuid", "pid", "memory_used_bytes")))
     executable = shutil.which("nvidia-smi", path="/usr/lib/wsl/lib:/usr/bin:/usr/local/bin")
     skipped = None
@@ -493,7 +493,7 @@ def _host_tasks():
     return _uint(fields[3].split("/")[1])
 
 
-def probe_host() -> dict:
+def probe_host(*, include_gpu_processes: bool = True) -> dict:
     """Observe the Linux host visible to this process and the shared GPU driver."""
     reasons = {}
     before = _observe(reasons, "cpu_percent_all_cores", _host_ticks)
@@ -520,7 +520,7 @@ def probe_host() -> dict:
     for key, name in (("memory_total_bytes", "MemTotal"), ("memory_available_bytes", "MemAvailable"),
                       ("swap_total_bytes", "SwapTotal"), ("swap_free_bytes", "SwapFree")):
         host[key] = _observe(reasons, key, _memory_kib, meminfo, name)
-    host["gpu"] = _gpu()
+    host["gpu"] = _gpu(include_gpu_processes=include_gpu_processes)
     host["cpu_percent_all_cores"] = None
     if before is not None:
         # Reuse the time spent reading the other probes, with a minimum tick window.

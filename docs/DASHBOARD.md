@@ -22,9 +22,15 @@ In **Live**, start with **Overall WSL usage** to see how busy WSL is before sele
 
 These totals describe the WSL kernel's view. Windows application CPU and RAM usage fall outside it. Capacities describe the resources visible to Linux. For a job's enforced limits, inspect the job itself.
 
-To compare a spike with a workload, select the row and move the **Inspect** slider beside the overall charts. The overall, **Shared GPU** and workload inspectors pause together at the same sample. You can also use **Pause** or **Pause view**, then move any of the three sliders. Compare the sample times and readings, allowing for different measurement windows. **Resume** or **Resume view** returns all three to the newest sample. **Hide charts** collapses just the overall charts.
+To compare a spike with a workload, select the row and move the **Inspect** slider beside the overall charts. The overall, **Shared GPU** and workload inspectors pause together at the same dashboard frame. You can also use **Pause** or **Pause view**, then move any of the three sliders. Compare the sample times and readings, allowing for different measurement windows. An [Orca observation](#orca-sampling-and-freshness) may be older than the frame displaying it. **Resume** or **Resume view** returns all three to the newest frame.
 
 Sampling continues while paused. The browser keeps up to 180 live samples, including the paused sample. Older readings can expire. A measured zero stays zero. Missing or invalid readings appear as gaps or dashes, and a capacity change breaks the affected line. If sampling fails, the last readings can stay visible. Check sample age and health. The next fresh sample starts a new segment. Repeated polls of the same sample add no points.
+
+### Hidden tabs and collapsed charts
+
+The server keeps sampling when you switch tabs, pause inspection or open **Simulation**. The page keeps processing received frames within the same 180-frame window. It defers live drawing while the browser tab is hidden. On return it draws the latest view once, preserving a paused sample. Browsers can delay background polling, so check the age and any gaps when you return.
+
+Use **Hide charts** under Overall WSL usage or **Hide details** under Shared GPU to skip drawing that panel's plots. The header and sample controls still follow the shared cursor. The GPU selector stays available when multiple devices are present. Expand the panel to see the retained history at the current cursor. Collapsing a panel does not change server sampling or cancel a real test.
 
 ## Find a busy process
 
@@ -35,6 +41,8 @@ The default **Live** view can inspect individual Linux processes without Orca. I
 3. Search by part of a task name or candidate label, ignoring case, or enter an exact numeric PID. **Agents only** keeps processes with a single matching agent rule. Multiple matches are ambiguous. A label suggests a candidate and cannot verify provider identity, model, ownership or permission to manage it.
 4. Select a row to inspect CPU, resident memory, storage reads and writes, thread count, parent PID and Linux user ID.
 5. Use **Prev** and **Next** to browse 25 rows at a time. Sorting and search cover the entire returned sample. If the selected process moves to another page, **Show selected** locates it.
+
+At the same sample, selecting a row, searching, filtering, sorting or changing pages updates the list and any affected workload charts. The dashboard keeps the overall and GPU plots in place. To compare two workloads at the same moment, pause first, then switch rows. Moving the shared cursor or resuming the live view updates all three panels together.
 
 CPU, RSS and thread count describe the selected process. The monitor does not recursively sum its children. Storage rates come from Linux `/proc/PID/io` byte counters and can differ from physical disk activity. After a parent waits for a child, Linux can include the child’s I/O in the parent’s counters. Adding the parent’s readings to earlier readings from the child’s row can count the same bytes twice.
 
@@ -49,6 +57,8 @@ If the recorded identity changes for a PID, the inspector keeps the histories se
 | `--discovery auto` | Default. Include individual processes and available Orca observations. |
 | `--discovery process` | Observe individual processes without calling Orca. |
 | `--discovery orca` | Skip generic process discovery. **All** lists Orca sessions and controlled jobs. |
+| `--interval SECONDS` | Base target for host, jobs and enabled process sampling. Defaults to 2 seconds. |
+| `--session-interval SECONDS` | Requested interval for Orca session trees. Defaults to 6 seconds and cannot make Orca run faster than the base sampler. |
 | `--process-scope all-readable` | Include readable Linux processes belonging to other users. The default is `user`. |
 | `--agent-rules PATH` | Load agent recognition rules from a TOML file when the dashboard starts. |
 
@@ -59,6 +69,22 @@ For example, to inspect readable Linux processes without Orca, start the dashboa
 ```
 
 The [process guide](PROCESSES.md) covers exact matching, built-in names, optional interpreter rules and terminal commands. The default matching rules do not read command lines. A custom `argv_basename` rule opts into a bounded read for current-user candidates. The dashboard receives normalized names and recognition results. It does not show command lines or environment contents.
+
+## Orca sampling and freshness
+
+The dashboard can check individual processes more often than Orca sessions. With the defaults below, host, job and individual process observations target two seconds. The dashboard checks for Orca, reads agent and terminal metadata and samples the mapped process trees when the Orca observation is due.
+
+```sh
+"$HOME/.local/bin/wsl-resource" dashboard --interval 2 --session-interval 6
+```
+
+The effective Orca interval is the larger of the two settings. To request an Orca observation on every two-second cycle, use `--interval 2 --session-interval 2`. With `--interval 10 --session-interval 6`, the Orca target is ten seconds. A slow probe or the wait for the next base cycle can make the gap longer. `--discovery process` disables Orca entirely. These options leave the separate [sessions monitor command](SESSIONS.md) unchanged.
+
+Read the Orca status and age when comparing a session with a process. A new host frame may show the most recent Orca rows again. For example, a session sampled at 12:00:00 may still appear as **cached** in a 12:00:04 frame. Its history gains no new point until another Orca measurement arrives.
+
+Age counts from the start of the latest Orca attempt, even if it failed. While paused, **age at read** freezes that age at the moment the dashboard first read the inspected frame. It includes collection time and any polling delay. Check warnings even if the host readings look current.
+
+An unavailable source, a failed observation or an identity change breaks the session trend. A missing reading does not mean that the agent stopped. Session CPU uses the elapsed time between comparable Orca observations with verified membership. After a lost baseline, allow two comparable observations before interpreting the rate. See [Orca source metadata](DASHBOARD_API.md#orca-source-metadata) for the exact fields.
 
 ## Other live measurements
 
@@ -75,7 +101,7 @@ To observe a new bounded command, launch it separately using the commands in the
 
 ## GPU history
 
-The **Shared GPU** panel shows device utilization and VRAM history, memory-interface activity, temperature, power draw and the driver-reported power limit when available. With multiple devices, use the device selector. Its selection is independent of the selected agent or job. **Hide details** collapses the panel.
+The **Shared GPU** panel shows device utilization and VRAM history, memory-interface activity, temperature, power draw and the driver-reported power limit when available. The dashboard requests device telemetry and skips the separate NVIDIA compute-process query. Individual Linux process discovery still works independently. With multiple devices, use the device selector. Its selection is independent of the selected agent or job.
 
 The GPU inspector shares the [overall and workload timeline](#overall-wsl-usage). Device identity keeps a chart attached to the same physical GPU if its enumeration index changes. Missing devices, unsupported fields and unavailable samples produce gaps or dashes. An unidentified device can show current readings but cannot establish a history across samples.
 
@@ -119,6 +145,6 @@ If a response goes missing, use **Refresh status** on the same server. Check whe
 
 ## Connection and sampling
 
-If the page reports an authentication error, reopen the complete link from the currently running server. A plain `http://127.0.0.1:8765/` link has no token for a new tab. If the port is occupied, use a different port. If readings are delayed, check sample age and coverage notes. The default interval is two seconds. Change it with `--interval 5` if preferred. Multiple browser tabs share one server sampler.
+If the page reports an authentication error, reopen the complete link from the currently running server. A plain `http://127.0.0.1:8765/` link has no token for a new tab. If the port is occupied, use a different port. If readings are delayed, check the frame age, [Orca age](#orca-sampling-and-freshness) and coverage notes. Multiple browser tabs share one server sampler.
 
 The [API guide](DASHBOARD_API.md) documents access controls, bounded retention and measurement semantics. The [monitoring guide](MONITOR.md) and [session guide](SESSIONS.md) describe controller and session behavior.

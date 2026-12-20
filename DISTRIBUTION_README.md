@@ -2,18 +2,18 @@
 
 Find out which Linux processes are using CPU, memory and storage I/O in WSL 2. Open a local dashboard or compare samples in a terminal. You can also run new commands with verified resource limits and inspect their recorded outcomes.
 
-**Version 0.5.0** adds [Real limit tests](docs/DASHBOARD.md#real-limit-tests) to **Simulation**. You can check CPU throttling, memory, tasks, timeouts and a shared budget using small temporary Linux jobs. Monitoring remains read-only. Opening the dashboard, switching tabs and playing the illustrative charts start no jobs.
+**Version 0.6.0** shows how old each Orca observation is. By default the dashboard targets six seconds between Orca checks and two seconds between host, job and process readings. It queries shared GPU devices without requesting a GPU process list. It keeps recent samples while deferring hidden or collapsed charts. At the same frame, searching or selecting a process keeps the overall and GPU plots in place. See the [0.6.0 validation results](docs/VALIDATION.md#060-release-status).
 
-For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.5.0. Keep your record directory settings.
+For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.5.0](docs/INSTALL_WSL.md#upgrade-from-050), [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.6.0. Keep your record directory settings.
 
 ## Install offline
 
 Use Python 3.12 or newer in your WSL distribution. Copy the archive and checksum to a fresh directory on the Linux filesystem. Run the following commands there as your normal user, stopping if a check fails.
 
 ```sh
-sha256sum -c wsl-resource-0.5.0.tar.gz.sha256
-tar -xzf wsl-resource-0.5.0.tar.gz
-cd wsl-resource-0.5.0
+sha256sum -c wsl-resource-0.6.0.tar.gz.sha256
+tar -xzf wsl-resource-0.6.0.tar.gz
+cd wsl-resource-0.6.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
@@ -39,6 +39,8 @@ The default process view covers your Linux user. In the dashboard, filter by nam
 
 The dashboard's default `auto` mode includes available Orca IDE observations. Choose `dashboard --discovery process` for a process view that never invokes Orca, or `dashboard --discovery orca` for Orca session trees without the generic process list. Jobs, host monitoring and optional shared NVIDIA readings are separate from discovery mode.
 
+The defaults are `dashboard --interval 2 --session-interval 6`. The Orca target uses the larger of these two intervals. Between Orca checks, newer dashboard frames can reuse the last session reading without adding another session chart point. Check the [Orca sample time and age](docs/DASHBOARD.md#orca-sampling-and-freshness) before comparing it with a process or job.
+
 Candidate agent labels are hints from exact-name matching. They cannot establish a provider identity or grant control. From the extracted release, try the [example rules](examples/agents.toml).
 
 ```sh
@@ -49,7 +51,7 @@ Rules using `argv_basename` opt into bounded command-line reads for your own pro
 
 ## Check resource limits in Simulation
 
-For an illustration, choose a scenario and use playback. To check this machine, use **Simulation → Real limit tests**. **Run selected** requests one case. **Run all** requests five cases in order, up to six jobs. These actions require authentication and start a preflight. A busy or unverifiable controlled group blocks the test. The fixed plans require at least 512 MiB available RAM and use zero swap. The memory case deliberately triggers a job-local out-of-memory kill. The task case expects a refused fork.
+Monitoring is read-only. Opening the dashboard, switching tabs and playing illustrative scenarios start no jobs. To check this machine, use **Simulation → Real limit tests**. **Run selected** requests one case. **Run all** requests five cases in order, up to six jobs. These actions require authentication and start a preflight. A busy or unverifiable controlled group blocks the test. The fixed plans require at least 512 MiB available RAM and use zero swap. The memory case deliberately triggers a job-local out-of-memory kill. The task case expects a refused fork.
 
 Read the [fixed budgets and expected results](docs/DASHBOARD.md#real-limit-tests) before starting. **Stop test** requests cancellation of this server's test jobs only. Wait for cleanup confirmation. If cleanup is unverified, preserve the evidence and inspect the problem before any retry. Ctrl-C in the server terminal shuts down the dashboard and requests cancellation of its active test. No test targets existing workloads, tests GPU quotas or protects the whole machine.
 
@@ -72,4 +74,4 @@ The browser keeps up to 180 live samples in memory. Process discovery does not r
 
 Jobs started with `wsl-resource run` save records, and `sessions monitor --record` explicitly saves Orca observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. A sole legacy `delta-resource` store is reused in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
 
-After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.5.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.
+After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.6.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.

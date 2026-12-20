@@ -7,7 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import io
 import json
-import os
 import re
 import secrets
 import signal
@@ -21,6 +20,7 @@ MAX_JOBS = 64
 MAX_EVENTS = 96
 MAX_DEVICES = 16
 MAX_PROCESSES = 512
+_OPTIONAL_ORCA_MISSING = "Optional Orca CLI is unavailable."
 _METRICS = (
     "cpu_percent_one_core", "cpu_percent_machine", "memory_bytes", "memory_peak_bytes",
     "swap_bytes", "tasks", "processes", "cpu_usage_seconds", "throttled_periods",
@@ -351,12 +351,15 @@ def _sessions(observation, warnings):
     # filter. Do not append the snapshot or publish its identifiers and members.
     clean = session_records._snapshot(observation)
     flags, rows = clean["coverage"], clean["sessions"]
+    available = flags.get("metadata_complete") is True and bool(clean["boot_id"])
     if flags.get("truncated"):
         warnings.add("Orca session or process discovery was truncated.")
     if flags.get("partial") or clean["warning_count"]:
         warnings.add("Session observations are incomplete.")
     if flags.get("metadata_complete") is not True:
         warnings.add("Local Orca metadata unavailable or incomplete.")
+    if not clean["boot_id"]:
+        warnings.add("Session boot identity is unavailable.")
     if flags.get("census_complete") is not True and rows:
         warnings.add("A complete local process census was unavailable.")
     counts = Counter(row["session_key"] for row in rows)
@@ -376,7 +379,7 @@ def _sessions(observation, warnings):
         if coverage.get("partial") and not notes:
             notes.append("Partial process observation.")
         metrics = dict.fromkeys(_METRICS)
-        if flags.get("metadata_complete") is not True:
+        if not available:
             status = "unavailable"
         if status == "verified" and not coverage.get("truncated"):
             data = row["metrics"]
@@ -392,7 +395,7 @@ def _sessions(observation, warnings):
             "mapping_status": status, "control_mode": "observe_only",
             "metrics": metrics, "coverage": notes[:6],
         })
-    return sessions, clean
+    return sessions, clean if available else None
 
 
 def _same_interval(before, after):
@@ -492,10 +495,17 @@ def _processes(raw, mode, scope, warnings):
 
 
 def _changes(old, new, before, after):
-    """Report observations and deltas only between adjacent comparable frames."""
-    if not old["sequence"] or old["sampling"]["status"] == "error":
-        return
-    for field, status in (("jobs", "status"), ("sessions", "mapping_status")):
+    """Compare adjacent observations on each source's own sampling schedule."""
+    base_continuous = (old["sequence"] > 0 and old["sampling"]["status"] in ("ok", "partial")
+                       and new["sequence"] == old["sequence"] + 1)
+    # A failed base tick can retain a valid cached session observation.
+    last_source, source = old["session_sampling"], new["session_sampling"]
+    sessions_continuous = (last_source["sequence"] > 0 and source["sequence"] == last_source["sequence"] + 1
+                           and all(s["status"] in ("ok", "partial") for s in (last_source, source)))
+    for field, status, continuous in (("jobs", "status", base_continuous),
+                                      ("sessions", "mapping_status", sessions_continuous)):
+        if not continuous:
+            continue
         prior = {row["id"]: row for row in old[field]}
         for row in new[field]:
             key = row["id"]
@@ -510,6 +520,9 @@ def _changes(old, new, before, after):
                 yield key, status, change, severity
             elif field == "sessions" and row["instance_key"] != last["instance_key"]:
                 yield key, "instance", "A different process instance was observed.", "info"
+
+    if not base_continuous:
+        return
 
     def scopes(frame):
         rows = {row["id"]: row["metrics"] for row in frame["jobs"]}
@@ -534,12 +547,15 @@ def _changes(old, new, before, after):
 class Sampler:
     """A single writer publishes immutable frames. Readers never wait for probes."""
 
-    def __init__(self, state_dir, interval, orca_cli=None, *, discovery="orca",
+    def __init__(self, state_dir, interval, orca_cli=None, *, session_interval=6.0, discovery="orca",
                  process_scope="user", agent_rules=None):
         if discovery not in ("auto", "process", "orca") or process_scope not in ("user", "all-readable"):
             raise ValueError("unsupported process discovery mode or scope")
+        if not cli.valid_interval(interval) or not cli.valid_interval(session_interval):
+            raise ValueError("invalid dashboard sampling interval")
         self.state_dir = state_dir
         self.interval = interval
+        self.session_interval = max(interval, session_interval)
         self.orca_cli = orca_cli
         self.discovery = discovery
         self.process_scope = process_scope
@@ -555,6 +571,7 @@ class Sampler:
         self._lock = threading.Lock()
         self._created = time.monotonic()
         self._sampled = None
+        self._session_sampled = None
         self._jobs = {}
         self._observed = None
         self._events = deque(maxlen=MAX_EVENTS)
@@ -562,6 +579,10 @@ class Sampler:
         self._frame = {
             "schema": SCHEMA, "sequence": 0, "timestamp_utc": None, "interval_seconds": interval,
             "sampling": {"status": "waiting", "warnings": []}, "host": _host({}, set()),
+            "session_sampling": {
+                "sequence": 0, "timestamp_utc": None, "interval_seconds": self.session_interval,
+                "status": "disabled" if discovery == "process" else "waiting", "warnings": [],
+            },
             "jobs": [], "sessions": [], "aggregate": None, "events": [],
             "processes": [], "process_discovery": _process_discovery(
                 discovery, process_scope, "disabled" if discovery == "orca" else "unavailable"),
@@ -569,7 +590,7 @@ class Sampler:
 
     def read(self):
         with self._lock:
-            frame, sampled = self._frame, self._sampled
+            frame, sampled, session_sampled = self._frame, self._sampled, self._session_sampled
         now = time.monotonic()
         age = None if sampled is None else max(0, now - sampled)
         sampling = {**frame["sampling"], "age_seconds": age}
@@ -577,33 +598,50 @@ class Sampler:
         if (now - self._created if age is None else age) > max(5, 2 * self.interval):
             sampling.update(status="error", warnings=[
                 "Sampler overdue. No fresh frame available.", *sampling["warnings"]])
-        return {**frame, "sampling": sampling}
+        session_age = None if session_sampled is None else max(0, now - session_sampled)
+        return {**frame, "sampling": sampling,
+                "session_sampling": {**frame["session_sampling"], "age_seconds": session_age}}
+
+    def _observe_sessions(self):
+        warnings = set()
+        try:
+            raw = session_monitor.probe_sessions(
+                self._observed, orca_cli=self.orca_cli, optional=self.discovery == "auto")
+            if raw is None and self.discovery == "auto":
+                message = (_OPTIONAL_ORCA_MISSING if self.orca_cli is None else
+                           "The configured Orca CLI is unavailable. Generic process discovery continues.")
+                return [], None, "unavailable", [message]
+            sessions, observed = _sessions(raw, warnings)
+        except Exception:
+            return [], None, "error", ["Orca session probe failed."]
+        if observed is None:
+            return sessions, None, "unavailable", sorted(warnings)
+        return sessions, observed, "partial" if warnings else "ok", sorted(warnings)
 
     def sample(self):
         started = time.monotonic()
         stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
-        warnings = set()
+        source, sessions = self._frame["session_sampling"], self._frame["sessions"]
+        session_sampled, observed = self._session_sampled, self._observed
+        # Start a due observation at the tick boundary. Variable host probe
+        # duration must not push a six-second target into an extra base tick.
+        due = self.discovery != "process" and (
+            session_sampled is None or started >= session_sampled + self.session_interval)
+        if due:
+            sessions, observed, status, notes = self._observe_sessions()
+            session_sampled = started
+            source = {"sequence": source["sequence"] + 1, "timestamp_utc": stamp,
+                      "interval_seconds": self.session_interval, "status": status, "warnings": notes}
+        warnings = set(source["warnings"])
+        # An optional missing CLI leaves generic-only auto discovery healthy.
+        warnings.discard(_OPTIONAL_ORCA_MISSING)
         try:
-            host, aggregate, jobs, previous = _controlled(cli.snapshot(self.state_dir, self._jobs), warnings)
+            snapshot = cli.snapshot(self.state_dir, self._jobs, include_gpu_processes=False)
+            host, aggregate, jobs, previous = _controlled(snapshot, warnings)
         except Exception:
             # Probes can fail independently. Never expose their exception text.
             warnings.add("Host and controlled job probe failed.")
             host, aggregate, jobs, previous = _host({}, set()), None, [], None
-        use_orca = self.discovery == "orca"
-        if self.discovery == "auto":
-            try:
-                use_orca = os.access(session_monitor._executable(self.orca_cli), os.X_OK)
-            except (OSError, RuntimeError, ValueError):
-                use_orca = False
-            if self.orca_cli is not None and not use_orca:
-                warnings.add("The configured Orca CLI is unavailable; generic process discovery continues.")
-        sessions, observed = [], None
-        if use_orca:
-            try:
-                observation = session_monitor.probe_sessions(self._observed, orca_cli=self.orca_cli)
-                sessions, observed = _sessions(observation, warnings)
-            except Exception:
-                warnings.add("Orca session probe failed.")
         processes, process_observed = [], None
         process_discovery = _process_discovery(self.discovery, self.process_scope)
         if self._process_probe is not None:
@@ -618,16 +656,19 @@ class Sampler:
                 process_discovery["status"] = "unavailable"
         if time.monotonic() - started > self.interval:
             warnings.add("Sampling exceeded the target interval.")
-        if (previous is None and process_observed is None
-                and (observed is None or observed["coverage"].get("metadata_complete") is not True)):
-            # Keep the last frame's age and sequence. Break every interval chain.
-            self._jobs, self._observed, self._process_observed = {}, None, None
+        if previous is None and process_observed is None and not (due and observed is not None):
+            # Publish even a failed session attempt so readers see the gap.
+            # Cached rows cannot refresh the global frame or its timestamp.
+            self._jobs, self._observed, self._process_observed = {}, observed, None
             with self._lock:
-                self._frame = {**self._frame, "sampling": {"status": "error", "warnings": sorted(warnings)}}
+                self._session_sampled = session_sampled
+                self._frame = {**self._frame, "sessions": sessions, "session_sampling": source,
+                               "sampling": {"status": "error", "warnings": sorted(warnings)}}
             return
         frame = {
             "schema": SCHEMA, "sequence": self._frame["sequence"] + 1,
             "timestamp_utc": stamp, "interval_seconds": self.interval,
+            "session_sampling": source,
             "host": host, "aggregate": aggregate, "jobs": jobs, "sessions": sessions,
             "processes": processes, "process_discovery": process_discovery,
         }
@@ -645,7 +686,7 @@ class Sampler:
         self._jobs, self._observed = previous or {}, observed
         self._process_observed = process_observed
         with self._lock:
-            self._frame, self._sampled = frame, started
+            self._frame, self._sampled, self._session_sampled = frame, started, session_sampled
 
     def run(self, stopped):
         while not stopped.is_set():
@@ -883,10 +924,10 @@ class DashboardServer(ThreadingHTTPServer):
         pass
 
 
-def serve(state_dir, *, port=8765, interval=2.0, orca_cli=None, discovery="auto",
+def serve(state_dir, *, port=8765, interval=2.0, session_interval=6.0, orca_cli=None, discovery="auto",
           process_scope="user", agent_rules=None):
     # Keep probes on the main thread so Ctrl-C interrupts a blocked sample too.
-    sampler = Sampler(state_dir, interval, orca_cli, discovery=discovery,
+    sampler = Sampler(state_dir, interval, orca_cli, session_interval=session_interval, discovery=discovery,
                       process_scope=process_scope, agent_rules=agent_rules)
     stopped = threading.Event()
     with DashboardServer(sampler, port) as server:

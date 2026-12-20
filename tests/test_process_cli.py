@@ -131,7 +131,7 @@ class ProcessCLI(unittest.TestCase):
         with mock.patch.object(dashboard, "serve") as serve:
             self.command("dashboard", "--discovery", "process", "--process-scope", "all-readable",
                          "--agent-rules", "/fixture/agents.toml", "--port", "0")
-        serve.assert_called_once_with(self.state.return_value, port=0, interval=2.0, orca_cli=None,
-                                      discovery="process", process_scope="all-readable",
+        serve.assert_called_once_with(self.state.return_value, port=0, interval=2.0, session_interval=6.0,
+                                      orca_cli=None, discovery="process", process_scope="all-readable",
                                       agent_rules="/fixture/agents.toml")
         self.assertEqual(cli.parser().prog, "wsl-resource")

@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from delta_resource import monitor
+from delta_resource import cli, dashboard, monitor, session_monitor
 
 
 _UUID = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -207,7 +207,8 @@ class JobTests(Fixture):
 
 class HostTests(Fixture):
     def test_host_resources_and_cpu_ticks_without_double_counting_guest(self):
-        def update():
+        def update(*, include_gpu_processes):
+            self.assertTrue(include_gpu_processes)
             # 40 ticks elapsed, including 10 idle, 5 iowait and 5 stolen.
             _write(self.proc, {"stat": "cpu 20 1 14 30 13 1 2 15 9 2"})
             return {"devices": None}
@@ -256,6 +257,64 @@ class GpuTests(Fixture):
         child = Mock(returncode=rc)
         child.communicate.return_value = (output, None)
         return child
+
+    def test_dashboard_only_skips_compute_query_and_preserves_extended_sensors(self):
+        data = _DEVICE.rstrip() + b", 0, 51, 28.5, N/A\n"
+        self.popen.side_effect = [self.child(data), self.child(data), self.child(f"{_UUID}, 42, 23\n".encode())]
+        with (patch.object(cli.records, "list_runs", return_value=[]),
+              patch.object(session_monitor, "probe_sessions", side_effect=OSError),
+              patch.object(monitor.time, "sleep")):
+            sampler = dashboard.Sampler(self.root, 2)
+            sampler.sample()
+            gpu = sampler.read()["host"]["gpu"]
+            self.assertEqual(self.popen.call_count, 1)
+            self.assertEqual(set(gpu), {"devices"})
+            row, = gpu["devices"]
+            self.assertEqual((row["temperature_celsius"], row["memory_utilization_percent"],
+                              row["power_draw_watts"], row["power_limit_watts"]), (51, 0, 28.5, None))
+            default = cli.snapshot(self.root, {})["host"]["gpu"]
+        self.assertEqual(default["processes"][0]["pid"], 42)
+        self.assertEqual([c.args[0][1] for c in self.popen.call_args_list],
+                         [monitor._HOST_DEVICE_QUERY, monitor._HOST_DEVICE_QUERY, monitor._PROCESS_QUERY])
+
+    def test_device_only_retries_basic_once_with_shared_deadline(self):
+        fallback = self.child(_DEVICE)
+        self.popen.side_effect = [self.child(b"", rc=1), fallback]
+        with patch.object(monitor.time, "monotonic", side_effect=[10, 10.05, 10.1, 10.2, 10.5, 10.6, 10.75]):
+            gpu = monitor._gpu(include_gpu_processes=False)
+        self.assertEqual([c.args[0][1] for c in self.popen.call_args_list],
+                         [monitor._HOST_DEVICE_QUERY, monitor._DEVICE_QUERY])
+        fallback.communicate.assert_called_once_with(timeout=0.25)
+        self.assertNotIn("processes", gpu)
+        self.assertNotIn("processes", gpu["reasons"])
+        self.assertEqual(gpu["devices"][0]["utilization_percent"], 34)
+        self.assertTrue(all(gpu["devices"][0][field] is None for field in monitor._EXTRA_FIELDS))
+
+    def test_device_only_unavailable_timeout_and_pending_do_not_spawn_extra_children(self):
+        self.which.return_value = None
+        missing = monitor._gpu(include_gpu_processes=False)
+        self.assertIsNone(missing["devices"])
+        self.popen.assert_not_called()
+        self.which.return_value = "/fixture/nvidia-smi"
+        child = self.child(b"", rc=None)
+        child.communicate.side_effect = subprocess.TimeoutExpired("fixture", 1)
+        child.poll.return_value = child.wait.return_value = None
+        self.popen.return_value = child
+        timeout = monitor._gpu(include_gpu_processes=False)
+        self.finish_reaper()
+        pending = monitor._gpu(include_gpu_processes=False)
+        self.assertIn("timed out", timeout["reasons"]["devices"])
+        self.assertIn("busy", pending["reasons"]["devices"])
+        child.kill.assert_called_once_with()
+        self.popen.assert_called_once()
+        child.poll.return_value = -9
+        self.popen.return_value = self.child(_DEVICE)
+        fresh = monitor._gpu(include_gpu_processes=False)
+        self.assertEqual(fresh["devices"][0]["utilization_percent"], 34)
+        self.assertEqual(self.popen.call_count, 2)
+        for gpu in (missing, timeout, pending, fresh):
+            self.assertNotIn("processes", gpu)
+            self.assertNotIn("processes", gpu["reasons"])
 
     def test_device_and_compute_rows_are_driver_scoped(self):
         device = self.child(_DEVICE)

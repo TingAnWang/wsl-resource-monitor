@@ -14,9 +14,13 @@ from .backend import ControlError
 from .capabilities import doctor, render_doctor
 
 
+def valid_interval(number):
+    return type(number) in (int, float) and 0.1 <= number <= 31536000
+
+
 def seconds(value):
     number = float(value)
-    if not math.isfinite(number) or not 0.1 <= number <= 31536000:
+    if not valid_interval(number):
         raise argparse.ArgumentTypeError("seconds must be finite and in [0.1, 31536000]")
     return number
 
@@ -118,6 +122,8 @@ def parser():
                            help="loopback port, default 8765 (0 selects a free port)")
     dashboard.add_argument("--interval", type=seconds, default=2.0,
                            help="target seconds between samples, default 2")
+    dashboard.add_argument("--session-interval", type=seconds, default=6.0,
+                           help="target seconds between Orca observations, default 6, at least --interval")
     dashboard.add_argument("--orca-cli", type=_orca_path, metavar="PATH",
                            help="path to the Orca IDE CLI")
     dashboard.add_argument("--discovery", choices=("auto", "process", "orca"), default="auto",
@@ -130,8 +136,8 @@ def parser():
     return root
 
 
-def snapshot(state_dir, previous):
-    host = monitor.probe_host()
+def snapshot(state_dir, previous, *, include_gpu_processes=True):
+    host = monitor.probe_host(include_gpu_processes=include_gpu_processes)
     jobs = records.list_runs(state_dir)
     aggregate = None
     for job in jobs:
@@ -368,9 +374,9 @@ def main(argv=None):
             return runner.Job(args, state_dir).run()
         if args.action == "dashboard":
             from . import dashboard
-            dashboard.serve(state_dir, port=args.port, interval=args.interval, orca_cli=args.orca_cli,
-                            discovery=args.discovery, process_scope=args.process_scope,
-                            agent_rules=args.agent_rules)
+            dashboard.serve(state_dir, port=args.port, interval=args.interval,
+                            session_interval=args.session_interval, orca_cli=args.orca_cli,
+                            discovery=args.discovery, process_scope=args.process_scope, agent_rules=args.agent_rules)
         elif args.action == "sessions":
             sessions(args, state_dir)
         elif args.action == "stop":

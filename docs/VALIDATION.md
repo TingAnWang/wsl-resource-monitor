@@ -1,5 +1,56 @@
 # WSL Resource Monitor validation
 
+## 0.6.0 release status
+
+**Dashboard changes accepted on one WSL 2 laptop on 2026-12-20.** Over 16 sampling cycles the dashboard issued 28 external commands, down from 64 in 0.5.0. In an offline chart test, the dashboard built zero plots for a hidden tab’s next frame, down from nine. Of 372 tests in the offline suite, **358 passed** and **14 optional live tests were skipped**. The passes include all 22 distribution checks and a wrapper that ran 57 JavaScript cases.
+
+### What the dashboard queried
+
+The comparison used one window of about 32 seconds per version, running 0.5.0 first and 0.6.0 second. Both used automatic discovery, a two-second base interval, empty job history and one Orca session. With the new defaults, [Orca observations](DASHBOARD.md#orca-sampling-and-freshness) target six seconds while the dashboard still requests shared GPU device readings every base cycle.
+
+| External commands attempted | 0.5.0 | 0.6.0 |
+| --- | ---: | ---: |
+| GPU device readings | 16 | 16 |
+| GPU compute-process list | 16 | 0 |
+| Orca agents | 16 | 6 |
+| Orca terminals | 16 | 6 |
+| **Total** | **64** | **28** |
+
+**GPU query results differed between windows.** Twelve of the 16 device queries timed out in 0.6.0, compared with none in 0.5.0. The dashboard reported unavailable readings and continued sampling. The process list contained 35 rows in 0.5.0 and 35–37 in 0.6.0, with incomplete coverage in both. An earlier comparison with no query timeouts gave the same command counts, but its session count changed from four to two. Neither comparison isolates a CPU saving.
+
+### What the browser displayed
+
+The installed dashboard ran after the source copy was removed. It fit viewport widths of 1,440 and 390 pixels without horizontal overflow. Selecting a process, sorting, paging and searching to zero matches kept all three overall plots and both GPU plots in place. Search retained keyboard focus. Collapsing panels and inspecting with the keyboard kept the three cursors synchronized. The browser showed Orca freshness and froze **age at read** on the inspected frame.
+
+Thirteen API reads covered seven dashboard frames and three Orca attempts. In ten of the twelve pairs of adjacent reads, the session rows and source timestamp stayed identical while the source age increased. The other two pairs captured fresh attempts.
+
+An offline fixture counted plots built for the same 40-process example with a selected process, two sessions, one job and one GPU. A normal visible refresh built nine plots in both versions.
+
+| Action in the fixture | Plots built in 0.5.0 | Plots built in 0.6.0 |
+| --- | ---: | ---: |
+| Receive a frame in a hidden tab | 9 | 0 |
+| Receive a frame with the overall and GPU panels collapsed | 9 | 4 |
+| Select another process | 9 | 4 |
+| Search while keeping the same selection | 9 | 0 |
+
+Independent fixtures also checked that returning to a visible tab redraws the retained view and respects a paused frame. The browser checks did not exercise native tab visibility changes. Plot counts do not measure browser CPU, layout or paint time. These checks establish no memory or battery savings. Other physical machines and browser engines remain unverified.
+
+### Scope of acceptance
+
+Independent review confirmed that a session identity change is reported once after a gap in host sampling and that the paused age label matches the time of the read. Distribution tests covered relocation, reproducible packaging and record-preserving upgrades from 0.2.0 through 0.5.0.
+
+The temporary browser server recorded 101 GET requests and zero POSTs. It refused all POST actions by design. Simulation playback left real tests idle and launched no workloads. The server exited and its temporary installation was removed. The [0.5.0 enforcement results](#050-release-status) below are historical. No live enforcement suite was repeated for 0.6.0.
+
+### Check the dashboard without starting a job
+
+1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `wsl-resource --version` prints `0.6.0`. Read the preflight and open the private dashboard link. The process-only example keeps Orca disabled.
+2. In **Live**, compare [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) with the host cards at the same frame. Missing measurements should appear as gaps or dashes. Zero readings should remain visible. Filter the process list down to no matches. Overall history should continue updating.
+3. Clear the filter, select a process and use **Inspect** to pause at an earlier frame. Sort the rows, change pages if available and select another process. The overall and GPU samples should stay pinned. Collapse both panels, switch browser tabs and return. Expand the panels. The paused frame should still be selected. Choose **Resume** to see current readings. If GPU telemetry is unavailable, the other charts should still work.
+4. With Orca available, try the [two-second base and six-second Orca example](DASHBOARD.md#orca-sampling-and-freshness) with `--port 0` for a separate dashboard on a free port. Watch the Orca observation time and age over several frames. The same cached observation should contribute only one history point. If an attempt fails, check that the next observation starts a new segment.
+5. On a fresh server, open **Simulation** and inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and check that simulated points stay separate. Stop only your test dashboards with Ctrl-C when finished.
+
+These checks require no controlled jobs, GPU workload or system changes.
+
 ## 0.5.0 release status
 
 **Implementation and live checks accepted on one WSL 2 laptop on 2026-12-20.** The [Real limit tests panel](DASHBOARD.md#real-limit-tests) passed all five cases and a separate cancellation check. The tests ran from a temporary installation containing the runtime and dashboard assets, with no test suite or examples in the installed directory.
@@ -30,15 +81,6 @@ Independent checks before and after testing found no tool services, an inactive 
 - A separate browser check with an inert controller verified authenticated same-origin requests and desktop and mobile layouts. It started zero jobs and supplied no enforcement evidence.
 
 Other physical machines and browser engines remain unverified. The checks exercised the fixed local plan only. They did not run a GPU workload, test GPU quotas or establish whole-machine protection. Background host and GPU activity did not determine the results. The [0.4.0](#040-release-status) and [0.3.0](#historical-baseline-for-030) results below cover earlier releases.
-
-### Check the dashboard without starting a job
-
-1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `wsl-resource --version` prints `0.5.0`, read the preflight and open the private dashboard link. Use the installed path printed during setup.
-2. In **Live**, wait for several samples. [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) should show CPU across all logical CPUs, RAM used (total minus available) and swap used (total minus free). Check the readings against the host cards at the same sample. Missing measurements should appear as gaps or dashes. Zero readings should remain visible.
-3. Filter the process list down to no matches. Overall history should remain visible and continue updating. Clear the filter and select a process. Move the **Inspect** slider beside the overall charts. The overall, shared GPU and workload inspectors should agree on sample time where data is available. A missing GPU should leave the CPU, RAM and swap charts usable.
-4. Choose **Resume** to return to current readings. Switch to **Simulation**. On a fresh server, inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and confirm the simulated points stay separate. Stop your test dashboard with Ctrl-C when finished.
-
-These checks use the monitoring view and require no controlled jobs, GPU load or changes to system settings.
 
 ## 0.4.0 release status
 

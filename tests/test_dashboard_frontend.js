@@ -33,6 +33,7 @@ class Element {
   set className(value) { this.setAttribute("class", value); }
   get cells() { return this.children; }
   get firstChild() { return this.children[0]; }
+  get lastElementChild() { return this.children.at(-1); }
   set textContent(value) { this.replaceChildren(String(value)); }
   get textContent() { return this.children.map(c => c.textContent ?? c).join(""); }
   append(...items) { for (const item of items) this.insertBefore(item, null); }
@@ -44,8 +45,20 @@ class Element {
     this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, item);
   }
   replaceChildren(...items) { this.children = []; this.append(...items); }
+  replaceWith(item) {
+    this.parent.insertBefore(item, this);
+    this.remove();
+  }
+  contains(item) {
+    for (let node = item; node; node = node.parent) if (node === this) return true;
+    return false;
+  }
+  focus() { this.ownerDocument.activeElement = this; }
   remove() {
-    if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);
+    if (!this.parent) return;
+    if (this.contains(this.ownerDocument?.activeElement)) this.ownerDocument.activeElement = null;
+    this.parent.children = this.parent.children.filter(c => c !== this);
+    this.parent = null;
   }
   addEventListener(name, cb) { this.listeners[name] = cb; }
   click() {
@@ -86,6 +99,13 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
   let id = 0;
   let now = 0;
   let reply = first;
+  let plots = 0;
+  class Svg extends Element {
+    setAttribute(key, value) {
+      if (key === "class" && value === "plot") plots++;
+      super.setAttribute(key, value);
+    }
+  }
   const location = { pathname: "/", hash };
   function schedule(cb, repeat) { timers.set(++id, { cb, repeat }); return id; }
   const context = {
@@ -93,7 +113,8 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
     window: new Element("window"),
     document: Object.assign(new Element("document"), {
       body: new Element("body"), getElementById: $,
-      createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag)
+      createElement: tag => Object.assign(new Element(tag), { ownerDocument: context.document }),
+      createElementNS: (_, tag) => new Svg(tag)
     }),
     history: { replaceState: (_, __, url) => { location.replaced = url; location.hash = ""; } },
     sessionStorage: {
@@ -117,10 +138,11 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
       return { status, ok: status === 200, json: async () => reply };
     }
   };
+  for (const el of elements.values()) el.ownerDocument = context.document;
   script.runInNewContext(context);
   await flush();
   return {
-    $, location, requests, limitRequests, storage,
+    $, location, requests, limitRequests, storage, plotCount: () => plots,
     visibility(hidden) {
       context.document.hidden = hidden;
       context.document.listeners.visibilitychange();
@@ -153,6 +175,17 @@ function frame(sequence, overrides = {}) {
 function session(cpu, instance = "A") {
   return { id: "s1", instance_key: instance, name: "codex 1234", mapping_status: "verified",
     metrics: { cpu_percent_one_core: cpu, cpu_percent_machine: cpu / 8, memory_bytes: 64 * MiB, tasks: 15 } };
+}
+function orcaFrame(sequence, observation, source = {}, changes = {}) {
+  const first = 1 + 3 * (observation - 1);
+  return frame(sequence, {
+    session_sampling: {
+      sequence: observation, timestamp_utc: observation ? frame(first).timestamp_utc : null,
+      status: "ok", interval_seconds: 6, age_seconds: observation ? Math.max(0, sequence - first) * 2 : null,
+      warnings: [], ...source
+    },
+    sessions: [session(10 * observation)], ...changes
+  });
 }
 const job = {
   id: "j1", name: "Controlled build", status: "running", record_consistent: true,
@@ -340,6 +373,143 @@ test("a long pause pins one sample in the same rolling window while polling cont
   assert.equal($("history").max, "179");
   assert.match($("cpuChart").textContent, /185%/);
   assert.equal(paths($("cpuChart"), "usage").length, 2, "gap after pinned sample");
+});
+
+test("Orca history follows source attempts while host, GPU and jobs keep the shared two-second cursor", async () => {
+  const sample = i => orcaFrame(i, Math.ceil(i / 3), {}, {
+    jobs: [job], host: { ...wslHost, cpu_percent_all_cores: i, gpu: { devices: [device] } }
+  });
+  const { $, next, tick } = await dashboard(sample(1));
+  const observationTime = $("overallHistory").attrs["aria-valuetext"].slice(-8);
+  await next(sample(2));
+  await next(sample(3));
+  assert.match($("sessionSampling").textContent, /Orca · ok · cached.*age 4 s.*6 s target/);
+  assert.ok($("context").textContent.includes("cached · " + observationTime));
+  assert.equal(paths($("cpuChart"), "axis")[0].textContent, "First sample" + observationTime);
+  assert.doesNotMatch(paths($("cpuChart"), "usage")[0].attrs.d, /L/);
+  tick(2000);
+  assert.match($("sessionSampling").textContent, /age 6 s/);
+  await next(sample(4));
+  const end = $("gpuHistory").attrs["aria-valuetext"].slice(-8);
+  await next(sample(5));
+  assert.equal($("history").max, "4");
+  assert.equal(paths($("cpuChart"), "axis")[0].textContent, observationTime + end);
+  assert.equal(paths($("cpuChart"), "usage")[0].attrs.d.split("L").length, 2);
+  assert.match($("cpuChart").textContent, /20%/);
+  $("overallHistory").scrub(2);
+  assert.equal(paths($("cpuChart"), "cursor")[0].attrs.d, "M2 0V122");
+  assert.match($("cpuChart").textContent, /10%/);
+  assert.equal(overallValues($)[0], "3%");
+  for (const id of ["gpuUtilChart", "overallCpuChart"]) {
+    assert.equal(paths($(id), "usage")[0].attrs.d.split("L").length, 5);
+    assert.equal(paths($(id), "cursor")[0].attrs.d, "M200 0V122");
+  }
+  const frozen = $("sessionSampling").textContent;
+  assert.match(frozen, /cached.*age at read 4 s/);
+  tick(2000);
+  await next(sample(6));
+  assert.equal($("sessionSampling").textContent, frozen);
+  $("jobs").click();
+  assert.equal(paths($("cpuChart"), "usage")[0].attrs.d.split("L").length, 5);
+  $("sessions").click();
+  $("gpuHistory").scrub(3);
+  assert.equal(paths($("cpuChart"), "cursor")[0].attrs.d, "M398 0V122");
+  assert.doesNotMatch($("sessionSampling").textContent, /cached/);
+  $("latest").click();
+  assert.equal($("history").max, "5");
+  assert.match($("sessionSampling").textContent, /cached.*age 4 s/);
+});
+
+test("Orca age and warnings survive cached ticks and distinguish stale, unavailable, disabled and legacy data", async () => {
+  const { $, next, tick } = await dashboard(orcaFrame(0, 0, { status: "waiting" }, {
+    timestamp_utc: null, sampling: { status: "waiting", age_seconds: null }
+  }));
+  const note = $("sessionSampling");
+  assert.equal(note.textContent, "Orca · waiting");
+  await next(orcaFrame(1, 0, { status: "disabled" }));
+  assert.equal(note.textContent, "Orca · disabled");
+  assert.equal($("sessionCount").textContent, "0");
+  const partial = { status: "partial", warnings: ["<partial>"] };
+  await next(orcaFrame(2, 1, partial));
+  assert.match(note.textContent, /partial.*cached.*age 2 s.*<partial>/);
+  assert.equal(note.descendants().length, 1);
+  tick(13000);
+  await next(orcaFrame(2, 1, partial));
+  assert.match(note.textContent, /stale.*age 15 s/);
+  await next(orcaFrame(3, 1, partial));
+  assert.match(note.textContent, /stale.*age 15 s.*<partial>/);
+  await next(orcaFrame(4, 2, { status: "unavailable", warnings: ["Missing CLI."] }));
+  assert.equal($("sessionCount").textContent, "0");
+  assert.equal($("charts").hidden, true);
+  assert.match(note.textContent, /unavailable.*Missing CLI/);
+  await next(orcaFrame(7, 3, { age_seconds: null }));
+  assert.match(note.textContent, /age unknown/);
+  assert.equal(paths($("memoryChart"), "usage").length, 2);
+  await next(orcaFrame(8, 4, { timestamp_utc: null }));
+  assert.match(note.textContent, /error/);
+  assert.equal($("sessionCount").textContent, "0");
+  await next(frame(1, { sessions: [session(75)] }));
+  await next(frame(2, { sessions: [session(0)] }));
+  assert.equal(note.hidden, true);
+  assert.match(paths($("cpuChart"), "usage")[0].attrs.d, /L/);
+  assert.match($("cpuChart").textContent, /one core0%/);
+});
+
+test("Orca outages without a fresh global frame are visible, split trends and preserve the inspected frame", async () => {
+  const { $, next } = await dashboard(orcaFrame(1, 1));
+  await next(orcaFrame(2, 1));
+  const failed = orcaFrame(2, 2, { status: "error", warnings: ["Source failed."] },
+    { sampling: { status: "error", age_seconds: 4 } });
+  await next(failed);
+  assert.equal($("history").max, "1");
+  assert.match($("sessionSampling").textContent, /error.*Source failed/);
+  assert.equal($("sessionCount").textContent, "0");
+  assert.equal($("cpuChart").textContent, "");
+  $("freeze").click();
+  assert.match($("sessionSampling").textContent, /ok.*cached/);
+  assert.match($("cpuChart").textContent, /10%/);
+  await next(failed);
+  await next(orcaFrame(3, 3, {}, { timestamp_utc: frame(7).timestamp_utc }));
+  assert.match($("cpuChart").textContent, /10%/);
+  $("latest").click();
+  assert.match($("cpuChart").textContent, /30%/);
+  assert.equal(paths($("memoryChart"), "usage").length, 2);
+  await next(orcaFrame(4, 4, {}, { timestamp_utc: frame(10).timestamp_utc }));
+  assert.match(paths($("memoryChart"), "usage")[1].attrs.d, /L/);
+  await next(orcaFrame(1, 1));
+  assert.equal($("history").max, "0");
+  assert.equal(paths($("memoryChart"), "usage").length, 1);
+});
+
+test("source gaps use the Orca interval and identity even when the host skips ticks", async () => {
+  const { $, next } = await dashboard(orcaFrame(1, 1));
+  const lines = () => paths($("memoryChart"), "usage").map(line => line.attrs.d);
+  await next(orcaFrame(5, 2, { timestamp_utc: frame(5).timestamp_utc }));
+  assert.match(lines()[0], /L/, "eight seconds is within three Orca intervals");
+  await next(orcaFrame(10, 4));
+  assert.equal(lines().length, 2, "missed Orca attempt");
+  await next(orcaFrame(20, 5, { timestamp_utc: frame(20).timestamp_utc }));
+  assert.equal(lines().length, 3, "long Orca outage");
+  for (const [i, key] of [[6, "B"], [7, null], [8, "  "], [9, "  "]]) {
+    const seq = 20 + (i - 5) * 3;
+    await next(orcaFrame(seq, i, { timestamp_utc: frame(seq).timestamp_utc }, { sessions: [session(0, key)] }));
+    assert.equal(lines().length, 1);
+    assert.doesNotMatch(lines()[0], /L/);
+  }
+});
+
+test("a duplicate global failure during a cached Orca interval survives the next cached tick", async () => {
+  for (const status of ["ok", "error"]) {
+    const { $, next } = await dashboard(orcaFrame(1, 1));
+    await next(orcaFrame(1, 1, { age_seconds: 2 }, { sampling: { status, age_seconds: 2 } }));
+    await next(orcaFrame(2, 1));
+    await next(orcaFrame(3, 1));
+    await next(orcaFrame(4, 2));
+    const lines = paths($("cpuChart"), "usage");
+    assert.equal(lines.length, status === "error" ? 2 : 1);
+    assert.equal(lines[0].attrs.d.includes("L"), status === "ok");
+    assert.equal($("history").max, "3");
+  }
 });
 
 test("all six simulations remain local, deterministic, scrub correctly and stop at their endpoints", async () => {
@@ -1124,6 +1294,160 @@ test("overall history shares the 180-frame bound and clears old charts on server
   assert.deepEqual(overallPaths($).map(lines => lines.length), [1, 1, 1]);
 });
 
+test("hidden Live retains errors and fresh samples, then draws once and respects the pinned inspector", async () => {
+  const sample = i => processFrame(i, [processRow(407, "worker", { cpu_percent_one_core: i })], {},
+    { host: { ...wslHost, cpu_percent_all_cores: i, gpu: { devices: [device] } } });
+  const { $, next, visibility, plotCount, tick } = await dashboard(sample(1));
+  const start = plotCount();
+  const age = $("age").textContent;
+  visibility(true);
+  tick(4000);
+  await next(sample(2));
+  await next({ ...sample(2), sampling: { status: "error", age_seconds: 2 } });
+  await next(sample(3));
+  assert.equal(plotCount(), start);
+  assert.equal($("age").textContent, age);
+  assert.equal($("history").max, "0");
+  visibility(false);
+  assert.equal(plotCount(), start + 9);
+  assert.equal($("history").max, "2");
+  assert.equal(overallValues($)[0], "3%");
+  assert.equal(paths($("cpuChart"), "chartValue")[0].textContent, "3%");
+  for (const id of ["cpuChart", "gpuVramChart", "overallRamChart"]) {
+    assert.equal(paths($(id), "usage").length, 2);
+  }
+  $("history").scrub(0);
+  const pinned = $("sampleTime").textContent;
+  const before = plotCount();
+  visibility(true);
+  for (let i = 4; i <= 185; i++) await next(sample(i));
+  assert.equal(plotCount(), before);
+  visibility(false);
+  assert.equal($("sampleTime").textContent, pinned);
+  assert.equal(overallValues($)[0], "1%");
+  $("latest").click();
+  assert.equal($("history").max, "179");
+  assert.equal(paths($("cpuChart"), "chartValue")[0].textContent, "185%");
+  assert.equal(paths($("cpuChart"), "usage").length, 2, "eviction gap after the pinned sample");
+});
+
+test("collapsed panels skip only their plots and expand on the current GPU and shared cursor", async () => {
+  const sample = (i, devices) => frame(i, { sessions: [session(i * 10)],
+    host: { ...wslHost, cpu_percent_all_cores: i, gpu: { devices } } });
+  const { $, next, plotCount } = await dashboard(sample(1, [device]));
+  $("overallToggle").click();
+  $("gpuToggle").click();
+  let before = plotCount();
+  await next(sample(2, [device, secondDevice]));
+  assert.equal(plotCount(), before + 2, "only the selected session");
+  assert.equal($("gpuChoice").hidden, false);
+  $("gpuSelect").choose(1);
+  await next(sample(3, [secondDevice, device]));
+  assert.equal($("gpuSelect").value, "key/second");
+  assert.equal($("overallTime").textContent, "Sample · " + $("sampleTime").textContent);
+  assert.equal($("gpuTime").textContent, "Sample · " + $("sampleTime").textContent);
+  assert.equal($("gpuHistory").value, "2");
+  $("overallHistory").scrub(1);
+  assert.equal($("gpuHistory").value, "1");
+  assert.match($("gpuTime").textContent, /Paused/);
+  await next(sample(4, [device]));
+  before = plotCount();
+  $("gpuToggle").click();
+  assert.equal(plotCount(), before + 2, "expand GPU alone");
+  assert.equal(paths($("gpuUtilChart"), "chartValue")[0].textContent, "86%");
+  assert.equal(paths($("gpuUtilChart"), "cursor")[0].attrs.d, "M200 0V122");
+  $("overallToggle").click();
+  assert.equal(plotCount(), before + 5, "expand overall alone");
+  assert.equal(overallValues($)[0], "2%");
+  assert.equal(paths($("overallCpuChart"), "cursor")[0].attrs.d, "M200 0V122");
+  $("gpuToggle").click();
+  $("latest").click();
+  assert.equal($("gpuSelect").value, "");
+  $("gpuToggle").click();
+  assert.match($("gpuNote").textContent, /absent/);
+  assert.equal(paths($("gpuUtilChart"), "chartValue")[0].textContent, "—");
+  assert.equal(overallValues($)[0], "4%");
+});
+
+test("pinned list interactions rebuild only changed inspectors and preserve focus and the shared cursor", async () => {
+  const rows = [ordinary, custom, builtin, ...Array.from({ length: 26 }, (_, i) =>
+    processRow(1000 + i, "worker-" + i, { cpu_percent_one_core: 1 }))];
+  const sample = i => processFrame(i, rows, { mode: "auto" }, {
+    host: { ...wslHost, cpu_percent_all_cores: i, gpu: { devices: [device, secondDevice] } },
+    jobs: [job], sessions: [session(i * 10)], events: [{ message: "Event " + i }]
+  });
+  const { $, next, plotCount } = await dashboard(sample(1));
+  await next(sample(2));
+  $("overallHistory").scrub(0);
+  await next(sample(3));
+  const protectedIds = [...overallCharts, "gpuUtilChart", "gpuVramChart", "events", "host"];
+  const originals = protectedIds.map(id => $(id).firstChild);
+  const time = $("sampleTime").textContent;
+  function action(count, change) {
+    const before = plotCount();
+    change();
+    assert.equal(plotCount() - before, count);
+    protectedIds.forEach((id, i) => assert.equal($(id).firstChild, originals[i], id));
+    assert.equal($("overallTime").textContent, time);
+    assert.equal($("gpuTime").textContent, time);
+    for (const id of ["overallHistory", "gpuHistory", "history"]) {
+      assert.equal($(id).max, "1");
+      assert.equal($(id).value, "0");
+    }
+  }
+  const button = i => $("rows").children[i].cells[0].firstChild;
+  const selected = button(1);
+  const title = selected.firstChild;
+  selected.focus();
+  action(4, () => selected.click());
+  assert.equal(selected.attrs["aria-pressed"], "true");
+  assert.equal(button(0).attrs["aria-pressed"], "false");
+  assert.equal(selected.firstChild, title);
+  assert.equal(selected.ownerDocument.activeElement, selected);
+  action(0, () => selected.click());
+  const inspector = $("cpuChart").firstChild;
+  const moved = button(2);
+  moved.focus();
+  action(0, () => $("processSort").change("memory_bytes"));
+  assert.equal(button(0), moved);
+  assert.equal(moved.ownerDocument.activeElement, moved, "a reinserted button regains focus");
+  action(0, () => $("agentsOnly").change(true));
+  assert.deepEqual(names($), ["codex", "python3"]);
+  $("processSearch").focus();
+  action(0, () => $("processSearch").scrub("python"));
+  assert.equal($("processSearch").ownerDocument.activeElement, $("processSearch"));
+  assert.equal(button(0).firstChild, title);
+  assert.equal($("cpuChart").firstChild, inspector);
+  action(4, () => $("processSearch").scrub("codex"));
+  assert.equal($("name").textContent, "codex");
+  action(0, () => $("processSearch").scrub(""));
+  action(0, () => $("agentsOnly").change(false));
+  action(0, () => $("processNext").click());
+  assert.equal($("locateProcess").hidden, false);
+  action(4, () => button(0).click());
+  const pageTwo = $("name").textContent;
+  assert.equal($("locateProcess").hidden, true);
+  action(0, () => $("processPrev").click());
+  action(0, () => $("locateProcess").click());
+  assert.equal(names($)[0], pageTwo);
+  action(0, () => $("processOrder").click());
+  action(2, () => $("sessions").click());
+  assert.match($("cpuChart").textContent, /one core10%/);
+  action(2, () => $("jobs").click());
+  assert.equal($("name").textContent, job.name);
+  action(4, () => $("processes").click());
+  assert.equal($("name").textContent, pageTwo);
+  const current = $("cpuChart").firstChild;
+  const before = plotCount();
+  $("gpuSelect").choose(1);
+  assert.equal(plotCount() - before, 2, "GPU selection affects only GPU plots and card");
+  assert.equal($("cpuChart").firstChild, current);
+  assert.equal($("overallCpuChart").firstChild, originals[0]);
+  assert.equal($("host").firstChild, originals.at(-1));
+  assert.match($("host").lastElementChild.textContent, /Other GPU/);
+  assert.equal($("gpuTime").textContent, time);
+});
+
 const limitIds = ["cpu", "memory", "tasks", "timeout", "shared"];
 const runId = "a".repeat(32);
 function testStatus(state = "idle", selection = "cpu", changes = {}) {
@@ -1167,6 +1491,43 @@ async function limitDashboard(initial = testStatus(), crypto = webcrypto) {
     async poll(data = api.get, ms = 1000) { api.get = data; app.tick(ms); await flush(); }
   };
 }
+
+test("hidden playback and an in-flight status response resume without replaying actions or mixing live data", async () => {
+  const { $, api, click, poll, next, visibility, posts, limitRequests, plotCount } = await limitDashboard();
+  await click("simulation");
+  await click("playback");
+  const pending = delayed();
+  await poll(pending.promise);
+  const before = plotCount();
+  const count = limitRequests.length;
+  const clock = Number($("timeline").value);
+  const state = $("limitState").textContent;
+  visibility(true);
+  pending.resolve(testStatus("running"));
+  await flush();
+  await poll(undefined, 6000);
+  await poll();
+  await next(orcaFrame(2, 1));
+  await next(orcaFrame(4, 2));
+  await click("limitStop");
+  assert.equal(plotCount(), before);
+  assert.equal($("limitState").textContent, state);
+  assert.equal(limitRequests.length, count);
+  api.get = testStatus("finished");
+  visibility(false);
+  assert.equal($("limitStop").disabled, true, "deferred report is stale");
+  await flush();
+  assert.equal(plotCount(), before + 2);
+  assert.equal(Number($("timeline").value), clock + 2);
+  assert.equal($("control").textContent, "Simulation");
+  assert.match($("limitState").textContent, /Passed/);
+  assert.equal(limitRequests.length, count + 1);
+  assert.equal(posts().length, 0);
+  await click("live");
+  assert.equal($("history").max, "2");
+  assert.equal(paths($("cpuChart"), "chartValue")[0].textContent, "20%");
+  assert.match($("sessionSampling").textContent, /Orca · ok/);
+});
 
 test("real tests never auto-start and use one authenticated read loop independent of examples and snapshots", async () => {
   const { $, click, poll, next, visibility, posts, requests, limitRequests } = await limitDashboard();

@@ -210,6 +210,9 @@ class Sampling(unittest.TestCase):
         self.assertEqual(initial["sequence"], 0)
         self.assertIsNone(initial["timestamp_utc"])
         self.assertEqual(initial["sampling"], {"status": "waiting", "age_seconds": None, "warnings": []})
+        self.assertEqual(initial["session_sampling"], {
+            "status": "waiting", "sequence": 0, "age_seconds": None, "timestamp_utc": None,
+            "interval_seconds": 6, "warnings": []})
         raw = self.observer.return_value
         raw["sessions"][0].update(env=PRIVATE, prompt=PRIVATE, preview=PRIVATE, argv=[PRIVATE])
         raw["sessions"][0]["members"][0]["private"] = PRIVATE
@@ -247,11 +250,12 @@ class Sampling(unittest.TestCase):
     def test_accepted_probes_once_with_bounded_private_baselines(self):
         self.observer.return_value["sessions"][0]["preview"] = PRIVATE
         self.tick()
-        self.jobs.assert_called_once_with(Path("unused"), {})
-        self.observer.assert_called_once_with(None, orca_cli="/fixture/orca")
+        self.jobs.assert_called_once_with(Path("unused"), {}, include_gpu_processes=False)
+        self.observer.assert_called_once_with(None, orca_cli="/fixture/orca", optional=False)
         for _ in range(3):
             self.sampler.read()
         self.assertEqual(self.jobs.call_count, 1)
+        self.clock.monotonic.return_value = 16
         self.tick()
         previous = self.jobs.call_args.args[1]
         self.assertEqual(set(previous), {JOB_ID, "aggregate"})
@@ -260,6 +264,96 @@ class Sampling(unittest.TestCase):
         observed = self.observer.call_args.args[0]
         self.assertEqual(observed["sessions"][0]["members"][0]["cpu_ticks"], 75)
         self.assertNotIn(PRIVATE, json.dumps(observed))
+
+    def test_cached_warning_age_and_events_use_independent_source_sequence(self):
+        source = self.observer.return_value
+        source["warnings"] = [PRIVATE]
+        first = self.tick()
+        info = first["session_sampling"]
+        self.assertEqual((info["sequence"], info["status"], info["age_seconds"]), (1, "partial", 0))
+        self.assertEqual(info["timestamp_utc"], first["timestamp_utc"])
+        self.assertTrue(info["warnings"])
+        source["warnings"] = []
+        source["sessions"][0]["instance_key"] = "d" * 64
+        for i, when in enumerate((12, 14, 15.999), 2):
+            self.clock.monotonic.return_value = when
+            cached = self.tick()
+            self.assertEqual(cached["sequence"], i)
+            self.assertEqual(cached["sampling"]["age_seconds"], 0)
+            self.assertEqual(cached["sampling"]["status"], "partial")
+            self.assertEqual(cached["sessions"], first["sessions"])
+            self.assertEqual(cached["session_sampling"], {**info, "age_seconds": when - 10})
+            self.assertEqual(cached["events"], [])
+        self.observer.assert_called_once()
+        self.clock.monotonic.return_value = 16
+        current = self.tick()
+        self.assertEqual(current["session_sampling"]["sequence"], 2)
+        self.assertEqual(current["session_sampling"]["status"], "ok")
+        self.assertEqual(current["session_sampling"]["warnings"], [])
+        self.assertEqual(current["sampling"]["status"], "ok")
+        self.assertEqual([e["kind"] for e in current["events"]], ["instance"])
+        self.clock.monotonic.return_value = 18.25
+        self.assertEqual(self.sampler.read()["session_sampling"]["age_seconds"], 2.25)
+        self.assertEqual(self.tick()["events"], current["events"])
+        self.assertEqual(self.jobs.call_count, 6)
+        self.assertEqual(self.observer.call_count, 2)
+        self.assertEqual(first["sessions"][0]["instance_key"], "a" * 64)
+        self.assertEqual(first["session_sampling"]["age_seconds"], 0)
+
+    def test_source_observation_time_and_frame_publish_together(self):
+        first = self.tick()
+        self.clock.monotonic.return_value = 16
+        while_collecting = []
+
+        def slow(previous, **kwargs):
+            self.clock.monotonic.return_value = 17.25
+            while_collecting.append(self.sampler.read())
+            return observation(2)
+
+        self.observer.side_effect = slow
+        current = self.tick()
+        old, = while_collecting
+        self.assertEqual(old["session_sampling"], {**first["session_sampling"], "age_seconds": 7.25})
+        self.assertEqual(old["sequence"], 1)
+        self.assertEqual(current["sequence"], 2)
+        self.assertEqual(current["session_sampling"]["sequence"], 2)
+        self.assertEqual(current["session_sampling"]["age_seconds"], 1.25)
+
+    def test_effective_session_interval_and_delayed_tick_do_not_backfill(self):
+        self.sampler = dashboard.Sampler(Path("unused"), 9, session_interval=0.1)
+        for when, expected in ((10, 1), (18.9, 1), (19, 2), (150, 3), (152, 3), (159, 4)):
+            self.clock.monotonic.return_value = when
+            source = self.tick()["session_sampling"]
+            self.assertEqual(source["interval_seconds"], 9)
+            self.assertEqual(source["sequence"], expected)
+            self.assertEqual(self.observer.call_count, expected)
+        for bad in (0, -1, 0.09, float("nan"), float("inf"), True, None, 31536001):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                dashboard.Sampler(Path("unused"), 2, session_interval=bad)
+
+    def test_bad_identity_and_incomplete_metadata_cannot_become_a_rate_baseline(self):
+        self.tick()
+        for when, key in ((16, "boot_id"), (28, "metadata_complete")):
+            bad = observation(1)
+            if key == "boot_id":
+                bad["boot_id"] = None
+            else:
+                bad["coverage"]["metadata_complete"] = False
+            self.clock.monotonic.return_value = when
+            self.observer.return_value = bad
+            gap = self.tick()
+            self.assertEqual(gap["session_sampling"]["status"], "unavailable")
+            self.assertEqual(gap["sampling"]["status"], "partial")
+            self.assertIsNone(gap["sessions"][0]["instance_key"])
+            self.assertTrue(all(v is None for v in gap["sessions"][0]["metrics"].values()))
+            self.assertIsNone(self.sampler._observed)
+            self.assertEqual(gap["events"], [])
+            self.observer.return_value = observation(0)
+            self.clock.monotonic.return_value = when + 6
+            recovered = self.tick()
+            self.assertIsNone(self.observer.call_args.args[0])
+            self.assertIsNone(recovered["sessions"][0]["metrics"]["cpu_percent_one_core"])
+            self.assertEqual(recovered["events"], [])
 
     def test_bad_numbers_and_unknown_limits(self):
         source = self.jobs.return_value
@@ -307,6 +401,7 @@ class Sampling(unittest.TestCase):
         self.assertEqual(session["metrics"]["memory_bytes"], 1024)
         self.assertIn("second CPU sample", " ".join(session["coverage"]))
         source["coverage"]["metadata_complete"] = False
+        self.clock.monotonic.return_value = 16
         missing, = self.tick()["sessions"]
         self.assertEqual(missing["mapping_status"], "unavailable")
         self.assertFalse(any(missing["metrics"].values()))
@@ -319,6 +414,7 @@ class Sampling(unittest.TestCase):
         row, = self.tick()["sessions"]
         self.assertIsNone(row["metrics"]["tasks"])
         source["sessions"] *= 2
+        self.clock.monotonic.return_value = 16
         frame = self.tick()
         self.assertEqual(frame["sessions"], [])
         self.assertIn("truncated", " ".join(frame["sampling"]["warnings"]))
@@ -508,7 +604,7 @@ class Sampling(unittest.TestCase):
         self.clock.monotonic.return_value = 16
         self.assertEqual(self.sampler.read()["sampling"]["status"], "error")
 
-        def slow(*args):
+        def slow(*args, **kwargs):
             self.clock.monotonic.return_value = 19
             return controlled()
 
@@ -531,17 +627,38 @@ class Sampling(unittest.TestCase):
         self.assertEqual(len(frame["sessions"]), 1)
         self.observer.side_effect = RuntimeError(PRIVATE)
         self.clock.monotonic.return_value = 12
+        cached = self.tick()
+        self.assertEqual(cached["sampling"]["status"], "error")
+        self.assertEqual(cached["sequence"], frame["sequence"])
+        self.assertEqual(cached["sessions"], frame["sessions"])
+        self.assertEqual(cached["session_sampling"]["sequence"], 1)
+        self.assertEqual(cached["session_sampling"]["age_seconds"], 2)
+        self.observer.assert_called_once()
+        self.clock.monotonic.return_value = 16
         error = self.tick()
         self.assertEqual(error["sampling"]["status"], "error")
-        self.assertEqual(error["sampling"]["age_seconds"], 2)
+        self.assertEqual(error["sampling"]["age_seconds"], 6)
         self.assertEqual(error["sequence"], frame["sequence"])
+        self.assertEqual(error["timestamp_utc"], frame["timestamp_utc"])
+        self.assertEqual(error["sessions"], [])
+        failed = error["session_sampling"]
+        self.assertEqual((failed["sequence"], failed["status"], failed["age_seconds"]), (2, "error", 0))
+        self.assertTrue(failed["warnings"])
+        self.assertIsNone(self.sampler._observed)
         self.jobs.side_effect = None
+        self.clock.monotonic.return_value = 18
         partial = self.tick()
         self.assertEqual(partial["sampling"]["status"], "partial")
         self.assertEqual(partial["sessions"], [])
+        self.assertEqual(partial["session_sampling"], {**failed, "age_seconds": 2})
+        self.assertEqual(partial["events"], [])
         self.assertEqual(self.jobs.call_args.args[1], {})
         self.observer.side_effect = None
-        self.assertEqual(self.tick()["sampling"]["status"], "ok")
+        self.clock.monotonic.return_value = 22
+        recovered = self.tick()
+        self.assertEqual(recovered["sampling"]["status"], "ok")
+        self.assertEqual(recovered["session_sampling"]["sequence"], 3)
+        self.assertEqual(recovered["events"], [])
         self.assertIsNone(self.observer.call_args.args[0])
 
     def test_orca_metadata_failure_without_host_does_not_publish_empty_success(self):
@@ -552,6 +669,10 @@ class Sampling(unittest.TestCase):
         self.assertEqual(frame["sampling"]["status"], "error")
         self.assertIsNone(frame["sampling"]["age_seconds"])
         self.assertEqual(frame["sequence"], 0)
+        self.assertEqual(frame["session_sampling"]["status"], "unavailable")
+        self.assertEqual(frame["session_sampling"]["sequence"], 1)
+        self.assertIsNotNone(frame["session_sampling"]["timestamp_utc"])
+        self.assertEqual(frame["session_sampling"]["age_seconds"], 0)
 
 
 class HTTPTests(unittest.TestCase):
@@ -659,14 +780,17 @@ class DashboardCLI(unittest.TestCase):
         with mock.patch.object(dashboard, "serve") as serve, mock.patch.object(
                 cli.records, "default_state_dir", return_value=Path("unused")):
             self.assertEqual(cli.main(["dashboard"]), 0)
-            serve.assert_called_once_with(Path("unused"), port=8765, interval=2, orca_cli=None,
+            serve.assert_called_once_with(Path("unused"), port=8765, interval=2, session_interval=6, orca_cli=None,
                                           discovery="auto", process_scope="user", agent_rules=None)
             self.assertEqual(cli.main(["dashboard", "--port", "0", "--interval", "0.5",
-                                       "--orca-cli", "./fixture"]), 0)
-            serve.assert_called_with(Path("unused"), port=0, interval=.5, orca_cli="./fixture",
+                                       "--session-interval", "3.25", "--orca-cli", "./fixture"]), 0)
+            serve.assert_called_with(Path("unused"), port=0, interval=.5, session_interval=3.25, orca_cli="./fixture",
                                      discovery="auto", process_scope="user", agent_rules=None)
             for option, value in (("--port", "-1"), ("--port", "65536"), ("--port", "1.2"),
                                   ("--interval", "0"), ("--interval", "NaN"), ("--interval", "inf"),
+                                  ("--session-interval", "-1"), ("--session-interval", "0.09"),
+                                  ("--session-interval", "0"), ("--session-interval", "NaN"),
+                                  ("--session-interval", "inf"), ("--session-interval", "31536001"),
                                   ("--host", "0.0.0.0"), ("--orca-cli", "orca"), ("--record", "1")):
                 with self.subTest(option=option, value=value), contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit) as error:
@@ -678,7 +802,8 @@ class DashboardCLI(unittest.TestCase):
         output = io.StringIO()
         seen = []
 
-        def probe(state_dir, previous):
+        def probe(state_dir, previous, *, include_gpu_processes):
+            self.assertFalse(include_gpu_processes)
             # An HTTP request must finish even while the single sampler is
             # inside a probe. A second turn sees the published first result.
             if jobs.call_count > 2:

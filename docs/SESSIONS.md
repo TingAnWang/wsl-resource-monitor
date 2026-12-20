@@ -22,6 +22,8 @@ Use the Orca IDE executable from `--orca-cli PATH`, `ORCA_CLI_COMMAND` or the in
 
 `sessions status` takes one snapshot. `sessions monitor` starts immediately, defaults to a two-second interval and repeats until interrupted or the requested duration elapses. Both timing options accept finite seconds from 0.1 through 31536000. Allow for the time spent collecting a sample. Ctrl-C ends monitoring with exit 130 and leaves agents alone. `--json` writes one JSON object per snapshot to stdout.
 
+The [dashboard's Orca observations](DASHBOARD.md#orca-sampling-and-freshness) have a separate schedule. They default to a six-second target and never run faster than the dashboard's base interval. A cached reading may appear across several host frames. Use `dashboard --session-interval 10` to request ten seconds between checks. This leaves `sessions monitor --interval` and its recording schedule unchanged.
+
 Read the mapping and coverage alongside each measurement.
 
 - `orca:ID` uses an Orca session ID. A `terminal:HANDLE` fallback identifies a terminal, which may host different conversations over time. An `unmapped:` row has no reliable identity. A separate instance key distinguishes process lifetimes. A title or matching display name cannot prove a session.

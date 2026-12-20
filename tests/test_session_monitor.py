@@ -394,6 +394,23 @@ class MetadataTests(Fixture):
         self.assertFalse(snapshot["coverage"]["metadata_complete"])
         self.query.assert_not_called()
 
+    def test_resolve_once_per_pair_and_skip_unusable_optional_cli_before_procfs(self):
+        with (patch.object(monitor, "_executable", wraps=monitor._executable) as resolve,
+              patch.object(monitor.os, "access", return_value=False) as access,
+              patch.object(monitor, "_boot", wraps=monitor._boot) as boot):
+            self.assertIsNone(monitor.probe_sessions(proc_root=self.proc, orca_cli=sys.executable, optional=True))
+            self.query.assert_not_called()
+            boot.assert_not_called()
+            resolve.assert_called_once_with(sys.executable)
+            access.assert_called_once_with(str(Path(sys.executable).resolve()), os.X_OK)
+            self.assertTrue(self.snap()["coverage"]["metadata_complete"])
+            self.assertEqual(resolve.call_count, 2)
+            self.assertEqual(self.query.call_count, 2)
+            self.assertEqual(self.query.call_args_list[0].args[0], self.query.call_args_list[1].args[0])
+            self.assertFalse(monitor.probe_sessions(proc_root=self.proc, orca_cli=object())[
+                "coverage"]["metadata_complete"])
+            self.assertEqual(self.query.call_count, 2)
+
     def test_malformed_row_and_caps(self):
         self.terminals.append({"handle": [PRIVATE]})
         self.unknown("metadata_incomplete")
