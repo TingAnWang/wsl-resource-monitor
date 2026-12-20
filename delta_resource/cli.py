@@ -1,6 +1,8 @@
 """Command-line interface for controlled jobs and read-only observations."""
 
 import argparse
+from contextlib import ExitStack
+from itertools import batched, chain
 import json
 import math
 import os
@@ -136,10 +138,7 @@ def parser():
     return root
 
 
-def snapshot(state_dir, previous, *, include_gpu_processes=True):
-    host = monitor.probe_host(include_gpu_processes=include_gpu_processes)
-    jobs = records.list_runs(state_dir)
-    aggregate = None
+def _candidates(jobs):
     for job in jobs:
         if job.get("record_consistent") is False:
             job["status"] = "inconsistent"
@@ -152,22 +151,118 @@ def snapshot(state_dir, previous, *, include_gpu_processes=True):
             job["status"] = "incomplete" if job.get("lifecycle") != "stale" else "stale"
             job.pop("sample", None)
             continue
-        try:
-            state = backend.check_identity(job, observing=True)
-            old = previous.get(job["job_id"], job.get("sample"))
-            job["sample"] = monitor.sample_job(job["cgroup_path"], old)
-            if state == "deactivating":
-                job["status"] = "stopping"
-            elif not job["sample"]["available"]:
-                job["status"] = "unavailable"
-            else:
-                job["status"] = "running"
-            if aggregate is None:
-                aggregate = monitor.sample_job(backend.SLICE_PATH, previous.get("aggregate"))
-        except (OSError, ControlError, ValueError) as error:
-            job["status"] = "stale" if type(error) is ControlError else "unverified"
-            job["status_reason"] = str(error)
-            job.pop("sample", None)
+        yield job
+
+
+def _failed_observation(job, error):
+    job["status"] = "stale" if type(error) is ControlError else "unverified"
+    job["status_reason"] = str(error)
+    job.pop("sample", None)
+
+
+def _observed(job, state, sample):
+    # The directory opened for counters must still be the recorded service,
+    # even if a path was replaced immediately after the manager check.
+    if sample["available"] and (sample["boot_id"] != job["host"]["boot_id"]
+                                or sample["cgroup_path"] != job["cgroup_path"]
+                                or not sample["cgroup_id"].endswith(f":{job['cgroup_inode']}")):
+        raise ControlError("sampled cgroup identity mismatch")
+    job["sample"] = sample
+    if state == "deactivating":
+        job["status"] = "stopping"
+    elif not sample["available"]:
+        job["status"] = "unavailable"
+    else:
+        job["status"] = "running"
+
+
+def _observe_fresh(jobs, previous, *, boot=None):
+    """Inspect each service separately, reading the full hierarchy on every sample."""
+    return _observe_batches(((job,) for job in jobs), previous, boot=boot, reuse_limits=False)
+
+
+def _observe_batches(batches, previous, *, boot=None, reuse_limits=True):
+    """Bracket counter reads with exact service and aggregate checks."""
+    if boot is None:
+        boot = backend.boot_id()
+
+    def require_boot(current):
+        # A different local boot contradicts the whole observation. An old
+        # record on a stable local boot is rejected only for that job.
+        if not current or current != boot:
+            raise ControlError("boot identity changed during observation")
+
+    aggregate = invocation = None
+    verified = False
+    with ExitStack() as context:
+        for batch in batches:
+            require_boot(backend.boot_id())
+            jobs = []
+            for job in batch:
+                try:
+                    backend.record_unit(job, boot=boot)
+                    jobs.append(job)
+                except (OSError, ControlError, ValueError) as error:
+                    _failed_observation(job, error)
+            if not jobs:
+                continue
+            current, before = backend.observe_units(jobs)
+            require_boot(backend.boot_id())
+            if invocation is None:
+                invocation = current
+                hierarchy = monitor.observe_slice(backend.SLICE_PATH, reuse_limits=reuse_limits)
+                sample = context.enter_context(hierarchy)
+            elif invocation != current:
+                raise ControlError("aggregate invocation changed during observation")
+            pending = []
+            for job in jobs:
+                try:
+                    backend.check_observation(job, invocation, before, boot)
+                    old = previous.get(job["job_id"], job.get("sample"))
+                    reading = sample(job["cgroup_path"], old, inode=job["cgroup_inode"])
+                except (OSError, ControlError, ValueError) as error:
+                    _failed_observation(job, error)
+                    continue
+                if reading["boot_id"] is not None:
+                    require_boot(reading["boot_id"])
+                if aggregate is None:
+                    aggregate = sample(backend.SLICE_PATH, previous.get("aggregate"))
+                    require_boot(aggregate["boot_id"])
+                pending.append((job, reading))
+            if not pending:
+                continue
+            current, after = backend.observe_units([job for job, _ in pending])
+            require_boot(backend.boot_id())
+            if current != invocation:
+                raise ControlError("aggregate invocation changed during observation")
+            for job, reading in pending:
+                try:
+                    state = backend.check_observation(job, invocation, after, boot)
+                    _observed(job, state, reading)
+                    verified = True
+                except (OSError, ControlError, ValueError) as error:
+                    _failed_observation(job, error)
+    require_boot(backend.boot_id())
+    return aggregate if verified else None
+
+
+def snapshot(state_dir, previous, *, include_gpu_processes=True, history_cache=None, gpu_probe=None):
+    options = {} if gpu_probe is None else {"gpu_probe": gpu_probe}
+    host = monitor.probe_host(include_gpu_processes=include_gpu_processes, **options)
+    jobs = (records.list_runs(state_dir) if history_cache is None
+            else records.list_runs(state_dir, cache=history_cache))
+    batches = batched(_candidates(jobs), backend.OBSERVATION_BATCH_SIZE)
+    first = next(batches, ())
+    aggregate = None
+    try:
+        if len(first) == 1 and backend.OBSERVATION_BATCH_SIZE > 1:
+            aggregate = _observe_fresh(first, previous, boot=host.get("boot_id"))
+        elif first:
+            aggregate = _observe_batches(chain((first,), batches), previous, boot=host.get("boot_id"))
+    except (OSError, ControlError, ValueError) as error:
+        # No partial publication if the common identity or readings are uncertain.
+        for job in _candidates(jobs):
+            _failed_observation(job, error)
     return {"host": host, "aggregate": aggregate, "jobs": jobs}
 
 

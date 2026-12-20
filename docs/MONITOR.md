@@ -24,6 +24,16 @@ Each JSON observation includes `host`, `jobs` and, when available, the shared `a
 
 **A question mark in the table or `null` in JSON means unknown.** Look at the nearest `reasons` map for the affected field. Job samples also expose this map as `unavailable` for the event report. An inaccessible or removed cgroup gives `available: false` and a reason for the whole sample. A readable cgroup can still have missing counters. A reported zero is distinct from an unavailable reading.
 
+### Observing several live jobs
+
+In one `status`, `monitor` or dashboard snapshot, the observer checks the service and its shared slice with systemd **before and after** reading counters, even for one job. For several jobs, it can query up to 32 exact service names and their shared slice together, share common ancestor limit reads and recheck those limits before returning. A single job reads its own full hierarchy. No manager reply, open cgroup directory or shared limit reading carries into the next snapshot.
+
+Each job still needs a matching boot, unit, invocation, slice, cgroup path and inode. The observer reads usage, event counters and local limits separately for each job. If a service exits or changes identity, do not interpret its last sample as current. A change of local boot during observation, an ambiguous manager reply or a failed shared hierarchy check can withhold all live job readings and the aggregate for that snapshot. The checks span time and cannot detect every transient change.
+
+Each observer process allows one systemd query client at a time for these checks. If a read fails, it will start another client only after confirming the previous client has exited and its output pipe is closed. While cleanup is pending, live verification can be unavailable. The observer never substitutes an earlier reply.
+
+The observer has no authority to launch, stop or cancel a job. Those operations perform their own checks. The CLI reads completed records afresh, even in a `monitor` loop. The dashboard can [reuse a validated event summary](RECORDS.md#completed-job-history-in-the-dashboard). Both paths still check current records.
+
 ## Job values
 
 | Table | Job sample | Interpretation |
@@ -64,6 +74,8 @@ Host `cpu_percent_all_cores` uses two [aggregate /proc/stat readings](https://do
 Job accounting follows Linux cgroup membership. Existing Orca sessions, provider-side computation, separate systemd units, external Docker daemons and [Windows programs launched through interop](https://learn.microsoft.com/en-us/windows/wsl/filesystems#run-windows-tools-from-linux) can fall outside a wrapped job.
 
 ## NVIDIA telemetry
+
+Only the dashboard [waits longer between attempts after repeated failures](DASHBOARD.md#when-gpu-or-orca-readings-fail). A skipped attempt supplies no device sample. CPU and process readings can still update. The ordinary CLI and job probes retain their own query and timeout behavior.
 
 The host probe looks for `nvidia-smi` in `/usr/lib/wsl/lib`, `/usr/bin` and `/usr/local/bin`. The regular CLI host snapshot normally makes a read-only device query and a compute-process query. The dashboard requests only shared device telemetry and skips the compute-process query. It retains the device fallback and timeout handling below. Python callers of `probe_host()` can opt out of the process query with `include_gpu_processes=False`. The [NVIDIA SMI reference](https://docs.nvidia.com/deploy/nvidia-smi/index.html) describes device utilization, memory and power reporting.
 

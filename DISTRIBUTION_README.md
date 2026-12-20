@@ -2,18 +2,20 @@
 
 Find out which Linux processes are using CPU, memory and storage I/O in WSL 2. Open a local dashboard or compare samples in a terminal. You can also run new commands with verified resource limits and inspect their recorded outcomes.
 
-**Version 0.6.0** shows how old each Orca observation is. By default the dashboard targets six seconds between Orca checks and two seconds between host, job and process readings. It queries shared GPU devices without requesting a GPU process list. It keeps recent samples while deferring hidden or collapsed charts. At the same frame, searching or selecting a process keeps the overall and GPU plots in place. See the [0.6.0 validation results](docs/VALIDATION.md#060-release-status).
+**Version 0.7.0** shows when GPU or Orca readings fail and when each source can retry. Other sources keep sampling. Missing readings leave gaps even after recovery. The dashboard rechecks current event log bytes before reusing a completed job summary. Within one snapshot the dashboard and CLI can share systemd and ancestor limit reads while verifying each job separately. Saved logs, retention and job controls are unchanged.
 
-For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.5.0](docs/INSTALL_WSL.md#upgrade-from-050), [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.6.0. Keep your record directory settings.
+The [validation guide](docs/VALIDATION.md#070-release-status) covers the installed browser checks with simulated outages and a separate live run of all five limit cases.
+
+For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.6.0](docs/INSTALL_WSL.md#upgrade-from-060), [0.5.0](docs/INSTALL_WSL.md#upgrade-from-050), [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.7.0. Keep your record directory settings.
 
 ## Install offline
 
 Use Python 3.12 or newer in your WSL distribution. Copy the archive and checksum to a fresh directory on the Linux filesystem. Run the following commands there as your normal user, stopping if a check fails.
 
 ```sh
-sha256sum -c wsl-resource-0.6.0.tar.gz.sha256
-tar -xzf wsl-resource-0.6.0.tar.gz
-cd wsl-resource-0.6.0
+sha256sum -c wsl-resource-0.7.0.tar.gz.sha256
+tar -xzf wsl-resource-0.7.0.tar.gz
+cd wsl-resource-0.7.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
@@ -39,7 +41,7 @@ The default process view covers your Linux user. In the dashboard, filter by nam
 
 The dashboard's default `auto` mode includes available Orca IDE observations. Choose `dashboard --discovery process` for a process view that never invokes Orca, or `dashboard --discovery orca` for Orca session trees without the generic process list. Jobs, host monitoring and optional shared NVIDIA readings are separate from discovery mode.
 
-The defaults are `dashboard --interval 2 --session-interval 6`. The Orca target uses the larger of these two intervals. Between Orca checks, newer dashboard frames can reuse the last session reading without adding another session chart point. Check the [Orca sample time and age](docs/DASHBOARD.md#orca-sampling-and-freshness) before comparing it with a process or job.
+The defaults are `dashboard --interval 2 --session-interval 6`. The Orca target uses the larger of these two intervals. Between healthy Orca checks, newer frames can reuse the last reading without adding another session chart point. Check the [source age and retry countdown](docs/DASHBOARD.md#when-gpu-or-orca-readings-fail) before comparing readings. Repeated GPU or Orca failures delay only that source's next attempt. The missing observations leave gaps. The dashboard never fills them with zeros or reconstructs them later.
 
 Candidate agent labels are hints from exact-name matching. They cannot establish a provider identity or grant control. From the extracted release, try the [example rules](examples/agents.toml).
 
@@ -70,8 +72,8 @@ Use `run --help` for CPU, memory, swap, task and wall-time settings. Only a veri
 
 ## History and removal
 
-The browser keeps up to 180 live samples in memory. Process discovery does not record history automatically. Dashboard test results last only for that server's lifetime. Test jobs use temporary private storage. See the [runbook](docs/RUNBOOK.md#real-limit-tests-for-humans-and-ai-operators) if cleanup is unverified.
+The browser keeps up to 180 live samples in memory. The separate [completed-job cache](docs/RECORDS.md#completed-job-history-in-the-dashboard) belongs to the dashboard server. Closing the server clears its summaries and leaves saved jobs intact. Process discovery does not record history automatically. Dashboard test results last only for that server's lifetime. Test jobs use temporary private storage. See the [runbook](docs/RUNBOOK.md#real-limit-tests-for-humans-and-ai-operators) if cleanup is unverified.
 
 Jobs started with `wsl-resource run` save records, and `sessions monitor --record` explicitly saves Orca observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. A sole legacy `delta-resource` store is reused in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
 
-After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.6.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.
+After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.7.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.

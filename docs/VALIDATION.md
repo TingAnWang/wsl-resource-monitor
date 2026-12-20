@@ -1,5 +1,49 @@
 # WSL Resource Monitor validation
 
+## 0.7.0 release status
+
+**Accepted on one WSL 2 laptop on 2026-12-21.** Independent review closed all six findings. Of 426 tests in the offline suite, **412 passed and 14 optional live tests were skipped**. The passes include 23 distribution tests and a wrapper that ran 62 JavaScript checks. A separate live run passed all five limit cases across six jobs.
+
+### Installed dashboard
+
+After the source copy was removed, all 14 browser checks passed at desktop (1440 px) and mobile (390 px) widths. The dashboard read real host and Linux process data. Simulated GPU and Orca failures exercised independent retry delays, visible failure counts and recovery. The other readings continued. Inspection held the attempt age and retry countdown fixed, and the GPU status stayed visible with its details collapsed. A usable partial result reset the delay without filling the gap.
+
+The browser made 211 GET requests and no POST requests. The temporary server refused POSTs, and the Simulation tests stayed idle. No actual GPU or Orca outage was induced. Hidden-tab transitions were checked in offline fixtures. Other browser engines and physical machines remain unverified.
+
+### Separate live limit checks
+
+The installed test engine passed **89 checks**. The CPU job used 34.7% of one logical CPU against a 35% cap. The memory job reached the expected job-local OOM at 64 MiB. The eight-task limit refused another child, and the five-second timeout ended a job with a descendant that ignored TERM. Under a shared cap of 60% of one logical CPU, stopping one job left its sibling running until launcher cancellation. Independent cleanup checks found no test services, active slice, cgroup or test records left behind. This run tested no GPU workload or quota.
+
+The run took 16.968 seconds on the monotonic clock used for its time limits. The UTC timestamps span about 1.804 seconds less for an unknown reason. Active observation checks took about 65–72 ms for the single-job cases and 166 ms for the shared case. Combining the two private stores in memory gave matching identities, limits and field availability with individual and shared reads. These timings describe one run and establish neither a latency guarantee nor a speedup.
+
+### Record preservation
+
+All six receipts validated and all six reports could be reconstructed. For each job, reading it alone and listing it without a cache, with an empty cache and with a warm cache gave the same result. The 24 manifests, event logs, receipts and reports (80,837 bytes in total) stayed byte-identical. Only the timeout log reached the 8 KiB caching threshold. Its 10,916 bytes produced one warm hit. The other five logs were smaller.
+
+Offline distribution tests covered record-preserving upgrades from 0.2.0 through 0.6.0. Both default user stores were absent, so preservation evidence comes from populated upgrade fixtures and the six live test records. The checks did not cover a production history.
+
+### Offline fixtures
+
+| Offline fixture | Observation |
+| --- | --- |
+| Repeated GPU and Orca failures | Over 16 simulated two-second cycles, the GPU probe attempted five readings and Orca attempted three. Host sampling, job record listing and individual process sampling each ran 16 times. The failed sources left gaps. |
+| Completed history | For 72 synthetic jobs with 48 samples each, a fresh listing replayed 72 logs and decoded JSON 3,744 times. Reusing validated summaries replayed no logs and decoded JSON 144 times. Each eligible log was still read and checked. Short logs showed no benefit. |
+| Multiple live job records | For 32 simulated jobs, sharing checks within one snapshot took two manager calls and 160 limit reads. The individual path took 64 calls and 656 limit reads. Both made 198 usage and event reads and returned identical snapshots. |
+
+The fixtures checked unchanged record bytes across repeated reads, including event logs, manifests, receipts, reports and the derived index. Other cases covered changed and malformed logs, unsafe files, conflicting records and changes of job identity. A cache entry can expire without removing any stored evidence. See [history validation](RECORDS.md#completed-job-history-in-the-dashboard) and [per-job checks](MONITOR.md#observing-several-live-jobs).
+
+These counts describe synthetic inputs. They cannot establish complete telemetry during a retry delay, performance on another store, or savings in CPU, memory or battery use.
+
+### Check the dashboard without starting a job
+
+1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `wsl-resource --version` prints `0.7.0`. Read the preflight and open the private dashboard link. The process-only example keeps Orca disabled.
+2. In **Live**, compare [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) with the host cards at the same frame. Missing measurements should appear as gaps or dashes. Zero readings should remain visible. Filter the process list down to no matches. Overall history should continue updating.
+3. Clear the filter, select a process and use **Inspect** to pause at an earlier frame. Sort the rows, change pages if available and select another process. The overall and GPU samples should stay pinned. Collapse both panels, switch browser tabs and return. Expand the panels. The paused frame should still be selected. Choose **Resume** to see current readings. If GPU telemetry is unavailable, the other charts should still work.
+4. With Orca available, try the [two-second base and six-second Orca example](DASHBOARD.md#orca-sampling-and-freshness) with `--port 0` for a separate dashboard on a free port. Watch the Orca observation time and age over several frames. The same cached observation should contribute only one history point. If the GPU or Orca is unavailable, check its [age and retry status](DASHBOARD.md#when-gpu-or-orca-readings-fail) while other readings update. Pause and resume to compare the frozen and live countdowns. Check for a gap across the outage. Do not interrupt a working driver or agent to force a failure.
+5. On a fresh server, open **Simulation** and inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and check that simulated points stay separate. Stop only your test dashboards with Ctrl-C when finished.
+
+These checks require no controlled jobs, GPU workload or system changes.
+
 ## 0.6.0 release status
 
 **Dashboard changes accepted on one WSL 2 laptop on 2026-12-20.** Over 16 sampling cycles the dashboard issued 28 external commands, down from 64 in 0.5.0. In an offline chart test, the dashboard built zero plots for a hidden tab’s next frame, down from nine. Of 372 tests in the offline suite, **358 passed** and **14 optional live tests were skipped**. The passes include all 22 distribution checks and a wrapper that ran 57 JavaScript cases.
@@ -40,16 +84,6 @@ Independent fixtures also checked that returning to a visible tab redraws the re
 Independent review confirmed that a session identity change is reported once after a gap in host sampling and that the paused age label matches the time of the read. Distribution tests covered relocation, reproducible packaging and record-preserving upgrades from 0.2.0 through 0.5.0.
 
 The temporary browser server recorded 101 GET requests and zero POSTs. It refused all POST actions by design. Simulation playback left real tests idle and launched no workloads. The server exited and its temporary installation was removed. The [0.5.0 enforcement results](#050-release-status) below are historical. No live enforcement suite was repeated for 0.6.0.
-
-### Check the dashboard without starting a job
-
-1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `wsl-resource --version` prints `0.6.0`. Read the preflight and open the private dashboard link. The process-only example keeps Orca disabled.
-2. In **Live**, compare [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) with the host cards at the same frame. Missing measurements should appear as gaps or dashes. Zero readings should remain visible. Filter the process list down to no matches. Overall history should continue updating.
-3. Clear the filter, select a process and use **Inspect** to pause at an earlier frame. Sort the rows, change pages if available and select another process. The overall and GPU samples should stay pinned. Collapse both panels, switch browser tabs and return. Expand the panels. The paused frame should still be selected. Choose **Resume** to see current readings. If GPU telemetry is unavailable, the other charts should still work.
-4. With Orca available, try the [two-second base and six-second Orca example](DASHBOARD.md#orca-sampling-and-freshness) with `--port 0` for a separate dashboard on a free port. Watch the Orca observation time and age over several frames. The same cached observation should contribute only one history point. If an attempt fails, check that the next observation starts a new segment.
-5. On a fresh server, open **Simulation** and inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and check that simulated points stay separate. Stop only your test dashboards with Ctrl-C when finished.
-
-These checks require no controlled jobs, GPU workload or system changes.
 
 ## 0.5.0 release status
 

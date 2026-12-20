@@ -1,13 +1,16 @@
 """Short, bounded systemd queries and kernel checks for owned transient units."""
 
 from contextlib import contextmanager
+import errno
 import fcntl
 import os
 from pathlib import Path
 import re
+import selectors
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 CGROUP = Path("/sys/fs/cgroup")
@@ -26,6 +29,16 @@ MANAGER_PATH = "/org/freedesktop/systemd1"
 REQUIRED = {"cpu", "memory", "pids"}
 STOP_SECONDS = 2
 HEX_ID = re.compile("[0-9a-f]{32}")
+OBSERVATION_BATCH_SIZE = 32
+_OBSERVATION_BYTES = 64 * 1024
+_OBSERVATION_LOCK = threading.Lock()
+_OBSERVATION_PENDING = None  # Only a client awaiting cleanup, never a manager reply.
+# Request only bounded identity/policy fields. In particular, RequiredBy can
+# grow with every sibling, including services outside this observation.
+_SLICE_FIELDS = frozenset(("Id", "ActiveState", "Transient", "Description",
+                           "InvocationID", "Slice", "ControlGroup", "Delegate"))
+_SERVICE_FIELDS = _SLICE_FIELDS | {"KillMode", "SendSIGKILL", "TimeoutStopUSec",
+                                   "OOMPolicy", "Restart"}
 
 
 class ControlError(RuntimeError):
@@ -68,9 +81,128 @@ def show(unit=None):
     return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
 
 
+def _read_observation(proc, deadline):
+    data = bytearray()
+    with proc.stdout, selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise ManagerError("unit observation timed out")
+            chunk = os.read(proc.stdout.fileno(), 16384)
+            if not chunk:
+                break
+            if len(data) + len(chunk) > _OBSERVATION_BYTES:
+                raise ManagerError("oversized unit observation")
+            data.extend(chunk)
+        if proc.wait(timeout=max(0, deadline - time.monotonic())) != 0:
+            raise ManagerError("unit observation failed")
+    return data
+
+
+def _retire_observation(proc, *, stop=False):
+    """A later attempt may retry pipe cleanup and reap, without waiting again."""
+    try:
+        proc.stdout.close()
+    except Exception:
+        pass
+    try:
+        exited = proc.poll() is not None  # Popen.poll reaps an exited child.
+    except Exception:
+        exited = False
+    if stop and not exited:
+        try:
+            proc.kill()
+        except Exception:
+            pass  # Still try to reap after a failed or raced signal.
+        try:
+            exited = proc.wait(timeout=0.25) is not None
+        except Exception:
+            pass
+    return exited and proc.stdout.closed
+
+
+def _observation_output(units):
+    """One bounded observation client, including any unresolved cleanup."""
+    global _OBSERVATION_PENDING
+    if not _OBSERVATION_LOCK.acquire(blocking=False):
+        raise ManagerError("another unit observation is in progress")
+    try:
+        if _OBSERVATION_PENDING is not None:
+            if not _retire_observation(_OBSERVATION_PENDING):
+                raise ManagerError("previous unit observation cleanup pending")
+            _OBSERVATION_PENDING = None
+        command = [SYSTEMCTL, "--user", "--no-pager", "show", "--all",
+                   "--property=" + ",".join(sorted(_SERVICE_FIELDS)), "--", *units]
+        deadline = time.monotonic() + 4
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
+        _OBSERVATION_PENDING = proc
+        try:
+            data = _read_observation(proc, deadline)
+        except BaseException as error:
+            if _retire_observation(proc, stop=True):
+                _OBSERVATION_PENDING = None
+            elif isinstance(error, Exception):
+                raise ManagerError("unit observation cleanup pending") from None
+            raise
+        _OBSERVATION_PENDING = None  # Successful read includes closed stdout and wait().
+        return data
+    except subprocess.TimeoutExpired:
+        raise ManagerError("unit observation timed out") from None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ManagerError("unit observation unavailable") from None
+    finally:
+        _OBSERVATION_LOCK.release()
+
+
+def _parse_observation(units, data):
+    # systemctl show separates units with a blank line. Match by exact Id,
+    # independent of response order. Even the last property must be complete.
+    if not data.endswith(b"\n") or not data.isascii() or len(data) > _OBSERVATION_BYTES:
+        raise ManagerError("invalid or truncated unit observation")
+    blocks = data[:-1].decode("ascii").split("\n\n")
+    if len(blocks) != len(units):
+        raise ManagerError("incomplete or ambiguous unit observation")
+    result = {}
+    for block in blocks:
+        props = {}
+        for line in block.split("\n"):
+            key, sep, value = line.partition("=")
+            if not sep or key not in _SERVICE_FIELDS or key in props or not value.isprintable():
+                raise ManagerError("invalid or duplicate unit property")
+            props[key] = value
+        unit = props.get("Id")
+        if unit not in units or unit in result:
+            raise ManagerError("unexpected or duplicate observed unit")
+        if props.keys() != (_SLICE_FIELDS if unit == SLICE else _SERVICE_FIELDS):
+            raise ManagerError("incomplete or unexpected unit properties")
+        result[unit] = props
+    return result
+
+
+def observe_units(jobs):
+    """One read-only inspection. Neither input records nor aliases supply unit names."""
+    if not 1 <= len(jobs) <= OBSERVATION_BATCH_SIZE:
+        raise ManagerError("invalid observation batch size")
+    units = [SLICE, *(unit_name(job["job_id"]) for job in jobs)]
+    if len(set(units)) != len(units):
+        raise ManagerError("duplicate unit in observation request")
+    result = _parse_observation(units, _observation_output(units))
+    return _owned_slice(result.pop(SLICE)), result
+
+
 def cgroup_path(relative):
     path = CGROUP / relative.lstrip("/")
-    if not path.is_relative_to(CGROUP) or path.resolve(strict=True) != path:
+    try:
+        valid = path.is_relative_to(CGROUP) and path.resolve(strict=True) == path
+    except RuntimeError:  # Python 3.12 resolves a symlink loop as RuntimeError.
+        valid = False
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        valid = False
+    if not valid:
         raise ControlError("invalid cgroup path")
     return path
 
@@ -215,9 +347,8 @@ def acquire_slice(limits):
     return invocation
 
 
-def _service(job_id, invocation, *, observing=False):
+def _require_service(props, job_id, invocation, *, observing):
     unit = unit_name(job_id)
-    props = show(unit)
     if props.get("ActiveState") != "active" and not (observing and props.get("ActiveState") == "deactivating"):
         raise ControlError("unit is not active")
     _require(props, {
@@ -228,6 +359,10 @@ def _service(job_id, invocation, *, observing=False):
         "OOMPolicy": "kill", "Delegate": "no", "Restart": "no",
     })
     return props
+
+
+def _service(job_id, invocation, *, observing=False):
+    return _require_service(show(unit_name(job_id)), job_id, invocation, observing=observing)
 
 
 def verify(job_id, invocation, pid, limits, aggregate_invocation):
@@ -257,18 +392,37 @@ def verify(job_id, invocation, pid, limits, aggregate_invocation):
     }
 
 
-def check_identity(job, *, observing=False):
+def record_unit(job, *, boot=None):
     job_id = job["job_id"]
     if job.get("record_consistent") is False:
         raise ControlError("inconsistent job evidence")
-    if job.get("receipt") or job.get("host", {}).get("boot_id") != boot_id():
+    if boot is None:
+        boot = boot_id()
+    if job.get("receipt") or job.get("host", {}).get("boot_id") != boot:
         raise ControlError("completed job or boot identity mismatch")
     unit = unit_name(job_id)
     if job.get("unit") != unit or job.get("cgroup_path") != f"{SLICE_PATH}/{unit}":
         raise ControlError("incomplete or mismatched job identity")
+    return unit
+
+
+def check_observation(job, invocation, services, boot=None):
+    """Check one observation only. Control and closeout always call check_identity."""
+    unit = record_unit(job, boot=boot)
+    if job.get("aggregate_invocation_id") != invocation:
+        raise ControlError("aggregate invocation mismatch")
+    props = _require_service(services[unit], job["job_id"], job.get("invocation_id"), observing=True)
+    inode = job.get("cgroup_inode")
+    if type(inode) is not int or cgroup_path(props["ControlGroup"]).stat().st_ino != inode:
+        raise ControlError("cgroup inode mismatch")
+    return props["ActiveState"]
+
+
+def check_identity(job, *, observing=False):
+    record_unit(job)
     if job.get("aggregate_invocation_id") != _owned_slice(show(SLICE)):
         raise ControlError("aggregate invocation mismatch")
-    props = _service(job_id, job.get("invocation_id"), observing=observing)
+    props = _service(job["job_id"], job.get("invocation_id"), observing=observing)
     if cgroup_path(props["ControlGroup"]).stat().st_ino != job.get("cgroup_inode"):
         raise ControlError("cgroup inode mismatch")
     return props["ActiveState"]

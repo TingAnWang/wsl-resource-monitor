@@ -1,9 +1,12 @@
 """Private, bounded evidence for Linux jobs. Only the JSON files are authoritative."""
 
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
+from hashlib import sha256
+from io import BytesIO
 import json
 import logging
 import math
@@ -12,11 +15,15 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
+from threading import Lock
 import time
+from typing import NamedTuple
 
 
 MAX_EVENTS_BYTES = 16 * 1024 * 1024
 MAX_EVENT_BYTES = 64 * 1024
+_CACHE_MIN_BYTES = 8 * 1024
 _MARKER_SPACE = 256
 _DOCUMENT_BYTES = 256 * 1024
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -266,65 +273,194 @@ def _append(directory: int, kind: str, data: dict) -> None:
         _write(fd, prefix + line)
 
 
-def _replay(directory: int, row: dict) -> None:
+def _replay(stream, row: dict) -> None:
     issues = row["record_issues"]
-    with _file(directory, "events.jsonl") as fd, os.fdopen(fd, "rb", closefd=False) as stream:
-        if os.fstat(fd).st_size > MAX_EVENTS_BYTES:
-            raise ValueError("oversized event log")
-        for line in stream:
-            try:
-                if not line.endswith(b"\n") or len(line) > MAX_EVENT_BYTES:
-                    raise ValueError
-                event = json.loads(line.decode("utf-8"), parse_constant=_finite, parse_float=_finite)
-                if b"\\u" in line:
-                    # JSON escapes can introduce lone surrogates even in valid UTF-8.
-                    _json(event)
-                kind, data = event["kind"], event["data"]
-                if (not isinstance(kind, str) or not isinstance(data, dict)
-                        or not isinstance(event["timestamp_utc"], str)):
-                    raise ValueError
-                row["last_event_at"] = event["timestamp_utc"]
-            except (KeyError, TypeError, ValueError, RecursionError):
-                if "invalid or interrupted event" not in issues:
-                    issues.append("invalid or interrupted event")
-                continue
-            row["last_event"] = kind
-            if kind == "unit_started":
-                if data.get("invocation_id") != row.get("invocation_id"):
-                    row.pop("stop_dispatch", None)
-                row["unit_started"] = data
-                for key in (*_IDENTITY, "effective_limits"):
-                    row[key] = data.get(key)
-                row["lifecycle"] = kind
-            elif kind == "sample":
-                row["sample"] = data
-            elif kind == "stop_dispatch":
-                invocation = row.get("invocation_id")
-                source = data.get("source")
-                if (isinstance(invocation, str) and invocation.strip()
-                        and data.get("invocation_id") == invocation
-                        and isinstance(source, str) and source.strip()
-                        and data.get("status") in ("accepted", "failed", "uncertain")):
-                    row["stop_dispatch"] = data
-            elif kind in ("stop_requested", "finished"):
-                if kind == "stop_requested":
-                    row.pop("stop_dispatch", None)
-                row["lifecycle"] = kind
-            elif kind in ("event_truncated", "events_truncated"):
-                row["events_truncated"] = True
-                if kind not in issues:
-                    issues.append(kind)
+    for line in stream:
+        try:
+            if not line.endswith(b"\n") or len(line) > MAX_EVENT_BYTES:
+                raise ValueError
+            event = json.loads(line.decode("utf-8"), parse_constant=_finite, parse_float=_finite)
+            if b"\\u" in line:
+                # JSON escapes can introduce lone surrogates even in valid UTF-8.
+                _json(event)
+            kind, data = event["kind"], event["data"]
+            if (not isinstance(kind, str) or not isinstance(data, dict)
+                    or not isinstance(event["timestamp_utc"], str)):
+                raise ValueError
+            row["last_event_at"] = event["timestamp_utc"]
+        except (KeyError, TypeError, ValueError, RecursionError):
+            if "invalid or interrupted event" not in issues:
+                issues.append("invalid or interrupted event")
+            continue
+        row["last_event"] = kind
+        if kind == "unit_started":
+            if data.get("invocation_id") != row.get("invocation_id"):
+                row.pop("stop_dispatch", None)
+            row["unit_started"] = data
+            for key in (*_IDENTITY, "effective_limits"):
+                row[key] = data.get(key)
+            row["lifecycle"] = kind
+        elif kind == "sample":
+            row["sample"] = data
+        elif kind == "stop_dispatch":
+            invocation = row.get("invocation_id")
+            source = data.get("source")
+            if (isinstance(invocation, str) and invocation.strip()
+                    and data.get("invocation_id") == invocation
+                    and isinstance(source, str) and source.strip()
+                    and data.get("status") in ("accepted", "failed", "uncertain")):
+                row["stop_dispatch"] = data
+        elif kind in ("stop_requested", "finished"):
+            if kind == "stop_requested":
+                row.pop("stop_dispatch", None)
+            row["lifecycle"] = kind
+        elif kind in ("event_truncated", "events_truncated"):
+            row["events_truncated"] = True
+            if kind not in issues:
+                issues.append(kind)
 
 
-def _history(directory: int, *, strict=False) -> dict:
+def _weight(value):
+    """Charge the parsed JSON tree, conservatively counting shared values twice."""
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        size += sum(sys.getsizeof(k) + _weight(v) for k, v in value.items())
+    elif isinstance(value, (list, tuple)):
+        size += sum(_weight(v) for v in value)
+    return size
+
+
+class _HistoryKey(NamedTuple):
+    log_bytes: int
+    job_identity: tuple
+    event_stamp: tuple
+    digest: bytes
+    line_limit: int
+
+
+class _HistoryEntry(NamedTuple):
+    key: _HistoryKey
+    history: dict
+    weight: int
+
+
+class HistoryCache:
+    """Bounded per-observer memo of completed event summaries, never job authority.
+
+    Charge the retained JSON tree and validation key. The entry count separately
+    bounds fixed bookkeeping. Prefer longer logs: an LRU can miss every time
+    when a repeated full scan exceeds capacity by even one record.
+    """
+
+    def __init__(self, *, max_entries=128, max_bytes=4 * 1024 * 1024):
+        if any(type(limit) is not int or limit < 0 for limit in (max_entries, max_bytes)):
+            raise ValueError("history cache limits must be nonnegative integers")
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._entries = {}
+        self._bytes = 0
+        self._lock = Lock()
+
+    def _remove(self, job_id):
+        entry = self._entries.pop(job_id, None)
+        if entry is not None:
+            self._bytes -= entry.weight
+
+    def _eligible(self, job_id, length):
+        with self._lock:
+            if length < _CACHE_MIN_BYTES or not self._max_entries or not self._max_bytes:
+                self._remove(job_id)
+                return False
+            return (job_id in self._entries or len(self._entries) < self._max_entries
+                    or length > min(entry.key.log_bytes for entry in self._entries.values()))
+
+    def _get(self, job_id, key):
+        with self._lock:
+            entry = self._entries.get(job_id)
+            if entry is None or entry.key != key:
+                self._remove(job_id)
+                return None
+        try:
+            return deepcopy(entry.history)
+        except RecursionError:
+            return None
+
+    def _retain(self, rows):
+        with self._lock:
+            if not self._entries:
+                return
+            keep = (row["job_id"] for row in rows if row["receipt"] and not row["record_issues"])
+            for job_id in self._entries.keys() - keep:
+                self._remove(job_id)
+
+    def _remember(self, job_id, key, history):
+        # Never share a mutable object with a caller. Only JSON data is retained.
+        try:
+            saved = deepcopy(history)
+            size = _weight(_HistoryEntry(key, saved, 0)) + sys.getsizeof(job_id)
+        except RecursionError:
+            return  # A valid deeply nested event may exceed the copy recursion limit.
+        if size > self._max_bytes:
+            return
+        with self._lock:
+            self._remove(job_id)
+            if len(self._entries) >= self._max_entries or self._bytes + size > self._max_bytes:
+                smaller = [(e.key.log_bytes, name) for name, e in self._entries.items()
+                           if e.key.log_bytes < key.log_bytes]
+                if not smaller or self._bytes + size - sum(
+                        self._entries[name].weight for _, name in smaller) > self._max_bytes:
+                    return
+                for _, name in sorted(smaller):
+                    self._remove(name)
+                    if self._bytes + size <= self._max_bytes:
+                        break
+            self._entries[job_id] = _HistoryEntry(key, saved, size)
+            self._bytes += size
+
+
+def _stamp(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        raise PermissionError("expected a private single-link event log")
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_history(directory, *, strict=False, cache=None, job_id=None):
+    """Parse once under the job lock. Return a candidate key only on a stable miss."""
     row = {"record_issues": [], "lifecycle": "created", "events_truncated": False}
+    key = None
     try:
-        _replay(directory, row)
+        with _file(directory, "events.jsonl") as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+            info = os.fstat(fd)
+            if info.st_size > MAX_EVENTS_BYTES:
+                raise ValueError("oversized event log")
+            if cache is None or not cache._eligible(job_id, info.st_size):
+                _replay(stream, row)
+            else:
+                # Digest and parse the same bounded bytes. Recheck the open file
+                # and its directory entry to reject changes during the read.
+                stamp = _stamp(info)
+                data = stream.read(info.st_size + 1)
+                digest = sha256(data).digest()
+                if (len(data) != info.st_size or _stamp(os.fstat(fd)) != stamp
+                        or _stamp(os.stat("events.jsonl", dir_fd=directory, follow_symlinks=False)) != stamp):
+                    raise ValueError("event log changed during read")
+                job = os.fstat(directory)
+                key = _HistoryKey(info.st_size, (job.st_dev, job.st_ino), stamp, digest, MAX_EVENT_BYTES)
+                hit = cache._get(job_id, key)
+                if hit is not None:
+                    return hit, None
+                _replay(BytesIO(data), row)
     except (OSError, ValueError) as exc:
         if strict and not isinstance(exc, FileNotFoundError):
             raise
         row["record_issues"].append("missing or unreadable event log")
-    return row
+    return row, key
+
+
+def _history(directory: int, *, strict=False) -> dict:
+    return _read_history(directory, strict=strict)[0]
 
 
 def _report(manifest: dict, receipt: dict, history: dict) -> bytes:
@@ -460,17 +596,26 @@ class RunRecord:
         return self.directory / "receipt.json"
 
 
-def _summary(directory: int, job_id: str, boot_id: str | None) -> dict:
+def _summary(directory: int, job_id: str, boot_id: str | None, *, cache=None) -> dict:
     manifest = _manifest(directory, job_id)
     manifest.pop("stop_dispatch", None)  # Only a replayed result can attest dispatch.
-    history = _history(directory)
-    row = {**manifest, **history, "record_consistent": True}
-    issues = row["record_issues"]
+    invalid_receipt = False
     try:
         receipt = _receipt(directory, job_id)
     except (ValueError, OSError, RecursionError):
         receipt = None
-        row["record_consistent"] = False
+        invalid_receipt = True
+    report_present = False
+    if receipt is not None:
+        try:
+            with _file(directory, "REPORT.md"):
+                report_present = True
+        except (OSError, ValueError):
+            report_present = False
+    history, key = _read_history(directory, cache=cache if report_present else None, job_id=job_id)
+    row = {**manifest, **history, "record_consistent": not invalid_receipt}
+    issues = row["record_issues"]
+    if invalid_receipt:
         issues.append("invalid or unreadable receipt")
     row["receipt"] = receipt
     if receipt is not None:
@@ -479,11 +624,10 @@ def _summary(directory: int, job_id: str, boot_id: str | None) -> dict:
         row["record_consistent"] = not conflicts
         row["lifecycle"] = "finished"
         row["outcome"] = None if conflicts else receipt["outcome"]
-        try:
-            with _file(directory, "REPORT.md"):
-                pass
-        except (OSError, ValueError):
+        if not report_present:
             issues.append("missing or unreadable report")
+        if key is not None and not issues and history.get("last_event") == "finished":
+            cache._remember(job_id, key, history)
     else:
         host = manifest.get("host")
         original = manifest.get("boot_id") or (host.get("boot_id") if isinstance(host, dict) else None)
@@ -511,8 +655,8 @@ def read_run(state_dir: Path, job_id: str) -> dict:
         return _summary(directory, job_id, _boot_id())
 
 
-def list_runs(state_dir: Path) -> list[dict]:
-    """Return manifest-backed history. Lifecycle events alone cannot prove liveness."""
+def list_runs(state_dir: Path, *, cache: HistoryCache | None = None) -> list[dict]:
+    """Enumerate every record. Optional reuse applies only to closed event parsing."""
     boot_id = _boot_id()
     rows = []
     try:
@@ -522,11 +666,17 @@ def list_runs(state_dir: Path) -> list[dict]:
                     continue
                 try:
                     with _job(root, job_id) as directory:
-                        rows.append(_summary(directory, job_id, boot_id))
+                        rows.append(_summary(directory, job_id, boot_id, cache=cache))
                 except (OSError, ValueError, RecursionError):
                     continue  # No usable manifest. Never synthesize an owned unit.
     except FileNotFoundError:
         pass
+    except (OSError, ValueError):
+        if cache is not None:
+            cache._retain(())
+        raise
+    if cache is not None:
+        cache._retain(rows)
     return sorted(rows, key=lambda row: (str(row.get("created_at")), row["job_id"]))
 
 

@@ -86,12 +86,22 @@ Age counts from the start of the latest Orca attempt, even if it failed. While p
 
 An unavailable source, a failed observation or an identity change breaks the session trend. A missing reading does not mean that the agent stopped. Session CPU uses the elapsed time between comparable Orca observations with verified membership. After a lost baseline, allow two comparable observations before interpreting the rate. See [Orca source metadata](DASHBOARD_API.md#orca-source-metadata) for the exact fields.
 
+## When GPU or Orca readings fail
+
+**Check the source label as well as the frame age.** A fresh host sample can arrive while the GPU or Orca is unavailable. The GPU label remains visible when you collapse its details. Each label shows the status and age of the last attempt. On failure it also shows the consecutive failure count and when a retry is due. Pausing freezes both the age and countdown when the dashboard first read that frame. Resume for live values.
+
+The dashboard schedules retries independently for GPU and Orca. The first failure waits one normal source interval. Each subsequent failure doubles the delay up to the larger of 60 seconds and that source's interval. With the default settings the waits are 2, 4, 8, 16, 32 and then 60 seconds for GPU, and 6, 12, 24, 48 and then 60 seconds for Orca. A usable observation, even with partial coverage, resets that source's delay. Disabled Orca discovery makes no attempts.
+
+The wait normally starts when the attempt begins. If the failed probe already took that long, the wait starts when it finishes. **Retry due** means eligible at the next sampling opportunity. Serial probes and late cycles can delay the actual reading. There is no burst of catch-up probes. The other source, host, job and enabled process checks keep their normal schedules.
+
+During a wait the dashboard skips that source. A gap gives no evidence of zero usage. Missing observations stay missing, even after recovery. A measured zero remains zero. The dashboard cannot reconstruct short-lived activity during that gap. Retry delays apply only to live dashboard observations. They leave job logging, result writing and explicit [session recording](SESSIONS.md#observe-an-existing-orca-agent) unchanged.
+
 ## Other live measurements
 
-Host cards show Linux-visible CPU, RAM, swap and available shared GPU readings. The shared controlled slice shows the aggregate budget for wrapped jobs when its measurements are available. Host, GPU and job observations remain available in every discovery mode.
+Host cards show Linux-visible CPU, RAM, swap and available shared GPU readings. The shared controlled slice shows the aggregate budget for wrapped jobs when its measurements are available. Discovery mode leaves host, GPU and job monitoring enabled.
 
 - **Orca** shows observed session process trees and sampled RSS memory. Their existing controls are unchanged. RSS can count shared pages more than once, and nested trees can overlap.
-- **Jobs** show cgroup usage and verified limits for commands started with `wsl-resource run`. Completed jobs show historical outcomes and totals. A tighter parent limit can also affect a job.
+- **Jobs** show cgroup usage and verified limits for commands started with `wsl-resource run`. [Live observations](MONITOR.md#observing-several-live-jobs) can share reads within a single snapshot. Each job still requires its own identity and counter checks. Completed jobs show historical outcomes and totals. The server can [reuse a summary](RECORDS.md#completed-job-history-in-the-dashboard) after validating current log bytes. A tighter parent limit can also affect a job.
 - **CPU / core** uses 100% for one fully occupied logical CPU. This differs from the host card's percentage across all logical CPUs. Short samples can exceed a quota line.
 - **Controller events** describe Orca and controlled-job status changes and increases in throttling or OOM counters. The first reading establishes a baseline. Generic process discovery does not generate start or exit events.
 
@@ -145,6 +155,6 @@ If a response goes missing, use **Refresh status** on the same server. Check whe
 
 ## Connection and sampling
 
-If the page reports an authentication error, reopen the complete link from the currently running server. A plain `http://127.0.0.1:8765/` link has no token for a new tab. If the port is occupied, use a different port. If readings are delayed, check the frame age, [Orca age](#orca-sampling-and-freshness) and coverage notes. Multiple browser tabs share one server sampler.
+If the page reports an authentication error, reopen the complete link from the currently running server. A plain `http://127.0.0.1:8765/` link has no token for a new tab. If the port is occupied, use a different port. If readings are delayed, check the frame age, [GPU and Orca status](#when-gpu-or-orca-readings-fail) and coverage notes. Multiple browser tabs share one server sampler.
 
 The [API guide](DASHBOARD_API.md) documents access controls, bounded retention and measurement semantics. The [monitoring guide](MONITOR.md) and [session guide](SESSIONS.md) describe controller and session behavior.

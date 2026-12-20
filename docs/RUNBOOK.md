@@ -1,6 +1,6 @@
 # WSL Resource Monitor: step-by-step runbook
 
-This guide covers **0.6.0** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
+This guide covers **0.7.0** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
 
 The monitor observes Linux processes visible inside the current WSL distribution. It can place **new commands** under CPU, memory, swap, task and time limits. Existing processes are observation-only. Windows applications, remote inference and automatic intervention against unknown software are outside its control. GPU readings are shared device telemetry; there is no per-agent GPU accounting or GPU/VRAM quota.
 
@@ -10,27 +10,27 @@ Open the [repository](https://github.com/TingAnWang/wsl-resource-monitor) while 
 
 Save these three files together in a fresh directory under your WSL Linux home. Once you have them, you can install offline.
 
-- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.6.0/wsl-resource-0.6.0.tar.gz?raw=true)
-- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.6.0/wsl-resource-0.6.0.tar.gz.sha256?raw=true)
-- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.6.0/wsl-resource-0.6.0.manifest.sha256?raw=true)
+- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.0/wsl-resource-0.7.0.tar.gz?raw=true)
+- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.0/wsl-resource-0.7.0.tar.gz.sha256?raw=true)
+- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.0/wsl-resource-0.7.0.manifest.sha256?raw=true)
 
 In Windows PowerShell, run `wsl.exe --list --verbose` and confirm your distribution uses version 2. In its Linux terminal, run `python3 --version`; installation requires Python 3.12 or newer. The tested baseline is Ubuntu 24.04, Python 3.12 and systemd 255 on WSL 2. Other machines still need their own preflight.
 
-**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.5.0](INSTALL_WSL.md#upgrade-from-050), [0.4.0](INSTALL_WSL.md#upgrade-from-040), [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.6.0, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
+**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.6.0](INSTALL_WSL.md#upgrade-from-060), [0.5.0](INSTALL_WSL.md#upgrade-from-050), [0.4.0](INSTALL_WSL.md#upgrade-from-040), [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.7.0, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
 
 For a fresh installation, run each command below in order from the directory containing the downloads. Stop if verification or installation fails.
 
 ```sh
-sha256sum -c wsl-resource-0.6.0.tar.gz.sha256
-tar -xzf wsl-resource-0.6.0.tar.gz
-sha256sum -c wsl-resource-0.6.0.manifest.sha256
-cd wsl-resource-0.6.0
+sha256sum -c wsl-resource-0.7.0.tar.gz.sha256
+tar -xzf wsl-resource-0.7.0.tar.gz
+sha256sum -c wsl-resource-0.7.0.manifest.sha256
+cd wsl-resource-0.7.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 ```
 
-Look for `OK` on each checksum check, the installed executable path and version `0.6.0`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
+Look for `OK` on each checksum check, the installed executable path and version `0.7.0`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
 
 ## 2. Check capabilities and the record directory
 
@@ -87,7 +87,13 @@ To include available Orca trees, start the dashboard with the following command 
 
 These are the defaults. The Orca target is the larger interval, six seconds in this example. The host, jobs and individual processes still target two seconds. With `--interval 10`, Orca also waits at least ten seconds. Actual observations can be farther apart.
 
-Read [Orca status and age](DASHBOARD.md#orca-sampling-and-freshness) before comparing a session with a process. The same Orca reading may be visible across multiple process updates. Count it once. A gap or unavailable source gives no evidence of zero use. Allow two comparable Orca observations for CPU rates. The dashboard setting leaves `sessions monitor` in step 8 unchanged.
+Read [Orca status and age](DASHBOARD.md#orca-sampling-and-freshness) before comparing a session with a process. The same Orca reading may be visible across multiple process updates. Count it once. Allow two comparable Orca observations for CPU rates. The dashboard setting leaves `sessions monitor` in step 8 unchanged.
+
+### Check a missing GPU or Orca reading
+
+1. In **Live**, read the source status, age, failure count and retry countdown. If paused, choose **Resume** for the current countdown. The GPU status stays visible with its details collapsed. A disabled Orca source in process-only mode is expected.
+2. Wait for the [automatic retry](DASHBOARD.md#when-gpu-or-orca-readings-fail). Repeated failures increase the wait. Healthy sources continue on their own schedules. Reloading the page does not force a probe.
+3. Report gaps as unavailable observations. Do not assume the GPU was idle, an agent stopped or a job finished. Missing observations cannot be recovered by refreshing the dashboard. Use the job's receipt for its outcome.
 
 ## Real limit tests for humans and AI operators
 
@@ -146,6 +152,10 @@ From a second terminal with the same user and state settings:
 "$HOME/.local/bin/wsl-resource" sessions report declared:review-work
 ```
 
+These CLI commands read current records. The dashboard alone keeps [validated summaries of completed event logs](RECORDS.md#completed-job-history-in-the-dashboard). When observing several live jobs, the dashboard and CLI can [share manager and limit reads](MONITOR.md#observing-several-live-jobs) within one snapshot. Even for a single job, the observer checks the service and slice before and after reading counters. These observations leave log contents, retention, lifecycle events and result writing unchanged.
+
+If a job is unverified, preserve its evidence and inspect the reason before acting. A systemd query client may still be exiting after a failed read. Wait for a fresh, verified observation. A missing reading alone cannot tell you whether the job stopped.
+
 To stop a job you intend to terminate, replace `JOB_ID` below with its full generated ID from `status`. A PID, process label or session key is not a job ID.
 
 ```sh
@@ -188,7 +198,7 @@ The default CLI candidate is `~/.orca/cli/bin/orca`. If necessary, pass its full
 | Real test blocked or cleanup uncertain | Review the [real test recovery steps](#real-limit-tests-for-humans-and-ai-operators). Retain evidence until cleanup is independently verified. |
 | CPU rate or process is missing | Wait for two samples; inspect scope, identity and coverage. Unknown is not zero. |
 | Orca rows appear older than the host | Check the Orca age and warnings. Cached frames reuse a reading. The step 4 process-only example disables Orca entirely. |
-| NVIDIA readings unavailable | Read the feature diagnostics. CPU/RAM/process monitoring can continue without GPU support. |
+| NVIDIA readings unavailable | Read the feature diagnostics and the [GPU retry countdown](#check-a-missing-gpu-or-orca-reading). CPU, RAM and process monitoring can continue without GPU support. |
 | Expected history is absent | Check the Linux user and state settings; do not delete, merge or move stores to resolve ambiguity. |
 | Launch reports an active shared-budget conflict | Inspect current jobs and coordinate their completion or use their agreed settings; do not alter a running sibling's limits. |
 | Stop or final status is unverified | Preserve diagnostics and records, inspect manager connectivity and identity; do not claim cleanup succeeded. |
@@ -205,4 +215,4 @@ Resolve any real test cleanup and record the outcome before stopping the dashboa
 6. When a command fails, report the diagnostic and unknowns. Do not bypass preflight, silently raise budgets, select another record store, or substitute PID killing.
 7. At completion, check receipts and cleanup; report measured usage with its scope and gaps. Leave unrelated work alone and avoid rerunning accepted checks without a new reason.
 
-The 0.6.0 archive includes this runbook and the [validation guide](VALIDATION.md). The guide keeps earlier releases' chart and real limit-test results separate from the 0.6.0 checks.
+The 0.7.0 archive includes this runbook and the [validation guide](VALIDATION.md). The guide keeps earlier releases' chart and real limit-test results separate from the 0.7.0 checks.

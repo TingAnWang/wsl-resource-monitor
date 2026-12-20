@@ -255,8 +255,10 @@ dd span { color: var(--muted); font-size: 13px; font-weight: 450; }
 .filters button:hover { background: #e3eaf2; }
 .filters button[aria-pressed=true] { background: white; color: var(--teal); box-shadow: 0 1px 4px #20364d26; }
 .filters span { font-size: 11px; opacity: .88; }
-#sessionSampling { margin: -4px var(--pad) 12px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-#sessionSampling[data-warning=true] { color: var(--amber); }
+#sessionSampling, #gpuSampling { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+#sessionSampling { margin: -4px var(--pad) 12px; }
+#gpuSampling { margin: 8px 0 0; }
+:is(#sessionSampling, #gpuSampling)[data-warning=true] { color: var(--amber); }
 #processes { flex-grow: 1.45; }
 #processTools { padding: 0 var(--pad) 7px; font-size: 12px; color: var(--muted); }
 .processFilters, #processPages, .agentFilter { display: flex; align-items: center; gap: 9px; }

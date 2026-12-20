@@ -160,10 +160,10 @@
     return list(items).filter(row => validText(row?.id)).map(row => workload(row, job));
   }
 
-  // One Orca attempt can span several host samples. Share its normalized
-  // rows, but snapshot the reported age separately for the paused inspector.
-  function sessionSample(data, previous, now, globalStamp) {
-    const info = data.session_sampling;
+  // Attempts can span several host samples. Freeze age and retry countdown
+  // at read time for the inspector while the live view uses monotonic time.
+  function sourceSample(data, name, previous, now, globalStamp) {
+    const info = data[name + "_sampling"];
     if (info === undefined) return null; // Older dashboard-v1 servers.
     const { sequence, timestamp_utc: timestamp, interval_seconds: interval, age_seconds: age } = info || {};
     const stamp = previous && previous.timestamp === timestamp ? previous.stamp :
@@ -177,23 +177,36 @@
     if (same && previous.sampleAt !== null) {
       sampleAt = sampleAt === null ? previous.sampleAt : Math.min(sampleAt, previous.sampleAt);
     }
-    const cached = attempted && (stamp < globalStamp || (usable && data.sampling.status === "error") ||
+    const failures = ["unavailable", "error"].includes(status) &&
+      Number.isSafeInteger(info?.consecutive_failures) && info.consecutive_failures > 0 ?
+      info.consecutive_failures : 0;
+    let retryAt = failures && known(info.retry_after_seconds) ? now + info.retry_after_seconds * 1000 : null;
+    if (same && retryAt !== null && previous.retryAt !== null) retryAt = Math.min(retryAt, previous.retryAt);
+    // A GPU attempt may start late in an already overdue base cycle.
+    // Use its own timestamp and sequence even when the sampler reports an error.
+    const cached = attempted && (stamp < globalStamp ||
+      (name === "session" && usable && data.sampling.status === "error") ||
       (same && (previous.cached || data.sequence !== live.sequence)));
-    return {
+    const source = {
       sequence, timestamp, stamp, interval, status, usable, cached, sampleAt,
       age: sampleAt === null ? null : (now - sampleAt) / 1000,
-      warnings: list(info?.warnings).filter(validText),
-      rows: !usable ? [] : same && previous.usable ? previous.rows : workloads(data.sessions, false)
+      failures, retryAt, retry: retryAt === null ? null : Math.max(0, (retryAt - now) / 1000),
+      warnings: list(info?.warnings).filter(validText)
     };
+    if (name === "session") {
+      source.rows = !usable ? [] : same && previous.usable ? previous.rows : workloads(data.sessions, false);
+    }
+    return source;
   }
 
-  function frameFor(data, session, stamp) {
+  function frameFor(data, session, gpu, stamp) {
     const rows = (session?.rows || workloads(data.sessions, false)).concat(workloads(data.jobs, true));
     rows.sort((a, b) => Number(b.active) - Number(a.active));
     return {
       sequence: data.sequence, timestamp: data.timestamp_utc, stamp, interval: data.interval_seconds,
-      gapAfter: data.sampling.status === "error", session,
-      host: hostSample(data.host || {}), devices: gpuDevices(data), aggregate: data.aggregate,
+      gapAfter: data.sampling.status === "error", session, gpu,
+      host: hostSample(data.host || {}), aggregate: data.aggregate,
+      devices: gpu && (!gpu.usable || gpu.cached) ? [] : gpuDevices(data),
       events: list(data.events).filter(e => e?.message),
       warnings: list(data.sampling.warnings).filter(validText),
       rows: new Map(rows.map(row => [row.key, row])), discovery: processSample(data)
@@ -205,7 +218,7 @@
     process: { selected: null, page: 0, sort: "cpu_percent_one_core", descending: true, query: "", agentsOnly: false },
     gpuRef: null, gpuPinned: false,
     sequence: -1, interval: 2, state: "connecting", sampleAt: null, received: null,
-    warnings: [], session: null
+    warnings: [], session: null, gpu: null
   };
   let simulating = false;
 
@@ -224,20 +237,33 @@
     unknown: ["Age unknown", "Sample freshness is unknown."]
   };
 
-  function sessionHealth() {
-    const source = live.paused ? live.paused.session : live.session;
-    const note = $("sessionSampling");
+  function sourceHealth(name, label) {
+    const source = (live.paused || live)[name];
+    const note = $(name + "Sampling");
     note.hidden = !source;
     if (!source) return;
+    if (name === "gpu") {
+      setText($("gpuTime"), source.timestamp ? (live.paused ? "Paused · " : "Last attempt · ") +
+        sampleTime(source) : "");
+    }
     const age = live.paused || source.sampleAt === null ? source.age : (performance.now() - source.sampleAt) / 1000;
     const stale = source.usable && known(age) && age > Math.max(5, 2 * source.interval);
-    const parts = ["Orca · " + source.status];
-    if (source.cached) parts.push("cached");
+    const parts = [label + " · " + source.status];
+    if (source.cached && source.usable) parts.push("cached");
     if (stale) parts.push("stale");
     if (!["waiting", "disabled"].includes(source.status)) {
-      parts.push(time(source.timestamp), (live.paused ? "age at read " : "age ") +
+      if (name === "session") parts.push(time(source.timestamp));
+      parts.push((live.paused ? "age at read " : "age ") +
         (known(age) ? Math.floor(age) + " s" : "unknown"));
       if (known(source.interval) && source.interval > 0) parts.push(seconds(source.interval) + " target");
+    }
+    if (source.failures) {
+      parts.push(source.failures + (source.failures === 1 ? " failure" : " consecutive failures"));
+      if (source.retryAt !== null) {
+        const remaining = live.paused ? source.retry : (source.retryAt - performance.now()) / 1000;
+        parts.push((remaining > 0 ? "retry in " + Math.ceil(remaining) + " s" : "retry due") +
+          (live.paused ? " at read" : ""));
+      }
     }
     note.dataset.warning = String(stale || ["partial", "error", "unavailable"].includes(source.status));
     setText(note, parts.concat(source.warnings).join(" · "));
@@ -245,7 +271,10 @@
 
   function health() {
     if (document.hidden) return;
-    if (!simulating) sessionHealth();
+    if (!simulating) {
+      sourceHealth("session", "Orca");
+      sourceHealth("gpu", "GPU");
+    }
     const now = performance.now();
     const age = live.sampleAt === null ? null : (now - live.sampleAt) / 1000;
     let state = live.state;
@@ -290,10 +319,13 @@
       live.gpuPinned = false;
       live.sampleAt = null;
       live.session = null;
+      live.gpu = null;
     }
     const previousSession = live.session;
+    const previousGpu = live.gpu;
     const stamp = changed || !live.frames.length ? Date.parse(data.timestamp_utc) : live.frames.at(-1).stamp;
-    live.session = sessionSample(data, previousSession, now, stamp);
+    live.session = sourceSample(data, "session", previousSession, now, stamp);
+    live.gpu = sourceSample(data, "gpu", previousGpu, now, stamp);
     live.sequence = data.sequence;
     live.state = data.sampling.status;
     if (known(data.interval_seconds) && data.interval_seconds > 0) live.interval = data.interval_seconds;
@@ -308,6 +340,8 @@
     // global frame. Preserve that frame for inspection, and split its trend.
     if (duplicate && live.session && !live.session.usable) latest.sessionGapAfter = true;
     if (duplicate && !live.paused && previousSession?.usable !== live.session?.usable) updateWorkloads();
+    if (duplicate && live.gpu && !live.gpu.usable) latest.gpuGapAfter = true;
+    if (duplicate && !live.paused && previousGpu?.usable !== live.gpu?.usable) updateGpu();
     if (live.state === "waiting" || (live.state === "error" && !data.timestamp_utc)) {
       if (!simulating && !live.paused && !live.frames.length) renderLive();
       return;
@@ -315,7 +349,7 @@
     if (changed || live.sampleAt === null) live.sampleAt = known(age) ? now - age * 1000 : null;
     else if (known(age)) live.sampleAt = Math.min(live.sampleAt, now - age * 1000);
     if (duplicate) return;
-    live.frames.push(frameFor(data, live.session, stamp));
+    live.frames.push(frameFor(data, live.session, live.gpu, stamp));
     // A paused sample occupies one of the same 180 slots. Only its sequence
     // numbers and cursor are retained for the slider, never a second history.
     if (live.frames.length > capacity) live.frames.splice(live.frames[0] === live.paused ? 1 : 0, 1);
@@ -526,7 +560,8 @@
   const watts = value => known(value) ? value.toLocaleString("en-US",
     { minimumFractionDigits: 2, maximumFractionDigits: 3 }) + " W" : dash;
 
-  function selectGpu(devices) {
+  function selectGpu(frame) {
+    const devices = !live.paused && live.gpu && !live.gpu.usable ? [] : frame?.devices || [];
     let selected = devices.find(device => device.ref === live.gpuRef);
     // Keep an explicitly selected device through a disappearance. The user
     // can still select another device in that sample, including while paused.
@@ -560,17 +595,20 @@
   function renderGpu(frames, index, device) {
     const frame = frames[index];
     const gpu = device?.metrics || {};
-    $("gpuTime").textContent = frame ? (live.paused ? "Paused · " : "Sample · ") + sampleTime(frame) : "";
+    if (!(live.paused || live).gpu) {
+      $("gpuTime").textContent = frame ? (live.paused ? "Paused · " : "Sample · ") + sampleTime(frame) : "";
+    }
     if ($("gpuDetails").hidden) return;
     $("gpuBusy").textContent = percent(gpu.memory_utilization_percent);
     $("gpuTemp").textContent = known(gpu.temperature_celsius) ? number(gpu.temperature_celsius) + " °C" : dash;
     $("gpuPower").textContent = watts(gpu.power_draw_watts);
     $("gpuPowerLimit").textContent = watts(gpu.power_limit_watts);
     const points = !live.gpuRef ? [] : series(frames, (sample, i) =>
-      i === index ? device : sample.devices.find(d => d.identified && d.ref === live.gpuRef));
+      i === index ? device : sample.devices.find(d => d.identified && d.ref === live.gpuRef), true);
     const hasHistory = points.some(point => point.row);
     let note = "";
     if (!frame) note = "No live GPU sample yet.";
+    else if ((live.paused || live).gpu && !(live.paused || live).gpu.usable) note = "GPU activity is unknown.";
     else if (!device) note = frame.devices.length ? "The selected GPU is absent from this sample." :
       "No GPU readings in this sample. Device activity is unknown.";
     else if (!device.identified) note = "No unique device identity. Only the selected sample is shown.";
@@ -774,11 +812,17 @@
 
   // Share parsed times and lazy labels across plots. Check the actual neighbor
   // each time because an outage or eviction can change a retained frame's edge.
-  function series(frames, reading) {
+  function series(frames, reading, gpu = false) {
     return frames.map((frame, i) => {
       const prev = frames[i - 1];
-      const gap = !prev || prev.gapAfter || frame.sequence !== prev.sequence + 1 ||
+      let gap = !prev || prev.gapAfter || frame.sequence !== prev.sequence + 1 ||
         frame.stamp - prev.stamp > frame.interval * 3000;
+      if (gpu && frame.gpu) {
+        const source = frame.gpu;
+        gap ||= prev.gpuGapAfter || !prev.gpu?.usable || source.sequence !== prev.gpu.sequence + 1;
+        source.label ??= source.cached ? dash : time(source.timestamp);
+        return { row: reading(frame, i), gap, label: source.label };
+      }
       frame.label ??= time(frame.timestamp);
       return { row: reading(frame, i), gap, label: frame.label };
     });
@@ -1045,6 +1089,14 @@
     });
   }
 
+  function updateGpu() {
+    updatePanel((frames, index) => {
+      const device = selectGpu(frames[index]);
+      $("host").lastElementChild.replaceWith(gpuCard(device));
+      renderGpu(frames, index, device);
+    });
+  }
+
   function renderLive() {
     if (document.hidden) {
       viewDirty = true;
@@ -1053,7 +1105,8 @@
     const { frames, index } = liveWindow();
     live.sequences = frames.map(f => f.sequence);
     const frame = frames[index];
-    sessionHealth();
+    sourceHealth("session", "Orca");
+    sourceHealth("gpu", "GPU");
     $("freeze").disabled = !frame;
     $("freeze").replaceChildren(icon(live.paused ? "play" : "pause"), live.paused ? "Resume view" : "Pause view");
     $("overallFreeze").disabled = !frame;
@@ -1066,7 +1119,7 @@
     $("latest").hidden = !live.paused;
     $("inspectLabel").hidden = Boolean(live.paused);
     $("sampleTime").textContent = frame ? (live.paused ? "Paused · " : "") + sampleTime(frame) : "";
-    const device = selectGpu(frame?.devices || []);
+    const device = selectGpu(frame);
     renderOverview(frame, device);
     renderOverall(frames, index);
     renderGpu(frames, index, device);
@@ -1611,11 +1664,7 @@
   $("gpuSelect").addEventListener("change", event => {
     live.gpuRef = event.target.value;
     live.gpuPinned = true;
-    updatePanel((frames, index) => {
-      const device = selectGpu(frames[index]?.devices || []);
-      $("host").lastElementChild.replaceWith(gpuCard(device));
-      renderGpu(frames, index, device);
-    });
+    updateGpu();
   });
   for (const [toggle, details, label] of [
     [$("gpuToggle"), $("gpuDetails"), "details"], [$("overallToggle"), $("overallDetails"), "charts"]
@@ -1626,7 +1675,7 @@
       toggle.textContent = (details.hidden ? "Show " : "Hide ") + label;
       if (details.hidden) return;
       if (toggle === $("overallToggle")) updatePanel(renderOverall);
-      else updatePanel((frames, index) => renderGpu(frames, index, selectGpu(frames[index]?.devices || [])));
+      else updatePanel((frames, index) => renderGpu(frames, index, selectGpu(frames[index])));
     });
   }
   for (const id of ["latest", "gpuLatest", "overallFreeze"]) $(id).addEventListener("click", () => $("freeze").click());

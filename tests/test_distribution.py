@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import time
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -25,7 +26,7 @@ from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
 
@@ -38,8 +39,8 @@ class DistributionTests(unittest.TestCase):
         self.state = self.prefix / "state/wsl-resource"
         # Neither cwd nor PYTHONPATH can supply the installed package.
         (self.base / "delta_resource.py").write_text("raise AssertionError('wrong package')")
-        self.env = dict(os.environ, PYTHONPATH=str(self.base), WSL_RESOURCE_STATE_DIR=str(self.state),
-                        ORCA_CLI_COMMAND=str(self.base / "absent"))
+        self.env = dict(os.environ, HOME=str(self.base), PYTHONPATH=str(self.base),
+                        WSL_RESOURCE_STATE_DIR=str(self.state), ORCA_CLI_COMMAND=str(self.base / "absent"))
         self.env.pop("DELTA_RESOURCE_STATE_DIR", None)
 
     def invoke(self, *cmd, codes=(0,)):
@@ -55,6 +56,19 @@ class DistributionTests(unittest.TestCase):
     def generation(self):
         root, = (self.prefix / "lib").glob(f"wsl-resource-{VERSION}-*")
         return root
+
+    def offline_probe_command(self, *args):
+        # Run the installed entry script in isolation. Mask external tools here
+        # because doctor and the sampler search for the driver outside PATH.
+        fixture = textwrap.dedent("""\
+            import runpy, sys
+            from unittest.mock import patch
+            sys.argv.pop(0)
+            with patch("shutil.which", return_value=None), patch(
+                    "subprocess.Popen", side_effect=FileNotFoundError("offline fixture")):
+                runpy.run_path(sys.argv[0], run_name="__main__")
+        """)
+        return (*PYTHON, "-c", fixture, self.generation() / "bin/wsl-resource", *args)
 
     def extract(self):
         directory = self.base / "transfer"
@@ -87,6 +101,8 @@ class DistributionTests(unittest.TestCase):
                      "docs/VALIDATION.md", "examples/agents.toml",
                      "delta_resource/limit_tests.py", "delta_resource/_limit_payload.py",
                      "tests/test_limit_tests.py", "tests/test_dashboard_limit_tests.py",
+                     "delta_resource/sampling.py", "tests/test_sampling_backoff.py",
+                     "tests/test_history_cache.py", "tests/test_observation_batch.py",
                      "delta_resource/process_monitor.py", "tests/test_capabilities.py",
                      "tests/test_process_monitor.py", "tests/test_process_cli.py",
                      "tests/test_process_dashboard.py", "tests/test_process_capabilities.py"):
@@ -114,7 +130,8 @@ class DistributionTests(unittest.TestCase):
             path.write_text("local only")
         rebuilt = self.base / "rebuilt"
         self.invoke(*PYTHON, source / "scripts/build_release.py", "--output-dir", rebuilt)
-        self.assertEqual((rebuilt / bundle.name).read_bytes(), bundle.read_bytes())
+        for artifact in (bundle.name, f"{bundle.name}.sha256", f"{NAME}.manifest.sha256"):
+            self.assertEqual((rebuilt / artifact).read_bytes(), (directory / artifact).read_bytes())
 
     def test_install_moved_source_and_prefix_real_commands_and_assets(self):
         source = self.extract().rename(self.base / "extracted release")
@@ -131,7 +148,7 @@ class DistributionTests(unittest.TestCase):
         root = self.generation()
         self.assertEqual({str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()},
                          set(install.RUNTIME) | {install.MARKER})
-        for module in ("delta_resource/limit_tests.py", "delta_resource/_limit_payload.py"):
+        for module in install.RUNTIME:
             self.assertEqual((root / module).read_bytes(), (source / module).read_bytes())
         self.assertIn("wsl-resource", self.invoke(self.tool, "--help").stdout)
         self.assertIn("--session-interval", self.invoke(self.tool, "dashboard", "--help").stdout)
@@ -140,11 +157,12 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(snapshot["schema"], "resource-monitor/process-observation-v1")
         self.assertEqual(snapshot["scope"], "user")
         self.assertIn("sampled", snapshot["coverage"])
-        result = self.invoke(self.tool, "doctor", "--json", codes=(0, 1))
+        result = self.invoke(*self.offline_probe_command("doctor", "--json"), codes=(0, 1))
         data = json.loads(result.stdout)
         self.assertEqual(result.returncode, 0 if data["preflight_ok"] else 1)
         self.assertTrue(data["capabilities"]["dashboard"]["assets_readable"])
         self.assertTrue(data["capabilities"]["controlled_jobs"]["helper_supported"])
+        self.assertEqual(data["capabilities"]["nvidia"]["status"], "unavailable")
         self.assertFalse(self.state.exists())
         self.check_dashboard(source)
         self.installer("--uninstall", source=source)
@@ -152,8 +170,9 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse(list((self.prefix / "lib").iterdir()))
 
     def check_dashboard(self, source):
-        proc = subprocess.Popen([self.tool, "dashboard", "--port", "0", "--discovery", "process",
-                                 "--session-interval", "7"], env=self.env, cwd=self.base,
+        command = self.offline_probe_command("dashboard", "--port", "0", "--discovery", "process",
+                                             "--session-interval", "7")
+        proc = subprocess.Popen(command, env=self.env, cwd=self.base,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True)
         try:
@@ -179,6 +198,10 @@ class DistributionTests(unittest.TestCase):
             request("/api/limit-tests", 401)
             auth = {"Authorization": "Bearer " + url.fragment.removeprefix("token=")}
             frame = json.loads(request("/api/snapshot", headers=auth))
+            deadline = time.monotonic() + 5
+            while frame["gpu_sampling"]["sequence"] == 0 and time.monotonic() < deadline:
+                time.sleep(0.02)
+                frame = json.loads(request("/api/snapshot", headers=auth))
             self.assertEqual(frame["schema"], "delta-resource/dashboard-v1")
             self.assertIn("processes", frame)
             self.assertEqual(frame["process_discovery"]["mode"], "process")
@@ -187,6 +210,15 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(sessions["sequence"], 0)
             self.assertEqual(sessions["interval_seconds"], 7)
             self.assertIsNone(sessions["age_seconds"])
+            self.assertEqual(sessions["consecutive_failures"], 0)
+            self.assertIsNone(sessions["retry_after_seconds"])
+            gpu = frame["gpu_sampling"]
+            self.assertEqual(gpu["status"], "unavailable")
+            self.assertGreater(gpu["sequence"], 0)
+            self.assertEqual(gpu["consecutive_failures"], gpu["sequence"])
+            self.assertGreaterEqual(gpu["retry_after_seconds"], 0)
+            self.assertGreaterEqual(gpu["age_seconds"], 0)
+            self.assertEqual(frame["host"]["gpu"]["devices"], [])
             # Viewing status on a relocated installation must never start a test.
             for _ in range(2):
                 tests = json.loads(request("/api/limit-tests", headers=auth))
@@ -293,6 +325,10 @@ class DistributionTests(unittest.TestCase):
         self.check_upgrade("wsl-resource", "0.5.0",
                            "19d900e75bd609a440f438e0bdc95cd7939aa426642c19c47afd848ce415dafc")
 
+    def test_migrate_with_matching_060_uninstaller(self):
+        self.check_upgrade("wsl-resource", "0.6.0",
+                           "bb63f727f709bea7f66c23119e3dc2dcae62db71adc63e0ba5d6b3f74c08e939")
+
     def check_upgrade(self, command, version, digest):
         def contents(directory):
             return {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
@@ -319,18 +355,31 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(self.invoke(old_command, "--version").stdout.strip(), version)
         self.invoke(old_command, "sessions", "monitor", "--interval", "0.1", "--duration", "0.1",
                     "--record", "--json")
-        # Use the original record writer to make an offline manifest, with no job launch.
+        # The original writer produces offline evidence without launching a job.
+        # The report command requires a launcher-style ID for the completed job.
+        job_id = "a" * 32 if version == "0.6.0" else "legacy-fixture"
         self.invoke(*PYTHON, "-c", textwrap.dedent("""\
             import sys
             sys.path.insert(0, sys.argv[1])
             from delta_resource import __version__, records
             assert __version__ == sys.argv[2]
-            records.RunRecord.create(records.default_state_dir(), {
-                "job_id": "legacy-fixture", "name": "offline", "tool_version": __version__,
+            record = records.RunRecord.create(records.default_state_dir(), {
+                "job_id": sys.argv[3], "name": "offline", "tool_version": __version__,
             })
-        """), previous, version)
+            if __version__ == "0.6.0":
+                record.event("warning", {"message": "x" * 9000})
+                record.event("finished", {"outcome": "failed"})
+                record.finish({"outcome": "failed"})
+        """), previous, version, job_id)
         history = contents(old_store)
         self.assertTrue(history)
+        if version == "0.6.0":
+            job = old_store / job_id
+            self.assertGreater(len(history[job / "events.jsonl"]), 8 * 1024)
+            self.assertEqual(json.loads(history[job / "receipt.json"])["outcome"], "failed")
+            self.assertTrue(history[job / "REPORT.md"])
+            self.assertTrue(history[old_store / "index.sqlite3"])
+            self.assertTrue(history[old_store / ".session-observations/observations.jsonl"])
 
         # Reusing the command name does not permit an in-place version change.
         before = contents(self.prefix)
@@ -346,12 +395,16 @@ class DistributionTests(unittest.TestCase):
         self.installer()
         self.assertEqual(self.invoke(self.tool, "--version").stdout.strip(), VERSION)
         self.assertFalse((self.prefix / "bin/delta-resource").exists())
+        if version == "0.6.0":
+            saved = self.invoke(self.tool, "report", job_id).stdout
+            self.assertEqual(saved.encode(), history[job / "REPORT.md"])
+            self.assertEqual(contents(old_store), history)
         for override in (None, "DELTA_RESOURCE_STATE_DIR", "WSL_RESOURCE_STATE_DIR"):
             if override:
                 self.env[override] = str(old_store)
             data = json.loads(self.invoke(self.tool, "sessions", "report", "--json").stdout)
             self.assertTrue(data["coverage"]["observation_log"]["present"])
-            self.assertEqual([job["job_id"] for job in data["unassigned_jobs"]], ["legacy-fixture"])
+            self.assertEqual([row["job_id"] for row in data["unassigned_jobs"]], [job_id])
             if override:
                 del self.env[override]
         self.installer("--uninstall")

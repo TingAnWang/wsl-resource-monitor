@@ -14,6 +14,7 @@ import threading
 import time
 
 from . import backend, cli, limit_tests, monitor, records, session_identity, session_monitor, session_records
+from .sampling import GpuProbe, Source
 
 SCHEMA = "delta-resource/dashboard-v1"
 MAX_JOBS = 64
@@ -100,28 +101,34 @@ def _gpu_devices(raw, warnings):
         if uuid is not None and counts[uuid] != 1:
             warnings.add("GPU discovery omitted duplicate device identities.")
             continue
-        if uuid is None:
-            warnings.add("Unidentified GPUs have current readings only.")
-        name = _label(item.get("name"), f"GPU {index}")
-        if re.search(r"GPU-[a-f0-9-]{36}", name, re.I):
-            name = f"GPU {index}"
+        name = _label(item.get("name"), None)
+        if name and re.search(r"GPU-[a-f0-9-]{36}", name, re.I):
+            name = None
         total = _uint(item.get("memory_total_bytes")) or None
         used = _uint(item.get("memory_used_bytes"))
         if used is not None and total is not None and used > total:
             used = None
         utilization = monitor._gpu_reading("utilization_percent", item.get("utilization_percent"))
+        extra = {field: monitor._gpu_reading(field, item.get(field)) for field in monitor._EXTRA_FIELDS}
+        # A generated display label cannot turn an index alone into an observation.
+        if uuid is None and name is None and all(
+                value is None for value in (total, used, utilization, *extra.values())):
+            warnings.add("GPU discovery omitted an invalid device row.")
+            continue
+        if uuid is None:
+            warnings.add("Unidentified GPUs have current readings only.")
         if None in (total, used, utilization):
             warnings.add("Some shared GPU readings are incomplete.")
         devices.append({
-            "index": index, "name": name,
+            "index": index, "name": name or f"GPU {index}",
             "device_key": hashlib.sha256(uuid.encode("ascii")).hexdigest() if uuid else None,
             "memory_total_bytes": total, "memory_used_bytes": used, "utilization_percent": utilization,
-            **{field: monitor._gpu_reading(field, item.get(field)) for field in monitor._EXTRA_FIELDS},
+            **extra,
         })
     return devices
 
 
-def _host(raw, warnings):
+def _host(raw, warnings, *, gpu_devices=None):
     data = _mapping(raw)
     host = {key: _uint(data.get(key)) for key in (
         "logical_cpus", "memory_total_bytes", "memory_available_bytes", "swap_total_bytes", "swap_free_bytes")}
@@ -130,7 +137,9 @@ def _host(raw, warnings):
     host["cpu_percent_all_cores"] = cpu if cpu is not None and cpu <= 100 else None
     if None in host.values():
         warnings.add("Some host readings are unavailable.")
-    host["gpu"] = {"devices": _gpu_devices(data.get("gpu"), warnings)}
+    if gpu_devices is None:
+        gpu_devices = _gpu_devices(data.get("gpu"), warnings)
+    host["gpu"] = {"devices": gpu_devices}
     return host
 
 
@@ -299,8 +308,8 @@ def _baseline(sample):
         "available", "boot_id", "cgroup_id", "cgroup_path", "monotonic_ns", "cpu_usage_usec")}
 
 
-def _controlled(snapshot, warnings):
-    host = _host(snapshot["host"], warnings)
+def _controlled(snapshot, warnings, *, gpu_devices=None):
+    host = _host(snapshot["host"], warnings, gpu_devices=gpu_devices)
     cpus = host["logical_cpus"]
     previous, jobs, aggregate = {}, [], None
     shared = _mapping(snapshot.get("aggregate"))
@@ -496,13 +505,16 @@ def _processes(raw, mode, scope, warnings):
 
 def _changes(old, new, before, after):
     """Compare adjacent observations on each source's own sampling schedule."""
-    base_continuous = (old["sequence"] > 0 and old["sampling"]["status"] in ("ok", "partial")
+    # Other sources can advance the frame across a failed job listing (None).
+    # A valid listing with no live counters ({}) still supports status changes.
+    jobs_continuous = (before is not None and after is not None and old["sequence"] > 0
+                       and old["sampling"]["status"] in ("ok", "partial")
                        and new["sequence"] == old["sequence"] + 1)
     # A failed base tick can retain a valid cached session observation.
     last_source, source = old["session_sampling"], new["session_sampling"]
     sessions_continuous = (last_source["sequence"] > 0 and source["sequence"] == last_source["sequence"] + 1
                            and all(s["status"] in ("ok", "partial") for s in (last_source, source)))
-    for field, status, continuous in (("jobs", "status", base_continuous),
+    for field, status, continuous in (("jobs", "status", jobs_continuous),
                                       ("sessions", "mapping_status", sessions_continuous)):
         if not continuous:
             continue
@@ -521,7 +533,7 @@ def _changes(old, new, before, after):
             elif field == "sessions" and row["instance_key"] != last["instance_key"]:
                 yield key, "instance", "A different process instance was observed.", "info"
 
-    if not base_continuous:
+    if not jobs_continuous:
         return
 
     def scopes(frame):
@@ -571,18 +583,17 @@ class Sampler:
         self._lock = threading.Lock()
         self._created = time.monotonic()
         self._sampled = None
-        self._session_sampled = None
-        self._jobs = {}
+        self._session_source = Source(self.session_interval, "disabled" if discovery == "process" else "waiting")
+        self._gpu_source = Source(interval)
+        self._history_cache = records.HistoryCache()
+        self._jobs = None
         self._observed = None
         self._events = deque(maxlen=MAX_EVENTS)
         self._event_id = 0
         self._frame = {
             "schema": SCHEMA, "sequence": 0, "timestamp_utc": None, "interval_seconds": interval,
             "sampling": {"status": "waiting", "warnings": []}, "host": _host({}, set()),
-            "session_sampling": {
-                "sequence": 0, "timestamp_utc": None, "interval_seconds": self.session_interval,
-                "status": "disabled" if discovery == "process" else "waiting", "warnings": [],
-            },
+            "session_sampling": self._session_source.report(self._created),
             "jobs": [], "sessions": [], "aggregate": None, "events": [],
             "processes": [], "process_discovery": _process_discovery(
                 discovery, process_scope, "disabled" if discovery == "orca" else "unavailable"),
@@ -590,7 +601,8 @@ class Sampler:
 
     def read(self):
         with self._lock:
-            frame, sampled, session_sampled = self._frame, self._sampled, self._session_sampled
+            frame, sampled = self._frame, self._sampled
+            session, gpu = self._session_source, self._gpu_source
         now = time.monotonic()
         age = None if sampled is None else max(0, now - sampled)
         sampling = {**frame["sampling"], "age_seconds": age}
@@ -598,9 +610,8 @@ class Sampler:
         if (now - self._created if age is None else age) > max(5, 2 * self.interval):
             sampling.update(status="error", warnings=[
                 "Sampler overdue. No fresh frame available.", *sampling["warnings"]])
-        session_age = None if session_sampled is None else max(0, now - session_sampled)
-        return {**frame, "sampling": sampling,
-                "session_sampling": {**frame["session_sampling"], "age_seconds": session_age}}
+        return {**frame, "sampling": sampling, "session_sampling": session.report(now),
+                "gpu_sampling": gpu.report(now)}
 
     def _observe_sessions(self):
         warnings = set()
@@ -621,27 +632,26 @@ class Sampler:
     def sample(self):
         started = time.monotonic()
         stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
-        source, sessions = self._frame["session_sampling"], self._frame["sessions"]
-        session_sampled, observed = self._session_sampled, self._observed
+        source, sessions, observed = self._session_source, self._frame["sessions"], self._observed
         # Start a due observation at the tick boundary. Variable host probe
         # duration must not push a six-second target into an extra base tick.
-        due = self.discovery != "process" and (
-            session_sampled is None or started >= session_sampled + self.session_interval)
+        due = source.due(started)
         if due:
             sessions, observed, status, notes = self._observe_sessions()
-            session_sampled = started
-            source = {"sequence": source["sequence"] + 1, "timestamp_utc": stamp,
-                      "interval_seconds": self.session_interval, "status": status, "warnings": notes}
-        warnings = set(source["warnings"])
+            source = source.finish(started, stamp, time.monotonic(), status, notes)
+        warnings = set(source.warnings)
         # An optional missing CLI leaves generic-only auto discovery healthy.
         warnings.discard(_OPTIONAL_ORCA_MISSING)
+        gpu = GpuProbe(self._gpu_source, time.monotonic, _gpu_devices)
         try:
-            snapshot = cli.snapshot(self.state_dir, self._jobs, include_gpu_processes=False)
-            host, aggregate, jobs, previous = _controlled(snapshot, warnings)
+            snapshot = cli.snapshot(self.state_dir, self._jobs or {}, include_gpu_processes=False,
+                                    history_cache=self._history_cache, gpu_probe=gpu)
+            host, aggregate, jobs, previous = _controlled(snapshot, warnings, gpu_devices=gpu.devices)
         except Exception:
             # Probes can fail independently. Never expose their exception text.
             warnings.add("Host and controlled job probe failed.")
-            host, aggregate, jobs, previous = _host({}, set()), None, [], None
+            host, aggregate, jobs, previous = _host({}, set(), gpu_devices=gpu.devices or []), None, [], None
+        warnings.update(gpu.source.warnings)
         processes, process_observed = [], None
         process_discovery = _process_discovery(self.discovery, self.process_scope)
         if self._process_probe is not None:
@@ -656,23 +666,27 @@ class Sampler:
                 process_discovery["status"] = "unavailable"
         if time.monotonic() - started > self.interval:
             warnings.add("Sampling exceeded the target interval.")
-        if previous is None and process_observed is None and not (due and observed is not None):
-            # Publish even a failed session attempt so readers see the gap.
-            # Cached rows cannot refresh the global frame or its timestamp.
-            self._jobs, self._observed, self._process_observed = {}, observed, None
+        if previous is None and process_observed is None and not gpu.devices and not (due and observed is not None):
+            # Publish source failures even when the global sequence is held.
+            # Never pair a failed GPU attempt with the previous device values.
+            self._jobs, self._observed, self._process_observed = None, observed, None
+            old_host = self._frame["host"]
+            if gpu.devices is not None:
+                old_host = {**old_host, "gpu": {"devices": []}}
             with self._lock:
-                self._session_sampled = session_sampled
-                self._frame = {**self._frame, "sessions": sessions, "session_sampling": source,
+                self._session_source, self._gpu_source = source, gpu.source
+                self._frame = {**self._frame, "host": old_host, "sessions": sessions,
+                               "session_sampling": source.report(started),
                                "sampling": {"status": "error", "warnings": sorted(warnings)}}
             return
         frame = {
             "schema": SCHEMA, "sequence": self._frame["sequence"] + 1,
             "timestamp_utc": stamp, "interval_seconds": self.interval,
-            "session_sampling": source,
+            "session_sampling": source.report(started),
             "host": host, "aggregate": aggregate, "jobs": jobs, "sessions": sessions,
             "processes": processes, "process_discovery": process_discovery,
         }
-        for scope, kind, message, severity in _changes(self._frame, frame, self._jobs, previous or {}):
+        for scope, kind, message, severity in _changes(self._frame, frame, self._jobs, previous):
             self._event_id += 1
             self._events.append({
                 "id": str(self._event_id), "timestamp_utc": stamp, "scope_id": scope,
@@ -683,10 +697,11 @@ class Sampler:
         if self._event_id > MAX_EVENTS:
             warnings.add(f"Showing the latest {MAX_EVENTS} dashboard events.")
         frame["sampling"] = {"status": status, "warnings": sorted(warnings)}
-        self._jobs, self._observed = previous or {}, observed
+        self._jobs, self._observed = previous, observed
         self._process_observed = process_observed
         with self._lock:
-            self._frame, self._sampled, self._session_sampled = frame, started, session_sampled
+            self._session_source, self._gpu_source = source, gpu.source
+            self._frame, self._sampled = frame, started
 
     def run(self, stopped):
         while not stopped.is_set():

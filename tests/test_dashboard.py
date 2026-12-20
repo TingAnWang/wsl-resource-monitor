@@ -212,7 +212,7 @@ class Sampling(unittest.TestCase):
         self.assertEqual(initial["sampling"], {"status": "waiting", "age_seconds": None, "warnings": []})
         self.assertEqual(initial["session_sampling"], {
             "status": "waiting", "sequence": 0, "age_seconds": None, "timestamp_utc": None,
-            "interval_seconds": 6, "warnings": []})
+            "interval_seconds": 6, "warnings": [], "consecutive_failures": 0, "retry_after_seconds": None})
         raw = self.observer.return_value
         raw["sessions"][0].update(env=PRIVATE, prompt=PRIVATE, preview=PRIVATE, argv=[PRIVATE])
         raw["sessions"][0]["members"][0]["private"] = PRIVATE
@@ -250,7 +250,8 @@ class Sampling(unittest.TestCase):
     def test_accepted_probes_once_with_bounded_private_baselines(self):
         self.observer.return_value["sessions"][0]["preview"] = PRIVATE
         self.tick()
-        self.jobs.assert_called_once_with(Path("unused"), {}, include_gpu_processes=False)
+        self.jobs.assert_called_once_with(Path("unused"), {}, include_gpu_processes=False,
+                                          history_cache=self.sampler._history_cache, gpu_probe=mock.ANY)
         self.observer.assert_called_once_with(None, orca_cli="/fixture/orca", optional=False)
         for _ in range(3):
             self.sampler.read()
@@ -650,7 +651,7 @@ class Sampling(unittest.TestCase):
         partial = self.tick()
         self.assertEqual(partial["sampling"]["status"], "partial")
         self.assertEqual(partial["sessions"], [])
-        self.assertEqual(partial["session_sampling"], {**failed, "age_seconds": 2})
+        self.assertEqual(partial["session_sampling"], {**failed, "age_seconds": 2, "retry_after_seconds": 4})
         self.assertEqual(partial["events"], [])
         self.assertEqual(self.jobs.call_args.args[1], {})
         self.observer.side_effect = None
@@ -802,8 +803,10 @@ class DashboardCLI(unittest.TestCase):
         output = io.StringIO()
         seen = []
 
-        def probe(state_dir, previous, *, include_gpu_processes):
+        def probe(state_dir, previous, *, include_gpu_processes, history_cache, gpu_probe):
             self.assertFalse(include_gpu_processes)
+            self.assertIsInstance(history_cache, cli.records.HistoryCache)
+            self.assertTrue(callable(gpu_probe))
             # An HTTP request must finish even while the single sampler is
             # inside a probe. A second turn sees the published first result.
             if jobs.call_count > 2:

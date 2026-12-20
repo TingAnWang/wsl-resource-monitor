@@ -4,7 +4,7 @@ Use your own Linux account in the distribution that runs your work. All code, re
 
 The tested baseline is **Ubuntu 24.04 on WSL 2**, with Python 3.12 and systemd 255. Missing capabilities were also tested with simulated inputs. Other distributions and a second physical machine have not been verified. The installer requires Linux and Python **3.12 or newer**. Reading individual processes needs access to Linux procfs. Controlled jobs have additional requirements below.
 
-If you already use WSL Resource Monitor [0.5.0](#upgrade-from-050), [0.4.0](#upgrade-from-040), [0.3.0](#upgrade-from-030) or [Delta Resource 0.2.0](#upgrade-from-020), start with [upgrade preparation](#before-upgrading). The fresh installation below assumes the command is absent.
+If you already use WSL Resource Monitor [0.6.0](#upgrade-from-060), [0.5.0](#upgrade-from-050), [0.4.0](#upgrade-from-040), [0.3.0](#upgrade-from-030) or [Delta Resource 0.2.0](#upgrade-from-020), start with [upgrade preparation](#before-upgrading). The fresh installation below assumes the command is absent.
 
 ## Install offline
 
@@ -14,9 +14,9 @@ If you already use WSL Resource Monitor [0.5.0](#upgrade-from-050), [0.4.0](#upg
 4. In that directory, run these commands as your normal user. Stop if any check fails.
 
 ```sh
-sha256sum -c wsl-resource-0.6.0.tar.gz.sha256
-tar -xzf wsl-resource-0.6.0.tar.gz
-cd wsl-resource-0.6.0
+sha256sum -c wsl-resource-0.7.0.tar.gz.sha256
+tar -xzf wsl-resource-0.7.0.tar.gz
+cd wsl-resource-0.7.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
@@ -36,50 +36,61 @@ For a custom prefix, use the executable path printed by the installer throughout
 
 ## Before upgrading
 
-1. Wait for your controlled jobs to finish. If you ran a real limit test in 0.5.0, record the result and verify its cleanup. Test results in server memory disappear on restart. Stop your dashboard with Ctrl-C. Keep the same Linux user, [record directory settings](#choose-a-record-directory) and installation prefix. Back up important records.
-2. Obtain the exact previous release and 0.6.0 from a trusted source. Check both archive checksums, extract the two directories side by side and verify each `MANIFEST.sha256` as in [Install offline](#install-offline). Stop before running either installer.
+1. Wait for your controlled jobs to finish. If you ran a real limit test, record the result and verify its cleanup. Test results in server memory disappear on restart. Stop your dashboard with Ctrl-C. Keep the same Linux user, [record directory settings](#choose-a-record-directory) and installation prefix. Back up important records.
+2. Obtain the exact previous release and 0.7.0 from a trusted source. Check both archive checksums, extract the two directories side by side and verify each `MANIFEST.sha256` as in [Install offline](#install-offline). Stop before running either installer.
 3. From the parent of both extracted directories, follow **only the section matching your installed version**. For a custom prefix, add the same `--prefix "$HOME/WSL Tools"` (using your original path) to both installer commands and adjust every executable path. Check the printed old version before uninstalling. Stop on any mismatch or failure. If ownership checks fail, leave the files intact and inspect the conflict.
+
+### Upgrade from 0.6.0
+
+After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.6.0`. The 0.7.0 installer refuses to replace or remove a 0.6.0 installation. From the parent of both extracted directories, use the matching old uninstaller first.
+
+```sh
+python3 wsl-resource-0.6.0/install.py --uninstall &&
+  python3 wsl-resource-0.7.0/install.py
+```
+
+Continue with [Verify the upgrade](#verify-the-upgrade). No record conversion or cache migration is needed. The dashboard builds its cache in memory and never uses it to delete stored evidence.
 
 ### Upgrade from 0.5.0
 
-The command name stays `wsl-resource`. Version 0.6.0 refuses to replace or remove a 0.5.0 installation. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.5.0`. Run the matching old uninstaller first.
+The command name stays `wsl-resource`. Version 0.7.0 refuses to replace or remove a 0.5.0 installation. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.5.0`. Run the matching old uninstaller first.
 
 ```sh
 python3 wsl-resource-0.5.0/install.py --uninstall &&
-  python3 wsl-resource-0.6.0/install.py
+  python3 wsl-resource-0.7.0/install.py
 ```
 
 Continue with [Verify the upgrade](#verify-the-upgrade).
 
 ### Upgrade from 0.4.0
 
-The 0.6.0 installer refuses to replace or remove 0.4.0 even though both use `wsl-resource`. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.4.0`. Use the matching uninstaller first.
+The 0.7.0 installer refuses to replace or remove 0.4.0 even though both use `wsl-resource`. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.4.0`. Use the matching uninstaller first.
 
 ```sh
 python3 wsl-resource-0.4.0/install.py --uninstall &&
-  python3 wsl-resource-0.6.0/install.py
+  python3 wsl-resource-0.7.0/install.py
 ```
 
 Continue with [Verify the upgrade](#verify-the-upgrade).
 
 ### Upgrade from 0.3.0
 
-Both releases use `wsl-resource`. The 0.6.0 installer checks the installed version and refuses to replace or remove 0.3.0. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.3.0`. Then run the matching uninstaller and install the new release.
+Both releases use `wsl-resource`. The 0.7.0 installer checks the installed version and refuses to replace or remove 0.3.0. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.3.0`. Then run the matching uninstaller and install the new release.
 
 ```sh
 python3 wsl-resource-0.3.0/install.py --uninstall &&
-  python3 wsl-resource-0.6.0/install.py
+  python3 wsl-resource-0.7.0/install.py
 ```
 
 Continue with [Verify the upgrade](#verify-the-upgrade).
 
 ### Upgrade from 0.2.0
 
-The 0.6.0 installer leaves the old `delta-resource` command alone. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/delta-resource" --version` prints `0.2.0`. Then run the matching uninstaller and install the new release.
+The 0.7.0 installer leaves the old `delta-resource` command alone. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/delta-resource" --version` prints `0.2.0`. Then run the matching uninstaller and install the new release.
 
 ```sh
 python3 delta-resource-0.2.0/install.py --uninstall &&
-  python3 wsl-resource-0.6.0/install.py
+  python3 wsl-resource-0.7.0/install.py
 ```
 
 Update shortcuts and scripts to use `wsl-resource`. The compatibility launcher at `bin/delta-resource` is available only in the extracted source tree.
@@ -92,7 +103,7 @@ Update shortcuts and scripts to use `wsl-resource`. The compatibility launcher a
 "$HOME/.local/bin/wsl-resource" doctor
 ```
 
-Expect `0.6.0` and check that your earlier history is visible. Neither installer moves or deletes records. Existing record schemas and job ownership identifiers retain their original names. If history is missing, check the state selection below. Read the [preflight results](#read-the-preflight) before starting new work. Start a new dashboard and use its newly printed private link.
+Expect `0.7.0` and check that your earlier history is visible. Neither installer moves or deletes records. Existing record schemas and job ownership identifiers retain their original names. If history is missing, check the state selection below. Read the [preflight results](#read-the-preflight) before starting new work. Start a new dashboard and use its newly printed private link.
 
 ## Choose a record directory
 
@@ -131,7 +142,7 @@ To use the dashboard even when controlled jobs are blocked, run this in a WSL te
 
 The default dashboard mode, `auto`, combines individual processes with available Orca session trees. Use `--discovery process` to disable Orca queries or `--discovery orca` to omit individual processes. In the process view the default scope is your Linux user. See [process discovery and agent rules](PROCESSES.md) for broader scope and optional configuration.
 
-In 0.6.0, `dashboard --interval 2 --session-interval 6` uses the defaults. Host, job and enabled process sampling targets two seconds. Orca observations target the larger of those two intervals, six seconds here. Use `--session-interval 2` with a two-second base if you need Orca checked at each sample. See [Orca timing and freshness](DASHBOARD.md#orca-sampling-and-freshness).
+The dashboard defaults to `--interval 2 --session-interval 6`. Host, job and enabled process sampling target two seconds. Healthy GPU readings follow the base cycle. Orca targets the larger of the two intervals, six seconds here. Use `--session-interval 2` with a two-second base to check healthy Orca sessions every cycle. A failing source can [wait longer before retrying](DASHBOARD.md#when-gpu-or-orca-readings-fail).
 
 Open the complete loopback link printed in **your** terminal. Keep it private. Its access token also authorizes real limit test actions. If the port is busy, use `dashboard --port 0` for a free port. Check [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) for CPU, RAM and swap history even with no jobs running. The [runbook](RUNBOOK.md) walks through monitoring and optional job controls.
 

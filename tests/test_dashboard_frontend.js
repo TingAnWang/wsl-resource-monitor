@@ -204,6 +204,150 @@ const secondDevice = {
   memory_used_bytes: 1536 * MiB, memory_utilization_percent: 12, power_limit_watts: 115.25
 };
 const gpuFrame = (sequence, devices, extra = {}) => frame(sequence, { host: { gpu: { devices } }, ...extra });
+const gpuSampling = (sequence, extra = {}) => ({
+  sequence, timestamp_utc: frame(sequence).timestamp_utc, interval_seconds: 2,
+  status: "ok", age_seconds: 0, consecutive_failures: 0, retry_after_seconds: null, warnings: [], ...extra
+});
+
+test("GPU cooldown keeps real attempt time and empty points while host readings advance", async () => {
+  const sample = (sequence, source) => frame(sequence, {
+    gpu_sampling: source, host: { ...wslHost, cpu_percent_all_cores: sequence,
+      // Even a stale device accidentally included with a failed attempt cannot supply a point.
+      gpu: { devices: [secondDevice] } }
+  });
+  const app = await dashboard(sample(1, gpuSampling(1)));
+  const { $, next, tick } = app;
+  assert.match($("gpuSampling").textContent, /GPU · ok.*age 0 s/);
+  const failed = { status: "error", consecutive_failures: 1, retry_after_seconds: 2, warnings: ["Timeout"] };
+  await next(sample(2, gpuSampling(2, failed)));
+  assert.match($("gpuSampling").textContent, /1 failure · retry in 2 s.*Timeout/);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization—/);
+  assert.equal($("gpuTemp").textContent, "—");
+  const second = gpuSampling(3, { ...failed, consecutive_failures: 2, retry_after_seconds: 4 });
+  await next(sample(3, second));
+  const attempt = $("gpuTime").textContent;
+  await next(sample(4, { ...second, age_seconds: 2, retry_after_seconds: 2 }));
+  assert.equal($("gpuTime").textContent, attempt);
+  assert.match($("gpuSampling").textContent, /age 2 s.*2 consecutive failures · retry in 2 s/);
+  tick(1000);
+  assert.match($("gpuSampling").textContent, /age 3 s.*retry in 1 s/);
+  tick(1000);
+  assert.match($("gpuSampling").textContent, /retry due/);
+  assert.equal(overallValues($)[0], "4%");
+  assert.equal(paths($("gpuUtilChart"), "usage").length, 1);
+  assert.doesNotMatch(paths($("gpuUtilChart"), "usage")[0].attrs.d, /L/);
+  await next(sample(5, gpuSampling(4, { timestamp_utc: frame(5).timestamp_utc, status: "partial" })));
+  assert.match($("gpuSampling").textContent, /GPU · partial/);
+  assert.doesNotMatch($("gpuSampling").textContent, /retry|failure/);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization86%/);
+  assert.equal(paths($("gpuUtilChart"), "usage").length, 2);
+  assert.equal(paths($("overallCpuChart"), "usage")[0].attrs.d.split("L").length, 5);
+  assert.ok([...app.requests, ...app.limitRequests].every(r => !r.options.method));
+});
+
+test("retry countdown remains pinned, collapsed and hidden views stay passive, and recovery resets it", async () => {
+  const failed = { status: "unavailable", consecutive_failures: 2, retry_after_seconds: 12 };
+  const failedFrame = orcaFrame(4, 2, failed, {
+    gpu_sampling: gpuSampling(4, { ...failed, retry_after_seconds: 4, warnings: ["<driver>"] })
+  });
+  const app = await dashboard(failedFrame);
+  const { $, tick, visibility, next, plotCount } = app;
+  assert.equal($("gpuSampling").descendants().length, 1);
+  $("gpuToggle").click();
+  tick(1000);
+  assert.match($("gpuSampling").textContent, /retry in 3 s.*<driver>/);
+  assert.match($("sessionSampling").textContent, /retry in 11 s/);
+  assert.equal($("gpuSampling").hidden, false);
+  $("freeze").click();
+  const pinned = $("sessionSampling").textContent, gpu = $("gpuSampling").textContent;
+  assert.match(pinned, /age at read 0 s.*retry in 12 s at read/);
+  assert.match(gpu, /age at read 0 s.*retry in 4 s at read/);
+  visibility(true);
+  const before = plotCount();
+  tick(13000);
+  await next(orcaFrame(10, 3, { timestamp_utc: frame(10).timestamp_utc }, {
+    gpu_sampling: gpuSampling(5, { timestamp_utc: frame(10).timestamp_utc }), host: { gpu: { devices: [device] } }
+  }));
+  assert.equal(plotCount(), before);
+  visibility(false);
+  assert.equal($("gpuSampling").textContent, gpu);
+  assert.equal($("sessionSampling").textContent, pinned);
+  $("simulation").click();
+  $("live").click();
+  $("latest").click();
+  for (const id of ["sessionSampling", "gpuSampling"]) {
+    assert.match($(id).textContent, /· ok/);
+    assert.doesNotMatch($(id).textContent, /failure|retry/);
+  }
+  $("gpuToggle").click();
+  assert.match($("gpuUtilChart").textContent, /GPU utilization0%/);
+  assert.ok([...app.requests, ...app.limitRequests].every(r => !r.options.method));
+});
+
+test("a failed GPU attempt on an unchanged global sequence never relabels an inspected success", async () => {
+  const app = await dashboard(gpuFrame(1, [secondDevice], { gpu_sampling: gpuSampling(1) }));
+  const { $, next } = app;
+  const first = $("gpuTime").textContent;
+  await next(gpuFrame(1, [secondDevice], {
+    gpu_sampling: gpuSampling(2, { status: "error", consecutive_failures: 1, retry_after_seconds: 2 }),
+    sampling: { status: "error", age_seconds: 2 }
+  }));
+  assert.equal($("history").max, "0");
+  assert.match($("gpuSampling").textContent, /error.*retry in 2 s/);
+  assert.doesNotMatch($("host").textContent, /86%/);
+  assert.equal($("gpuTemp").textContent, "—");
+  assert.notEqual($("gpuTime").textContent, first);
+  $("freeze").click();
+  assert.match($("gpuSampling").textContent, /GPU · ok.*age at read/);
+  assert.match($("host").textContent, /86%/);
+  await next(gpuFrame(2, [secondDevice], { gpu_sampling: gpuSampling(3) }));
+  $("latest").click();
+  assert.equal(paths($("gpuUtilChart"), "usage").length, 2);
+  assert.ok([...app.requests, ...app.limitRequests].every(r => !r.options.method));
+});
+
+test("a fresh GPU measurement survives an overdue base cycle once and keeps its own age", async () => {
+  const gpu = gpuSampling(1, { timestamp_utc: frame(3).timestamp_utc, age_seconds: 1.25 });
+  const overdue = gpuFrame(1, [device], {
+    gpu_sampling: gpu, sampling: { status: "error", age_seconds: 5.25, warnings: ["Sampler overdue."] }
+  });
+  const { $, next, tick } = await dashboard(overdue);
+  assert.match($("status").textContent, /Sampler error/);
+  assert.match($("gpuSampling").textContent, /GPU · ok · age 1 s/);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization0%/);
+  assert.match($("gpuName").textContent, /Example GPU/);
+  await next(overdue);
+  tick(1000);
+  assert.match($("gpuSampling").textContent, /age 2 s/);
+  assert.equal($("history").max, "0");
+  $("freeze").click();
+  assert.match($("gpuSampling").textContent, /age at read 1 s/);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization0%/);
+  // Even if its timestamp is ahead of the next frame, this is the same attempt.
+  await next(gpuFrame(2, [device], { gpu_sampling: gpu }));
+  assert.match($("gpuUtilChart").textContent, /GPU utilization0%/);
+  $("latest").click();
+  assert.match($("gpuSampling").textContent, /cached/);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization—/);
+  const points = paths($("gpuUtilChart"), "usage");
+  assert.equal(points.length, 1);
+  assert.doesNotMatch(points[0].attrs.d, /L/);
+});
+
+test("GPU display rejects repeated successful rows, breaks on skipped attempts and supports older snapshots", async () => {
+  const { $, next } = await dashboard(gpuFrame(1, [device], { gpu_sampling: gpuSampling(1) }));
+  await next(gpuFrame(2, [device], { gpu_sampling: gpuSampling(3) }));
+  assert.equal(paths($("gpuUtilChart"), "usage").length, 2);
+  await next(gpuFrame(3, [device], { gpu_sampling: gpuSampling(3) }));
+  assert.match($("gpuUtilChart").textContent, /GPU utilization—/);
+  assert.match($("gpuSampling").textContent, /cached/);
+  await next(gpuFrame(4, [device], { gpu_sampling: gpuSampling(4, { timestamp_utc: null }) }));
+  assert.match($("gpuSampling").textContent, /error/);
+  assert.doesNotMatch($("host").textContent, /Shared GPU 00%/);
+  await next(gpuFrame(5, [device]));
+  assert.equal($("gpuSampling").hidden, true);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization0%/);
+});
 
 test("static assets are local, external to HTML and free of HTML injection sinks", () => {
   assert.match(html, /<script src="\/app.js" defer><\/script>/);

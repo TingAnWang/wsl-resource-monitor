@@ -28,6 +28,8 @@ class RecoveryTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(backend, "CGROUP", self.root))
         self.execute = stack.enter_context(mock.patch.object(
             backend, "_output", side_effect=AssertionError("must never contact systemd")))
+        stack.enter_context(mock.patch.object(
+            backend, "_observation_output", side_effect=AssertionError("must never contact systemd")))
         self.release_idle_slice = backend.release_idle_slice
         self.release = stack.enter_context(mock.patch.object(backend, "release_idle_slice"))
         self.errors = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
@@ -511,11 +513,22 @@ class RecoveryTests(unittest.TestCase):
                    "Delegate": "no", "Restart": "no"}
         group = {"Id": backend.SLICE, "ActiveState": "active", "Transient": "yes",
                  "Description": backend.SLICE_LABEL, "ControlGroup": backend.SLICE_PATH,
-                 "InvocationID": job.aggregate}
-        with mock.patch.object(backend, "show", side_effect=lambda unit: group if unit == backend.SLICE else service), \
-                mock.patch.object(backend, "cgroup_path", return_value=path), \
-                mock.patch.object(cli.monitor, "probe_host", return_value={}), \
-                mock.patch.object(cli.monitor, "sample_job", return_value={"available": True, "tasks_current": 1}):
+                 "InvocationID": job.aggregate, "Slice": "-.slice", "Delegate": "no"}
+
+        def response(units):
+            self.assertEqual(units, [backend.SLICE, service["Id"]])
+            return ("\n\n".join("\n".join(f"{k}={v}" for k, v in props.items())
+                                for props in (group, service)) + "\n").encode()
+
+        def sample(path, previous, *, inode=None):
+            return {"available": True, "tasks_current": 1, "boot_id": job.host["boot_id"],
+                    "cgroup_path": path, "cgroup_id": f"0:{inode or 2}"}
+
+        with (mock.patch.object(backend, "show", side_effect=lambda unit: group if unit == backend.SLICE else service),
+              mock.patch.object(backend, "_observation_output", response),
+              mock.patch.object(backend, "cgroup_path", return_value=path),
+              mock.patch.object(cli.monitor, "probe_host", return_value={}),
+              mock.patch.object(cli.monitor, "observe_slice", return_value=contextlib.nullcontext(sample))):
             row, = cli.snapshot(self.root, {})["jobs"]
             self.assertEqual(row["status"], "stopping")
             self.assertEqual(row["sample"]["tasks_current"], 1)

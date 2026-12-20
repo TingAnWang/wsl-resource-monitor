@@ -79,7 +79,10 @@ class SessionCadence(session_fixture.Fixture):
         self.assertEqual((self.jobs.call_count, self.generic.call_count), (4, 4))
         self.assertEqual((self.resolve.call_count, self.census.call_count), (2, 2))
         self.assertEqual([c.args[1] for c in self.query.call_args_list], ["agent", "terminal"] * 2)
-        self.assertTrue(all(c.kwargs == {"include_gpu_processes": False} for c in self.jobs.call_args_list))
+        for c in self.jobs.call_args_list:
+            self.assertIs(c.kwargs["include_gpu_processes"], False)
+            self.assertIs(c.kwargs["history_cache"], self.sampler._history_cache)
+            self.assertTrue(callable(c.kwargs["gpu_probe"]))
         self.node(11, comm="worker", ppid=50, start=40)
         changed = self.tick(22)["sessions"][0]
         self.assertIsNone(changed["metrics"]["cpu_percent_one_core"])
@@ -120,6 +123,38 @@ class SessionCadence(session_fixture.Fixture):
             self.assertEqual(list(dashboard._changes(cached, gap, before, after)), [])
         self.assertEqual(self.tick(18)["events"], current["events"])
 
+    def test_process_only_success_cannot_bridge_job_events_or_suppress_session_change(self):
+        first = self.tick(10)
+        before = self.sampler._jobs
+        self.jobs.side_effect = OSError(PRIVATE)
+        for sequence, when in enumerate((12, 14), 2):
+            gap = self.tick(when)
+            self.assertEqual(gap["sequence"], sequence)
+            self.assertEqual(gap["sampling"]["status"], "partial")
+            self.assertTrue(gap["processes"])
+            self.assertEqual(gap["jobs"], [])
+            self.assertEqual(gap["events"], [])
+
+        self.jobs.side_effect = None
+        self.jobs.return_value = controlled(4)
+        self.jobs.return_value["jobs"][0]["status"] = "stopping"
+        self.node(50, start=35, user=100)
+        recovered = self.tick(16)
+        self.assertEqual(self.jobs.call_args.args[1], {})
+        self.assertEqual([(e["scope_id"], e["kind"]) for e in recovered["events"]], [("orca:main", "instance")])
+        # Even comparable rows cannot supply job events with either side missing.
+        adjacent = {**recovered, "sequence": first["sequence"] + 1}
+        for left, right in ((None, self.sampler._jobs), (before, None)):
+            changes = dashboard._changes(first, adjacent, left, right)
+            self.assertEqual([kind for _, kind, _, _ in changes], ["instance"])
+
+        self.jobs.return_value = controlled(5)
+        job_id = recovered["jobs"][0]["id"]
+        later = self.tick(18)["events"][1:]
+        self.assertEqual([(e["scope_id"], e["kind"]) for e in later], [
+            (job_id, "status"), (job_id, "throttled_periods"), ("aggregate", "throttled_periods")])
+        self.assertTrue(all(e["message"].startswith("+1 ") for e in later[1:]))
+
     def test_optional_client_disappears_then_recovers_without_bridging_rates(self):
         self.tick(10)
         self.resolve.side_effect = FileNotFoundError(PRIVATE)
@@ -129,7 +164,8 @@ class SessionCadence(session_fixture.Fixture):
         self.assertIsNone(self.sampler._observed)
         self.resolve.side_effect = None
         self.node(50, user=310)
-        self.assertEqual(self.tick(18)["session_sampling"], {**failed["session_sampling"], "age_seconds": 2})
+        self.assertEqual(self.tick(18)["session_sampling"],
+                         {**failed["session_sampling"], "age_seconds": 2, "retry_after_seconds": 4})
         self.assertEqual(self.resolve.call_count, 2)
         self.assertEqual(self.query.call_count, 2)
         recovered = self.tick(22)
@@ -207,7 +243,7 @@ class ProcessDashboardTests(unittest.TestCase):
         self.assertEqual(frame["sessions"], [])
         self.assertEqual(frame["session_sampling"], {
             "status": "disabled", "sequence": 0, "age_seconds": None, "timestamp_utc": None,
-            "interval_seconds": 6, "warnings": []})
+            "interval_seconds": 6, "warnings": [], "consecutive_failures": 0, "retry_after_seconds": None})
         self.assertEqual(frame["process_discovery"]["status"], "ok")
         self.assertNotIn(PRIVATE, json.dumps(frame, allow_nan=False))
 
@@ -303,7 +339,8 @@ class ProcessDashboardTests(unittest.TestCase):
         self.assertEqual(failed["timestamp_utc"], good["timestamp_utc"])
         self.assertEqual(failed["sampling"]["age_seconds"], 3)
         self.assertEqual(failed["sampling"]["status"], "error")
-        self.assertEqual(failed["session_sampling"], {**good["session_sampling"], "age_seconds": 3})
+        self.assertEqual(failed["session_sampling"],
+                         {**good["session_sampling"], "age_seconds": 3, "retry_after_seconds": 3})
         self.assertIsNone(sampler._process_observed)
 
     def test_duplicate_pid_or_identity_omits_every_claim(self):

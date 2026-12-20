@@ -18,6 +18,16 @@ Use a dedicated directory in the Linux filesystem with owner-only permissions. T
 
 The CLI generates a 32-character lowercase hexadecimal ID for the systemd unit. The records library also accepts descriptive assignment IDs. Its ID grammar is `[A-Za-z0-9][A-Za-z0-9_-]{0,127}` for jobs and parents. A parent cannot equal the job itself. Parent IDs are explicit references, can refer to external assignments, and never cause path traversal, automatic budget inheritance or permission to stop another unit.
 
+## Completed job history in the dashboard
+
+**Reading history does not delete logs.** Version 0.7.0 changes how the dashboard reads completed jobs. It leaves stored log bytes, retention limits, lifecycle and stop events, receipt and report writing, file synchronization and index updates unchanged. A [GPU or Orca retry delay](DASHBOARD.md#when-gpu-or-orca-readings-fail) can leave a gap in the live view. It does not pause job logging or change the separate [session observation log](SESSION_RECORDS.md).
+
+Each dashboard sampler can keep up to 128 summaries in its own process, with a 4 MiB budget for retained keys and summaries. Other process memory, including temporary read buffers, falls outside that budget. Evicting a summary or stopping the dashboard leaves the files in place. A log must contain at least 8 KiB of events and end in a `finished` event. The job must have a valid receipt, an accessible report and no recorded issues. Short, live or damaged logs take the ordinary reading path.
+
+Each listing still enumerates jobs, checks ownership and file safety, takes shared job locks and rereads the current manifest and receipt. Before reuse, the reader checks the job and file identities, reads the current event bytes and compares their SHA-256 digest. Matching size and timestamps alone are insufficient. A changed or unsafe file cannot supply a previously cached reading. A digest confirms byte equality only and gives no permission to control a job. The dashboard still checks for conflicts across the store before choosing up to 64 jobs to display.
+
+The cache avoids decoding eligible events again. It stores no raw logs, outcomes or control decisions. CLI `status` and `monitor`, single-job reads, session reports, stop, recovery and closeout use fresh records. Library callers of `records.list_runs(state_dir)` and `cli.snapshot(state_dir, previous)` get uncached history by default.
+
 ## Follow one assignment
 
 1. **What was requested?** Start with `manifest.json`. The runner records the name, task, optional parent, executable, profile, tool version, creation time, boot ID and kernel. `requested_limits` holds the job budget and `aggregate` holds the shared slice's budget. A request alone provides no evidence of enforcement.

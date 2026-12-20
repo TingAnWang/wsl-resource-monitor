@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -126,14 +126,21 @@ def _limit(group: int, name: str):
     return "max" if quota_us is None else 100 * quota_us / period_us
 
 
-def _limits(groups, reasons):
+def _limits(groups, reasons, shared=None):
     """Tightest configured upper bounds. Ancestor limits are shared with peers."""
     local, effective = {}, {}
     for key, filename in _LIMIT_FILES.items():
         values = []
         for group in groups:
             scope = "local_limits" if group == groups[-1] else "ancestor_limits"
-            values.append(_observe(reasons, f"{scope}.{key}", _limit, group, filename))
+            reason = f"{scope}.{key}"
+            if shared is not None and group in shared:
+                value, error = shared[group][key]
+                if error is not None:
+                    reasons[reason] = error
+            else:
+                value = _observe(reasons, reason, _limit, group, filename)
+            values.append(value)
         local[key] = values[-1]
         if None in values:
             effective[key] = None
@@ -141,6 +148,69 @@ def _limits(groups, reasons):
         else:
             effective[key] = min((v for v in values if v != "max"), default="max")
     return local, effective
+
+
+def _shared_limits(groups):
+    # Only scalar values and individual failure reasons. The slice is a local
+    # limit for the aggregate and an ancestor limit for every service.
+    result = {}
+    for group in groups:
+        errors = {}
+        result[group] = {}
+        for key, name in _LIMIT_FILES.items():
+            value = _observe(errors, key, _limit, group, name)
+            result[group][key] = value, errors.get(key)
+    return result
+
+
+@contextmanager
+def observe_slice(path, *, reuse_limits=True):
+    """Pin one hierarchy while sampling direct children. Revalidate before publication."""
+    prefix = _parts(path)
+    with ExitStack() as pins:
+        groups = _open_groups(pins, prefix)
+        shared = _shared_limits(groups) if reuse_limits else {}
+        device = os.fstat(groups[-1]).st_dev
+
+        def open_groups(stack, parts, inode):
+            if not groups or parts[:len(prefix)] != prefix or len(parts) > len(prefix) + 1:
+                raise ValueError("cgroup outside active observation")
+            if parts == prefix and inode is None:
+                return groups, shared
+            if parts == prefix or type(inode) is not int:
+                raise ValueError("expected a recorded service inode")
+            leaf = os.open(parts[-1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                           dir_fd=groups[-1])
+            stack.callback(os.close, leaf)
+            info = os.fstat(leaf)
+            if (info.st_dev, info.st_ino) != (device, inode):
+                raise ValueError("opened service cgroup identity mismatch")
+            return [*groups, leaf], shared
+
+        def sample(cgroup_path, previous, *, inode=None):
+            if reuse_limits:
+                return _sample_job(cgroup_path, previous, open_groups=open_groups, inode=inode)
+            # Keep the individual reader independent. Pin its intended target
+            # throughout the path-based read and compare the actual opened ID.
+            with ExitStack() as stack:
+                pinned, _ = open_groups(stack, _parts(cgroup_path), inode)
+                info = os.fstat(pinned[-1])
+                reading = sample_job(cgroup_path, previous)
+                if reading["available"] and reading["cgroup_id"] != f"{info.st_dev}:{info.st_ino}":
+                    raise ValueError("sampled cgroup identity changed during observation")
+                return reading
+
+        try:
+            yield sample
+            if reuse_limits and _shared_limits(groups) != shared:
+                raise ValueError("shared cgroup limits changed during observation")
+            current = _open_groups(pins, prefix)
+            for old, new in zip(groups, current, strict=True):
+                if not os.path.samestat(os.fstat(old), os.fstat(new)):
+                    raise ValueError("shared cgroup identity changed during observation")
+        finally:
+            groups.clear()  # An escaped callable must never reuse closed descriptor numbers.
+            shared.clear()
 
 
 def _cpu_percent(current, previous):
@@ -172,6 +242,10 @@ def _boot_id() -> str:
 
 def sample_job(cgroup_path: str, previous: dict | None = None, *, include_gpu: bool = False) -> dict:
     """Read one live job. Pass its prior snapshot for an interval CPU percentage."""
+    return _sample_job(cgroup_path, previous, include_gpu=include_gpu)
+
+
+def _sample_job(cgroup_path, previous, *, include_gpu=False, open_groups=None, inode=None):
     parts = _parts(cgroup_path)
     reasons = {}
     sample = {
@@ -185,7 +259,10 @@ def sample_job(cgroup_path: str, previous: dict | None = None, *, include_gpu: b
     }
     try:
         with ExitStack() as stack:
-            groups = _open_groups(stack, parts)
+            if open_groups is None:
+                groups, shared = _open_groups(stack, parts), None
+            else:
+                groups, shared = open_groups(stack, parts, inode)
             group = groups[-1]
             info = os.fstat(group)
             sample["cgroup_id"] = f"{info.st_dev}:{info.st_ino}"
@@ -208,7 +285,7 @@ def sample_job(cgroup_path: str, previous: dict | None = None, *, include_gpu: b
             sample["cpu_percent_one_core"] = _cpu_percent(sample, previous)
             for key, filename in _USAGE_FILES.items():
                 sample[key] = _observe(reasons, key, _counter, group, filename)
-            sample["local_limits"], sample["effective_limits"] = _limits(groups, reasons)
+            sample["local_limits"], sample["effective_limits"] = _limits(groups, reasons, shared)
             if not os.fstat(group).st_nlink:
                 raise FileNotFoundError(errno.ENOENT, "cgroup removed during sampling")
             sample["available"] = True
@@ -493,7 +570,7 @@ def _host_tasks():
     return _uint(fields[3].split("/")[1])
 
 
-def probe_host(*, include_gpu_processes: bool = True) -> dict:
+def probe_host(*, include_gpu_processes: bool = True, gpu_probe=None) -> dict:
     """Observe the Linux host visible to this process and the shared GPU driver."""
     reasons = {}
     before = _observe(reasons, "cpu_percent_all_cores", _host_ticks)
@@ -520,7 +597,8 @@ def probe_host(*, include_gpu_processes: bool = True) -> dict:
     for key, name in (("memory_total_bytes", "MemTotal"), ("memory_available_bytes", "MemAvailable"),
                       ("swap_total_bytes", "SwapTotal"), ("swap_free_bytes", "SwapFree")):
         host[key] = _observe(reasons, key, _memory_kib, meminfo, name)
-    host["gpu"] = _gpu(include_gpu_processes=include_gpu_processes)
+    probe = _gpu if gpu_probe is None else gpu_probe
+    host["gpu"] = probe(include_gpu_processes=include_gpu_processes)
     host["cpu_percent_all_cores"] = None
     if before is not None:
         # Reuse the time spent reading the other probes, with a minimum tick window.

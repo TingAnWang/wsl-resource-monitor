@@ -83,7 +83,7 @@ Check each selected case and cleanup together. Failure, inconclusive evidence or
 
 ## Reading a frame
 
-`schema` remains `delta-resource/dashboard-v1`. The top-level fields include `sequence`, `timestamp_utc`, `interval_seconds`, `sampling`, `host`, `aggregate`, `jobs`, `sessions` and `events`. Version 0.3 added `processes` and `process_discovery`. Version 0.6 adds [`session_sampling`](#orca-source-metadata). Clients should accept older frames missing those additions, null values and empty collections. Global sequence 0 has no published frame timestamp or age. An Orca attempt can already have its own timestamp and status.
+`schema` remains `delta-resource/dashboard-v1`. The top-level fields include `sequence`, `timestamp_utc`, `interval_seconds`, `sampling`, `host`, `aggregate`, `jobs`, `sessions` and `events`. Version 0.3 added `processes` and `process_discovery`. Version 0.6 added `session_sampling`. Version 0.7 adds [`gpu_sampling` and retry metadata](#gpu-and-orca-source-metadata). Clients should accept older frames missing those additions, null values and empty collections. Global sequence 0 has no published frame timestamp or age. A source attempt can already have its own timestamp and status.
 
 One foreground loop checks whether Orca is due, then samples the host, shared slice, jobs and enabled individual processes each base cycle. HTTP handlers read the latest published data without waiting for probes. The target interval is measured between starts. Probes run serially and can delay the next start. Host, cgroup and process measurements have separate sampling windows. The frame timestamp is UTC at the start of collection. The server computes age from that same start using a monotonic clock, including collection time.
 
@@ -91,23 +91,33 @@ One foreground loop checks whether Orca is due, then samples the host, shared sl
 | --- | --- |
 | `waiting` | No frame is ready yet. |
 | `ok` | Probes returned without a detected coverage problem. Check each numeric field for null, including CPU baselines and unsupported metrics. |
-| `partial` | Read `warnings` and row `coverage`. One source may be missing, truncated or delayed. Inspect the Orca status separately. |
-| `error` | No source supplied a fresh usable sample, or no fresh frame arrived after the larger of five seconds and two base intervals. Treat retained data as stale. Complete failure preserves the global sequence, timestamp and age origin. A stalled first sample can also produce this status. |
+| `partial` | Read `warnings` and row `coverage`. One source may be missing, truncated or delayed. Inspect the GPU and Orca statuses separately. |
+| `error` | No source supplied a fresh usable sample, or no fresh frame arrived after the larger of five seconds and two base intervals. Complete failure preserves the global sequence, timestamp and age origin. A stalled first sample can also produce this status. |
 
 A fresh frame increments `sequence` once. Warnings and coverage use fixed descriptions. Raw probe output, arguments, environments, transcripts, diagnostics, process members, cgroup paths, task text and provider declarations are excluded. Keep credentials and private material out of public job names and identifiers. The local evidence store is user-editable and consistency checks cannot authenticate its contents.
 
-## Orca source metadata
+## GPU and Orca source metadata
 
-Read both `sampling` and top-level `session_sampling` on every GET, even when the global sequence is unchanged. The latter describes the latest Orca attempt, including failures. When due, the sampler checks the CLI and collects available agent and terminal metadata and the associated Linux process trees together. Between attempts, frames reuse that source's rows, status and warnings. GET requests do not trigger probes.
+Read `sampling`, `gpu_sampling` and `session_sampling` on every GET. A failed attempt can update either source while the global sequence stays fixed. Each source keeps its own retry schedule. During a wait the status, warnings, timestamp and sequence describe the last attempt. Age increases and the countdown decreases. GET requests do not trigger probes.
 
-| `session_sampling` field | Meaning |
+| Field on each source | Meaning |
 | --- | --- |
-| `sequence` | Starts at 0. Increments once per Orca attempt including failure. Cached frames leave it unchanged. |
+| `sequence` | Starts at 0. An attempt advances it once, even on a timeout, a missing tool or a busy GPU probe. Waiting for a retry or serving cached data leaves it unchanged. |
 | `timestamp_utc` | UTC start time of that attempt, or null before the first attempt. |
-| `interval_seconds` | Effective target in seconds, `max(--interval, --session-interval)`. The default is 6. The first base cycle at or after the target can run the next observation. |
+| `interval_seconds` | Normal target in seconds. GPU uses `--interval` (default 2). Orca uses `max(--interval, --session-interval)` (default 6). |
 | `age_seconds` | Elapsed time since the start of that attempt, computed at read time using the server's monotonic clock. Null before the first attempt. |
-| `status` | `waiting` before an enabled source's first result, `disabled` for process-only discovery, `ok` or `partial` for an observation, `unavailable` for missing source or insufficient metadata, `error` for a failed probe. |
+| `status` | `waiting` before the first result, `disabled` for Orca in process-only mode, `ok` or `partial` for usable results, `unavailable` for a missing source or insufficient data, `error` for a failed probe. |
 | `warnings` | Safe descriptions for the current source attempt. Check them even when the overall frame is healthy. |
+| `consecutive_failures` | Count of successive `error` or `unavailable` attempts, capped at 2,147,483,647. Zero before a failure and after a usable result. |
+| `retry_after_seconds` | Seconds until a failed source is eligible again. Zero means due at the next opportunity. Null for `waiting`, `disabled`, `ok` and `partial`. |
+
+For each source, the first failure schedules a delay of one normal interval. Each further failure doubles that delay up to `max(60, interval_seconds)`. Count from the start of the attempt unless it took at least that long, in which case count from completion. The next eligible base cycle can retry. A slow probe can delay the actual reading beyond the scheduled wait. A usable partial or full result resets the failure count. Healthy sources continue independently. See [the dashboard guide](DASHBOARD.md#when-gpu-or-orca-readings-fail) for examples.
+
+Use source sequence and timestamp to identify observations. Treat retained frame data as stale after a sampler error, but check each source separately. An overdue frame can contain a newer GPU observation. Count a measured zero once for that attempt. A device index alone is insufficient. Draw gaps for failures and missing measurements. Skipped attempts supply neither fresh points nor zeros and are never backfilled. A pre-0.7 frame has no GPU attempt metadata or source retry fields. Use its frame timing for GPU readings and treat retry information as unknown.
+
+### Orca source metadata
+
+When due, the sampler checks the CLI and collects available agent and terminal metadata and the associated Linux process trees together. Between healthy attempts, frames reuse the previous Orca rows.
 
 For example, with two-second frames and a six-second Orca target, the first three frames can all carry Orca sequence 1. Use the source timestamp for the session chart and add at most one point for that sequence. The host can continue updating during an Orca outage. Conversely, cached sessions alone cannot advance a failed global frame. An explicit failed Orca attempt still updates the source metadata and breaks its trend even if the global sequence stays fixed. A missing optional CLI in `auto` can leave the global frame healthy while Orca reports `unavailable`.
 
@@ -135,7 +145,7 @@ Cumulative CPU usage and throttling time are seconds. `throttled_periods` and `o
 
 ## Shared GPU devices
 
-`host.gpu.devices` belongs to the same sampled frame as the other host readings. Its rows remain available when the session and job lists are empty. These readings can include work outside WSL. Neither job nor session metrics acquire GPU charges. The dashboard skips the NVIDIA compute-process query and never exports raw GPU UUIDs, compute-process rows or driver diagnostics.
+`host.gpu.devices` belongs to the same dashboard frame as the other host readings. The [GPU attempt](#gpu-and-orca-source-metadata) has its own timestamp and age. A successful probe can supply rows even with no sessions or jobs. A failed attempt and the wait that follows leave the device list empty. These readings can include work outside WSL. Neither job nor session metrics acquire GPU charges. The dashboard skips the NVIDIA compute-process query and never exports raw GPU UUIDs, compute-process rows or driver diagnostics.
 
 | Device field | Meaning |
 | --- | --- |
@@ -149,10 +159,14 @@ Cumulative CPU usage and throttling time are seconds. `throttled_periods` and `o
 
 Use only a non-null, unchanged `device_key` to connect consecutive samples. Break the series at missing devices, skipped frames or unknown readings. Null-key devices are usable within a single frame. All claims for a duplicate key are omitted, including when the duplicate lies beyond the display cap. Device order and index never establish identity.
 
-An unsupported optional sensor may be null in an otherwise `ok` frame, including when the driver only supports the original query. Missing base readings, unidentified devices, omitted rows or a failed device probe produce warnings and partial coverage. A failed device query leaves an empty list. While a timed-out GPU probe is pending, other host and job readings remain available. Later samples can resume GPU queries once exit is confirmed. Empty process data provides no evidence of ownership or inactivity. See [NVIDIA telemetry](MONITOR.md#nvidia-telemetry) for the driver queries, fallback and measurement boundaries.
+An unsupported optional sensor may be null in an otherwise `ok` frame, including when the driver only supports the original query. Missing base readings, unidentified devices, omitted rows or a failed device probe produce warnings and partial coverage. While a timed-out GPU probe is pending, other host and job readings can continue. A new driver query must wait for both the retry deadline and confirmed exit of the preceding probe. Empty process data provides no evidence of ownership or inactivity. See [NVIDIA telemetry](MONITOR.md#nvidia-telemetry) for the driver queries, fallback and measurement boundaries.
 
 ## Retention and events
 
+Each dashboard sampler can keep up to 128 [completed event summaries](RECORDS.md#completed-job-history-in-the-dashboard) with a 4 MiB budget for summaries and keys. It validates the current event bytes on each reuse. Live jobs can [share manager and ancestor checks](MONITOR.md#observing-several-live-jobs) for one snapshot. Each job still needs its own current identity and counter checks. Neither optimization changes stored logs, writer behavior, retention limits or control decisions.
+
 The server retains the latest frame, the last Orca result, bounded probe baselines and up to 96 events in memory. The browser holds up to 180 frames, including while live chart drawing is deferred. Cached sessions do not generate new observation events. At most 64 jobs are projected, prioritizing running and stopping jobs and then recent history. Host output is capped at 16 GPU rows. Session discovery already limits observations to 64 rows and 1,024 total members. Duplicate session keys are omitted. Truncation is reported. The existing job probe still scans its store before projection, so a large history or a held record lock can delay a frame.
 
-Events are ordered oldest first. IDs are unique within a server run. UTC timestamps identify the observing frame. Job and Orca-session status changes, first sightings after startup and session instance changes describe what the probes saw. Individual process changes do not generate controller events. A disappearance cannot prove an exit. Positive changes in throttled periods or OOM kills require two consecutive live readings with the same boot, cgroup path and device/inode identity, and increasing sample time. Initial totals, resets and final receipts create no counter deltas. A job and its parent slice may both report an increase. This bounded history can miss short-lived activity.
+Events are ordered oldest first. IDs are unique within a server run. UTC timestamps identify the observing frame. Job and Orca-session status changes, first sightings after startup and session instance changes describe what the probes saw. A failed job listing breaks the comparison. The next successful listing establishes a new baseline without reporting all the recovered jobs as new. Individual process changes do not generate controller events. A disappearance cannot prove an exit.
+
+Positive changes in throttled periods or OOM kills require two consecutive live readings with the same boot, cgroup path and device/inode identity, and increasing sample time. Initial totals, resets and final receipts create no counter deltas. A job and its parent slice may both report an increase. This bounded history can miss short-lived activity.

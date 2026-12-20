@@ -21,7 +21,7 @@ import stat
 import tempfile
 
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 SOURCE = Path(__file__).absolute().parent
 RUNTIME = (
     "bin/wsl-resource",
@@ -39,6 +39,7 @@ RUNTIME = (
     "delta_resource/process_monitor.py",
     "delta_resource/records.py",
     "delta_resource/runner.py",
+    "delta_resource/sampling.py",
     "delta_resource/session_identity.py",
     "delta_resource/session_monitor.py",
     "delta_resource/session_records.py",
