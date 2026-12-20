@@ -10,6 +10,22 @@ Open the complete link printed in that terminal. The dashboard uses port 8765 by
 
 The monitor runs until you press Ctrl-C in its terminal. Closing a browser tab does not stop it. Stopping the dashboard leaves agents and controlled jobs running. It installs no startup service and does not save observations automatically. For saved session history, use the existing `sessions monitor --record` command separately.
 
+## Overall WSL usage
+
+In **Live**, start with **Overall WSL usage** to see how busy WSL is before selecting a workload. The three charts use the same Linux kernel samples as the host cards. They include agents and other Linux activity, even with no jobs running or no row selected. Searching, filtering, changing pages or selecting a workload leaves these totals unchanged. The dashboard never adds overlapping process, session and job rows to calculate them.
+
+| Chart | How to read it |
+| --- | --- |
+| **CPU** | Busy time across all logical CPUs visible to WSL. One busy CPU on an otherwise idle eight-CPU system accounts for about 12.5% overall. The same workload can show 100% under **CPU / core**. |
+| **RAM used** | Total RAM minus the kernel's estimate of available memory (`MemTotal − MemAvailable`). |
+| **Swap used** | Total swap minus free swap (`SwapTotal − SwapFree`). Zero capacity with zero free swap means **No swap configured**. |
+
+These totals describe the WSL kernel's view. Windows application CPU and RAM usage fall outside it. Capacities describe the resources visible to Linux. For a job's enforced limits, inspect the job itself.
+
+To compare a spike with a workload, select the row and move the **Inspect** slider beside the overall charts. The overall, **Shared GPU** and workload inspectors pause together at the same sample. You can also use **Pause** or **Pause view**, then move any of the three sliders. Compare the sample times and readings, allowing for different measurement windows. **Resume** or **Resume view** returns all three to the newest sample. **Hide charts** collapses just the overall charts.
+
+Sampling continues while paused. The browser keeps up to 180 live samples, including the paused sample. Older readings can expire. A measured zero stays zero. Missing or invalid readings appear as gaps or dashes, and a capacity change breaks the affected line. If sampling fails, the last readings can stay visible. Check sample age and health. The next fresh sample starts a new segment. Repeated polls of the same sample add no points.
+
 ## Find a busy process
 
 The default **Live** view can inspect individual Linux processes without Orca. It starts with your Linux user. The dashboard is read-only. It cannot stop existing processes, change their priorities or put them under new limits.
@@ -55,17 +71,13 @@ Host cards show Linux-visible CPU, RAM, swap and available shared GPU readings. 
 
 Keep process RSS, session RSS, cgroup memory and shared-slice memory separate. The same activity may appear in multiple views. Task counts and limits are available for verified jobs, but live task-limit hit counts are currently unavailable.
 
-Use **Pause view** or the sample slider to inspect earlier readings. Sampling continues while the display is paused. Resume to return to the latest frame. The live view retains up to 180 frames in browser memory, including a paused sample. Older samples can expire. The health indicator and sample age identify stale readings.
-
-If the sampler reports an error, the last readings can stay on screen. The next fresh sample starts a new chart segment. Repeated polls of the same sample add no points to the timeline.
-
 To observe a new bounded command, launch it separately using the commands in the [session guide](SESSIONS.md). To select a state directory, set `WSL_RESOURCE_STATE_DIR` consistently for the launcher and dashboard.
 
 ## GPU history
 
 The **Shared GPU** panel shows device utilization and VRAM history, memory-interface activity, temperature, power draw and the driver-reported power limit when available. With multiple devices, use the device selector. Its selection is independent of the selected agent or job. **Hide details** collapses the panel.
 
-The GPU and workload inspectors share the same sampled frame. Pausing either one pins both to that timestamp. Resume returns to current readings. Device identity keeps a chart attached to the same physical GPU if its enumeration index changes. Missing devices, unsupported fields and unavailable samples produce gaps or dashes. An unidentified device can show current readings but cannot establish a history across samples.
+The GPU inspector shares the [overall and workload timeline](#overall-wsl-usage). Device identity keeps a chart attached to the same physical GPU if its enumeration index changes. Missing devices, unsupported fields and unavailable samples produce gaps or dashes. An unidentified device can show current readings but cannot establish a history across samples.
 
 VRAM is displayed in MiB. Memory-interface busy means the percentage of the driver's sample window during which device memory was read or written. The driver power limit is a device setting. These shared readings may include work outside WSL. The monitor cannot verify per-agent GPU ownership or enforce GPU quotas. Remote model inference is outside the laptop's GPU measurements. [NVIDIA's telemetry reference](https://docs.nvidia.com/deploy/nvidia-smi/index.html) and [WSL limitations](https://docs.nvidia.com/cuda/wsl-user-guide/index.html) describe these distinctions.
 
@@ -73,7 +85,7 @@ VRAM is displayed in MiB. Memory-interface busy means the percentage of the driv
 
 Switch to **Simulation** to explore normal usage, CPU throttling, memory-limit/OOM behavior, task limits, wall timeout and missing telemetry. Select a scenario, play or pause it, restart it, or scrub its timeline. Usage curves, limit lines and stage descriptions explain what the controller does.
 
-These scenarios use illustrative data inside the browser. They do not launch workloads, alter limits or establish new test results. Switching modes keeps the simulated timeline separate from real observations. The dashboard displays connection failures in Live mode.
+These scenarios use illustrative data inside the browser. They do not launch workloads, alter limits or establish new test results. Simulation hides the live panels and keeps its timeline separate from real observations. Return to **Live** for overall readings and connection status.
 
 ## Connection and sampling
 

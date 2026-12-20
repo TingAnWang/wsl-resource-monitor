@@ -28,6 +28,8 @@ class Element {
     this.classList = { toggle() {} };
   }
   setAttribute(key, value) { this.attrs[key] = String(value); }
+  get className() { return this.attrs.class || ""; }
+  set className(value) { this.setAttribute("class", value); }
   get cells() { return this.children; }
   get firstChild() { return this.children[0]; }
   set textContent(value) { this.replaceChildren(String(value)); }
@@ -923,4 +925,188 @@ test("generic process history uses the same 180 slots and discards old identitie
   assert.equal($("name").textContent, "new instance");
   assert.equal(paths($("readChart"), "usage").length, 0);
   assert.doesNotMatch($("coverage").textContent, /identity changed|PID reused/i);
+});
+
+const GiB = 1024 * MiB;
+const overallCharts = ["overallCpuChart", "overallRamChart", "overallSwapChart"];
+const wslHost = {
+  logical_cpus: 8, cpu_percent_all_cores: 25,
+  memory_total_bytes: 8 * GiB, memory_available_bytes: 6 * GiB,
+  swap_total_bytes: 2 * GiB, swap_free_bytes: 1536 * MiB
+};
+const wslFrame = (sequence, changes = {}) => frame(sequence, { host: { ...wslHost, ...changes } });
+const overallValues = $ => overallCharts.map(id => paths($(id), "chartValue")[0].textContent);
+const overallPaths = $ => overallCharts.map(id => paths($(id), "usage").map(p => p.attrs.d));
+
+test("overall WSL charts use the host alone with empty, paged, filtered or selected workloads", async () => {
+  assert.match(html, /aria-labelledby="overallTitle"[\s\S]*Overall WSL usage/);
+  assert.match(html, /WSL kernel totals include agents and other Linux activity.*exclude Windows usage/);
+  assert.match(html, /type="range"[^>]*id="overallHistory"[^>]*aria-label="Inspect overall WSL usage/);
+  const { $, next, requests } = await dashboard(frame(0, {
+    timestamp_utc: null, sampling: { status: "waiting", age_seconds: null }
+  }));
+  assert.equal($("overallPanel").hidden, false);
+  assert.match($("overallNote").textContent, /Waiting/);
+  assert.equal($("overallFreeze").disabled, true);
+  await next(wslFrame(1));
+  assert.equal($("selection").hidden, true);
+  assert.equal($("overallData").hidden, false);
+  assert.equal($("overallHistory").disabled, true);
+  assert.deepEqual(overallValues($), ["25%", "2 GiB", "512 MiB"]);
+  assert.match($("overallCpuChart").textContent, /Across all 8 logical CPUs/);
+  assert.match($("overallRamChart").textContent, /of 8 GiB · 6 GiB available/);
+  assert.match($("overallSwapChart").textContent, /of 2 GiB · 1.5 GiB free/);
+  assert.deepEqual(overallCharts.map(id => paths($(id), "scale")[0].firstChild.textContent),
+    ["100%", "8 GiB", "2 GiB"]);
+  const rows = Array.from({ length: 30 }, (_, i) => processRow(i + 1, "task " + i, { cpu_percent_one_core: 150 }));
+  await next(processFrame(2, rows, { mode: "auto" }, {
+    host: wslHost, jobs: [job], sessions: [session(600)], aggregate: job
+  }));
+  const original = overallPaths($);
+  for (const id of overallCharts) {
+    assert.equal(paths($(id), "limit").length, 0);
+    assert.match(paths($(id), "usage")[0].attrs.d, /L/);
+  }
+  $("processNext").click();
+  $("rows").children[1].cells[0].firstChild.click();
+  $("processSearch").scrub("absent");
+  assert.equal($("selection").hidden, true);
+  assert.deepEqual(overallPaths($), original);
+  $("sessions").click();
+  assert.match($("cpuChart").textContent, /600%/);
+  $("jobs").click();
+  assert.match($("memoryChart").textContent, /Limit 512 MiB/);
+  assert.deepEqual(overallValues($), ["25%", "2 GiB", "512 MiB"]);
+  assert.deepEqual(overallPaths($), original);
+  assert.equal(requests.length, 3);
+});
+
+test("overall charts and cards distinguish missing or impossible values, measured zero and disabled swap", async () => {
+  const { $, next } = await dashboard(frame(1));
+  assert.match($("overallNote").textContent, /unavailable/);
+  for (const id of overallCharts) assert.match($(id).textContent, /No readings/);
+  const invalid = [
+    { cpu_percent_all_cores: -1, memory_total_bytes: 0, memory_available_bytes: 0, swap_total_bytes: -1 },
+    { cpu_percent_all_cores: 101, memory_available_bytes: 9 * GiB, swap_free_bytes: 3 * GiB },
+    { cpu_percent_all_cores: null, memory_available_bytes: null, swap_total_bytes: 0, swap_free_bytes: null },
+    { cpu_percent_all_cores: "25", memory_total_bytes: "8000000000", swap_total_bytes: null },
+    { cpu_percent_all_cores: Infinity, memory_total_bytes: 5.5, swap_free_bytes: -1 }
+  ];
+  for (const [i, changes] of invalid.entries()) {
+    await next(wslFrame(i + 2, changes));
+    assert.deepEqual(overallValues($), ["—", "—", "—"]);
+    assert.deepEqual(overallPaths($), [[], [], []]);
+    for (const card of $("host").children.slice(0, 3)) assert.equal(paths(card, "reading")[0].firstChild.textContent, "—");
+  }
+  await next(wslFrame(7, {
+    cpu_percent_all_cores: 0, memory_available_bytes: 8 * GiB, swap_total_bytes: 0, swap_free_bytes: 0
+  }));
+  assert.deepEqual(overallValues($), ["0%", "0 B", "0 B"]);
+  assert.match($("overallSwapChart").textContent, /No swap configured/);
+  assert.equal(paths($("overallSwapChart"), "scale").length, 0);
+  assert.match(paths($("overallSwapChart"), "plot")[0].attrs["aria-label"], /zero capacity/);
+  for (const id of overallCharts) assert.match(paths($(id), "point")[0].attrs.d, / 118h/);
+  await next(wslFrame(8, { cpu_percent_all_cores: 100, logical_cpus: null, swap_free_bytes: 2 * GiB }));
+  assert.deepEqual(overallValues($), ["100%", "2 GiB", "0 B"]);
+  assert.doesNotMatch($("overallSwapChart").textContent, /No swap configured/);
+  assert.match(paths($("overallSwapChart"), "plot")[0].attrs["aria-label"], /scale from 0 to 2 GiB/);
+});
+
+test("overall charts split only the changing capacity and keep one scale across inspected samples", async () => {
+  const { $, next } = await dashboard(wslFrame(1));
+  const smaller = { memory_total_bytes: 4 * GiB, memory_available_bytes: 3 * GiB };
+  await next(wslFrame(2, smaller));
+  assert.deepEqual(overallPaths($).map(lines => lines.length), [1, 2, 1]);
+  const changed = { ...smaller, logical_cpus: 4, swap_total_bytes: 0, swap_free_bytes: 0 };
+  await next(wslFrame(3, changed));
+  await next(wslFrame(4, changed));
+  assert.deepEqual(overallPaths($).map(lines => lines.length), [2, 2, 2]);
+  assert.match($("overallCpuChart").textContent, /4 logical CPUs/);
+  assert.match($("overallRamChart").textContent, /1 GiBof 4 GiB/);
+  assert.match($("overallNote").textContent, /largest capacities/);
+  assert.deepEqual(overallCharts.map(id => paths($(id), "scale")[0].firstChild.textContent),
+    ["100%", "8 GiB", "2 GiB"]);
+  const before = overallPaths($);
+  $("overallHistory").scrub(0);
+  assert.match($("overallRamChart").textContent, /2 GiBof 8 GiB/);
+  assert.match($("overallCpuChart").textContent, /8 logical CPUs/);
+  assert.deepEqual(overallPaths($), before);
+});
+
+test("overall history honors field gaps, duplicate errors, skipped sequences and long intervals", async () => {
+  const { $, next } = await dashboard(wslFrame(1));
+  await next(wslFrame(2, { memory_available_bytes: 9 * GiB }));
+  await next(wslFrame(3));
+  assert.deepEqual(overallPaths($).map(lines => lines.length), [1, 2, 1]);
+  await next({ ...wslFrame(3), sampling: { status: "error", age_seconds: 2 } });
+  assert.equal($("overallHistory").max, "2");
+  await next(wslFrame(4));
+  await next(wslFrame(6));
+  await next({ ...wslFrame(7), timestamp_utc: frame(10).timestamp_utc });
+  assert.deepEqual(overallPaths($).map(lines => lines.length), [4, 5, 4]);
+  for (const lines of overallPaths($)) {
+    for (const segment of lines.slice(-3)) assert.doesNotMatch(segment, /L|NaN|Infinity/);
+  }
+});
+
+test("overall, GPU and workload controls share a paused cursor independently of simulation and collapse", async () => {
+  const sample = i => frame(i, { host: { ...wslHost, cpu_percent_all_cores: i,
+    gpu: { devices: [{ ...device, utilization_percent: 10 * i }] } }, sessions: [session(i * 20)] });
+  const { $, next } = await dashboard(sample(1));
+  await next(sample(2));
+  function checkCursor(i) {
+    const time = $("sampleTime").textContent;
+    assert.equal($("overallTime").textContent, time);
+    assert.equal($("gpuTime").textContent, time);
+    for (const id of ["overallHistory", "gpuHistory", "history"]) {
+      assert.equal($(id).value, String(i - 1));
+      assert.ok(time.includes($(id).attrs["aria-valuetext"]));
+    }
+    assert.equal(overallValues($)[0], i + "%");
+    assert.equal(paths($("gpuUtilChart"), "chartValue")[0].textContent, 10 * i + "%");
+    assert.equal(paths($("cpuChart"), "chartValue")[0].textContent, 20 * i + "%");
+  }
+  $("overallHistory").scrub(0);
+  checkCursor(1);
+  $("gpuHistory").scrub(1);
+  checkCursor(2);
+  $("history").scrub(0);
+  $("simulation").click();
+  assert.equal($("overallPanel").hidden, true);
+  await next(sample(3));
+  $("live").click();
+  assert.equal($("overallPanel").hidden, false);
+  checkCursor(1);
+  assert.equal($("overallFreeze").textContent, "Resume");
+  $("overallFreeze").click();
+  assert.equal(overallValues($)[0], "3%");
+  $("overallToggle").click();
+  assert.equal($("overallDetails").hidden, true);
+  assert.equal($("overallToggle").attrs["aria-expanded"], "false");
+  $("overallFreeze").click();
+  await next(sample(4));
+  $("overallToggle").click();
+  assert.equal($("overallDetails").hidden, false);
+  checkCursor(3);
+  $("gpuLatest").click();
+  assert.equal(overallValues($)[0], "4%");
+});
+
+test("overall history shares the 180-frame bound and clears old charts on server reset", async () => {
+  const { $, next } = await dashboard(wslFrame(1));
+  $("overallFreeze").click();
+  for (let i = 2; i <= 185; i++) await next(wslFrame(i, { cpu_percent_all_cores: 40 }));
+  assert.equal(overallValues($)[0], "25%");
+  $("overallFreeze").click();
+  assert.equal($("overallHistory").max, "179");
+  assert.deepEqual(overallPaths($).map(lines => lines.length), [2, 2, 2]);
+  $("overallHistory").scrub(0);
+  await next(frame(0, { timestamp_utc: null, sampling: { status: "waiting", age_seconds: null } }));
+  assert.equal($("overallData").hidden, true);
+  assert.equal($("overallHistory").max, "0");
+  assert.equal($("overallFreeze").disabled, true);
+  assert.deepEqual(overallPaths($), [[], [], []]);
+  await next(wslFrame(1, { cpu_percent_all_cores: 90 }));
+  assert.equal(overallValues($)[0], "90%");
+  assert.deepEqual(overallPaths($).map(lines => lines.length), [1, 1, 1]);
 });

@@ -2,16 +2,18 @@
 
 Find out which Linux processes are using CPU, memory and storage I/O in WSL 2. Open a local dashboard or compare samples in a terminal. You can also run new commands with verified resource limits and inspect their recorded outcomes.
 
-**Version 0.3.0** adds process discovery without Orca, candidate agent labels and the `wsl-resource` command. If you used Delta Resource 0.2.0, follow the [upgrade steps](docs/INSTALL_WSL.md#upgrade-from-020) to keep your history available.
+**Version 0.4.0** adds [Overall WSL usage](docs/DASHBOARD.md#overall-wsl-usage) alongside your selected workload. See CPU across all logical CPUs, RAM used (total minus available) and swap used (total minus free). These charts use existing Linux host samples, even when no jobs are running or a filter hides every row. Pause, inspect a sample and resume across the overall, shared GPU and workload charts together. GPU readings still describe the shared device.
+
+For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.4.0. Keep your record directory settings.
 
 ## Install offline
 
 Use Python 3.12 or newer in your WSL distribution. Copy the archive and checksum to a fresh directory on the Linux filesystem. Run the following commands there as your normal user, stopping if a check fails.
 
 ```sh
-sha256sum -c wsl-resource-0.3.0.tar.gz.sha256
-tar -xzf wsl-resource-0.3.0.tar.gz
-cd wsl-resource-0.3.0
+sha256sum -c wsl-resource-0.4.0.tar.gz.sha256
+tar -xzf wsl-resource-0.4.0.tar.gz
+cd wsl-resource-0.4.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
@@ -58,6 +60,6 @@ Use `run --help` for CPU, memory, swap, task and wall-time settings. Only a veri
 
 ## History and removal
 
-Process discovery does not record history automatically. Controlled jobs save records, and `sessions monitor --record` explicitly saves Orca observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. Existing 0.2.0 history is discovered in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
+The browser keeps up to 180 live samples in memory. Process discovery does not record history automatically. Controlled jobs save records, and `sessions monitor --record` explicitly saves Orca observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. A sole legacy `delta-resource` store is reused in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
 
-After your jobs finish and you stop the dashboard, run `python3 install.py --uninstall` from the extracted 0.3.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.
+After your jobs finish and you stop the dashboard, run `python3 install.py --uninstall` from the extracted 0.4.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.

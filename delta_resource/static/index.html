@@ -66,8 +66,30 @@
       </div>
     </section>
 
+    <section id="overallPanel" class="panel" aria-labelledby="overallTitle" aria-describedby="overallScope">
+      <div class="historyHeader">
+        <h2 id="overallTitle"><svg aria-hidden="true"><use href="#activity"/></svg>Overall WSL usage</h2>
+        <span id="overallTime"></span>
+        <div id="overallInspect">
+          <label for="overallHistory">Inspect</label>
+          <input type="range" min="0" max="0" id="overallHistory" disabled aria-label="Inspect overall WSL usage and pause all live charts">
+          <button id="overallFreeze" disabled>Pause</button>
+        </div>
+        <button id="overallToggle" aria-expanded="true" aria-controls="overallDetails">Hide charts</button>
+      </div>
+      <div id="overallDetails">
+        <p id="overallNote">Waiting for the first WSL sample.</p>
+        <div id="overallData" hidden>
+          <div id="overallCpuChart" class="chart"></div>
+          <div id="overallRamChart" class="chart memory"></div>
+          <div id="overallSwapChart" class="chart swap"></div>
+        </div>
+        <p id="overallScope">WSL kernel totals include agents and other Linux activity. CPU and RAM exclude Windows usage.</p>
+      </div>
+    </section>
+
     <section id="gpuPanel" class="panel" aria-labelledby="gpuTitle">
-      <div class="gpuHeader">
+      <div class="historyHeader">
         <h2 id="gpuTitle"><svg aria-hidden="true"><use href="#gpu"/></svg>Shared GPU</h2>
         <span id="gpuName"></span>
         <label id="gpuChoice" hidden>Device

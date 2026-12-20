@@ -161,7 +161,7 @@
     return {
       sequence: data.sequence, timestamp: data.timestamp_utc, interval: data.interval_seconds,
       gapAfter: data.sampling.status === "error",
-      host: data.host || {}, devices: gpuDevices(data), aggregate: data.aggregate,
+      host: hostSample(data.host || {}), devices: gpuDevices(data), aggregate: data.aggregate,
       events: list(data.events).filter(e => e?.message),
       warnings: list(data.sampling.warnings).filter(validText),
       rows: new Map(rows.map(row => [row.key, row])), discovery: processSample(data)
@@ -309,7 +309,28 @@
     }
   }
 
-  // Host gauges always use host denominators, never a sum of selected workloads.
+  // The cards and trends share one validated host reading per retained frame.
+  // CPU already covers all logical CPUs. Only swap can have zero capacity.
+  function hostSample(host) {
+    function count(value, total) {
+      return Number.isSafeInteger(value) && value >= 0 && (!known(total) || value <= total) ? value : null;
+    }
+    const cpu = host.cpu_percent_all_cores;
+    const ram = count(host.memory_total_bytes) || null;
+    const swap = count(host.swap_total_bytes);
+    const available = count(host.memory_available_bytes, ram);
+    const free = count(host.swap_free_bytes, swap);
+    return {
+      capacity: { cpu: count(host.logical_cpus) || null, ram, swap },
+      available, free,
+      metrics: {
+        cpu: known(cpu) && cpu <= 100 ? cpu : null,
+        ram: known(ram) && known(available) ? ram - available : null,
+        swap: known(swap) && known(free) ? swap - free : null
+      }
+    };
+  }
+
   function gauge(symbol, label, value, note, ratio, subtext) {
     const card = node("article", "panel card " + symbol);
     const heading = node("h2");
@@ -325,23 +346,25 @@
     return card;
   }
 
-  function memoryCard(symbol, label, total, free) {
-    const used = known(total) && known(free) && total >= free ? total - free : null;
+  function memoryCard(symbol, label, host, free) {
+    const total = host.capacity[symbol];
+    const used = host.metrics[symbol];
     return gauge(symbol, label, bytes(used), known(total) ? "of " + bytes(total) : "Total unknown",
-      known(used) && total > 0 ? used / total : null, total === 0 ? "No capacity configured" :
+      known(used) && total > 0 ? used / total : null, total === 0 && used === 0 ? "No swap configured" :
         (symbol === "ram" ? "Available " : "Free ") + bytes(free));
   }
 
   function renderOverview(frame, device) {
-    const host = frame?.host || {};
-    const cpu = host.cpu_percent_all_cores;
+    const host = frame?.host || hostSample({});
+    const cpu = host.metrics.cpu;
+    const cpus = host.capacity.cpu;
     const gpu = device?.metrics || {};
     const util = gpu.utilization_percent;
     const cards = [
       gauge("cpu", "CPU", percent(cpu), "All cores", known(cpu) ? cpu / 100 : null,
-        known(host.logical_cpus) ? number(host.logical_cpus) + " logical CPUs" : "Logical CPU count unknown"),
-      memoryCard("ram", "RAM", host.memory_total_bytes, host.memory_available_bytes),
-      memoryCard("swap", "Swap", host.swap_total_bytes, host.swap_free_bytes),
+        known(cpus) ? number(cpus) + (cpus === 1 ? " logical CPU" : " logical CPUs") : "Logical CPU count unknown"),
+      memoryCard("ram", "RAM", host, host.available),
+      memoryCard("swap", "Swap", host, host.free),
       gauge("gpu", "Shared GPU" + (known(gpu.index) ? " " + gpu.index : ""),
         percent(util), device ? "VRAM " + vram(gpu.memory_used_bytes) + " / " + vram(gpu.memory_total_bytes) : "Unavailable",
         known(util) ? util / 100 : null, gpu.name || "Device use only · No GPU quota")
@@ -366,6 +389,52 @@
       values.append(cell);
     }
     target.replaceChildren(values);
+  }
+
+  function renderOverall(frames, index) {
+    const frame = frames[index];
+    const note = $("overallNote");
+    $("overallTime").textContent = frame ? (live.paused ? "Paused · " : "Sample · ") + time(frame.timestamp, true) : "";
+    $("overallData").hidden = !frame;
+    if (!frame) {
+      note.textContent = "Waiting for the first WSL sample.";
+      note.hidden = false;
+      for (const id of ["overallCpuChart", "overallRamChart", "overallSwapChart"]) $(id).replaceChildren();
+      return;
+    }
+    const points = frames.map((sample, i) => ({
+      row: sample.host, gap: gapBefore(frames, i), label: time(sample.timestamp)
+    }));
+    const { capacity, metrics, available, free } = frame.host;
+    const changed = [];
+    function plot(id, field, label, subtitle) {
+      // Use one byte scale for the visible window, with the selected capacity
+      // in the subtitle. Changes interrupt just the affected series.
+      const totals = points.map(point => point.row.capacity[field]);
+      const sizes = new Set(totals.filter((total, i) => known(total) && known(points[i].row.metrics[field])));
+      if (sizes.size > 1) changed.push(label);
+      const series = points.map((point, i) => totals[i] !== totals[i - 1] ? { ...point, gap: true } : point);
+      const cpu = field === "cpu";
+      const scale = cpu ? 100 : sizes.size ? Math.max(...sizes) : null;
+      chart($(id), series, index, field, label, cpu ? percent : bytes, subtitle, scale);
+    }
+    function memoryNote(total, remaining, label) {
+      if (!known(total)) return "Capacity unavailable";
+      if (!known(remaining)) return "Capacity " + bytes(total) + " · usage unavailable";
+      if (total === 0) return "No swap configured";
+      return "of " + bytes(total) + " · " + bytes(remaining) + " " + label;
+    }
+    const cpus = capacity.cpu;
+    plot("overallCpuChart", "cpu", "CPU", cpus === 1 ? "1 logical CPU" :
+      "Across all " + (known(cpus) ? number(cpus) + " " : "") + "logical CPUs");
+    plot("overallRamChart", "ram", "RAM used", memoryNote(capacity.ram, available, "available"));
+    plot("overallSwapChart", "swap", "Swap used", memoryNote(capacity.swap, free, "free"));
+    const messages = [];
+    if (!Object.values(metrics).some(known)) messages.push("WSL usage readings are unavailable for this sample.");
+    if (changed.length) messages.push("Capacity changed (" + changed.join(", ") +
+      "). Lines break at each change. RAM and swap scales use the largest capacities with valid readings.");
+    note.textContent = messages.join(" ");
+    note.hidden = !messages.length;
   }
 
   const vram = value => known(value) ? number(value / MiB) + " MiB" : dash;
@@ -616,22 +685,25 @@
     const cap = points[index].row?.limits?.[field];
     const values = points.map(item => item.row?.metrics[field]);
     const limits = points.map(item => item.row?.limits?.[field]);
+    const hasReadings = values.some(known);
     const max = Math.max(...[...values, ...limits].filter(known), 0);
     const baseline = format === bytes || format === vram ? MiB : 100;
     let scale = max > 0 ? max * 1.12 : baseline;
-    if (known(fullScale) && fullScale > 0) scale = Math.max(max, fullScale);
+    if (known(fullScale)) scale = Math.max(max, fullScale);
     if (field === "tasks") scale = Math.ceil(scale);
     const x = i => points.length === 1 ? 398 : 2 + i * 396 / (points.length - 1);
-    const y = v => 118 - v * 114 / scale;
+    const y = v => scale === 0 ? 118 : 118 - v * 114 / scale;
     const title = node("h3", "", label);
     const valueLine = node("div", "chartValue");
     valueLine.append(node("strong", "", format(value)));
     if (known(cap)) valueLine.append(node("span", "cap", "Limit " + format(cap)));
+    const description = !hasReadings && !limits.some(known) ? "no readings" :
+      scale === 0 ? "zero capacity" : "scale from 0 to " + format(scale);
     const graph = svg("svg", {
       class: "plot", viewBox: "0 0 400 122", preserveAspectRatio: "none",
-      role: "img", "aria-label": label + " trend, scale from 0 to " + format(scale)
+      role: "img", "aria-label": label + " trend, " + description
     });
-    graph.append(svg("path", { class: "grid", d: "M0 4H400M0 42H400M0 80H400M0 118H400" }));
+    graph.append(svg("path", { class: "grid", d: scale === 0 ? "M0 118H400" : "M0 4H400M0 42H400M0 80H400M0 118H400" }));
     function lines(series, kind) {
       let start = 0;
       let d = "";
@@ -654,9 +726,9 @@
     const plot = node("div", "plotWrap");
     const ticks = node("div", "scale");
     ticks.append(node("span", "", format(scale)), node("span", "", "0"));
-    if (max > 0 || values.some(known)) plot.append(ticks);
+    if (max > 0 || (hasReadings && scale > 0)) plot.append(ticks);
     plot.append(graph);
-    if (!values.some(known)) plot.append(node("span", "noData", "No readings"));
+    if (!hasReadings) plot.append(node("span", "noData", "No readings"));
     const axis = node("div", "axis");
     axis.append(node("span", "", points.length > 1 ? points[0].label : "First sample"),
       node("span", "", points.at(-1).label));
@@ -801,6 +873,8 @@
     $("noEvents").textContent = "No recent lifecycle or counter changes reported.";
   }
 
+  const liveSliders = [$("history"), $("gpuHistory"), $("overallHistory")];
+
   function renderLive() {
     const frames = live.paused ? live.frames.filter(f => f.sequence <= live.sequences.at(-1)) : live.frames;
     live.sequences = frames.map(f => f.sequence);
@@ -808,6 +882,9 @@
     const frame = frames[index];
     $("freeze").disabled = !frame;
     $("freeze").replaceChildren(icon(live.paused ? "play" : "pause"), live.paused ? "Resume view" : "Pause view");
+    $("overallFreeze").disabled = !frame;
+    $("overallFreeze").textContent = live.paused ? "Resume" : "Pause";
+    $("overallFreeze").setAttribute("aria-label", (live.paused ? "Resume" : "Pause") + " all live charts");
     $("paused").hidden = !live.paused;
     $("paused").textContent = "View paused. Sampling continues. Resume to see the latest readings. " +
       (live.paused ? frame.warnings.map(words).join(" ") : "");
@@ -817,11 +894,12 @@
     $("sampleTime").textContent = frame ? (live.paused ? "Paused · " : "") + time(frame.timestamp, true) : "";
     const device = selectGpu(frame?.devices || []);
     renderOverview(frame, device);
+    renderOverall(frames, index);
     renderGpu(frames, index, device);
     const row = renderTable(frame);
     $("gpuInspect").hidden = $("inspect").hidden;
     $("gpuLatest").hidden = !live.paused;
-    for (const slider of [$("history"), $("gpuHistory")]) {
+    for (const slider of liveSliders) {
       slider.max = String(Math.max(0, frames.length - 1));
       slider.disabled = frames.length < 2;
       slider.value = String(Math.max(0, index));
@@ -943,7 +1021,7 @@
     pressed($("live"), !simulation);
     pressed($("simulation"), simulation);
     $("heading").textContent = simulation ? "Controller simulation" : "WSL overview";
-    for (const id of ["liveTools", "overview", "gpuPanel", "workloads", "paused"]) $(id).hidden = simulation;
+    for (const id of ["liveTools", "overview", "overallPanel", "gpuPanel", "workloads", "paused"]) $(id).hidden = simulation;
     for (const id of ["controls", "illustration"]) $(id).hidden = !simulation;
     document.body.classList.toggle("simulation", simulation);
     if (simulation) {
@@ -1002,13 +1080,16 @@
     live.gpuPinned = true;
     renderLive();
   });
-  $("gpuToggle").addEventListener("click", () => {
-    const details = $("gpuDetails");
-    details.hidden = !details.hidden;
-    $("gpuToggle").setAttribute("aria-expanded", String(!details.hidden));
-    $("gpuToggle").textContent = details.hidden ? "Show details" : "Hide details";
-  });
-  for (const id of ["latest", "gpuLatest"]) $(id).addEventListener("click", () => $("freeze").click());
+  for (const [toggle, details, label] of [
+    [$("gpuToggle"), $("gpuDetails"), "details"], [$("overallToggle"), $("overallDetails"), "charts"]
+  ]) {
+    toggle.addEventListener("click", () => {
+      details.hidden = !details.hidden;
+      toggle.setAttribute("aria-expanded", String(!details.hidden));
+      toggle.textContent = (details.hidden ? "Show " : "Hide ") + label;
+    });
+  }
+  for (const id of ["latest", "gpuLatest", "overallFreeze"]) $(id).addEventListener("click", () => $("freeze").click());
   function inspectSample(event) {
     const sequence = live.sequences[Number(event.target.value)];
     const requested = live.frames.find(frame => frame.sequence === sequence);
@@ -1016,7 +1097,7 @@
     renderLive();
     if (!requested) $("paused").append("That sample has left the 180-frame window.");
   }
-  for (const id of ["history", "gpuHistory"]) $(id).addEventListener("input", inspectSample);
+  for (const slider of liveSliders) slider.addEventListener("input", inspectSample);
   for (const item of scenarios) {
     const button = node("button");
     button.id = "sim-" + item.id;

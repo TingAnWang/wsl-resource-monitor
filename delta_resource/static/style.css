@@ -162,15 +162,22 @@ dt { font-size: 12px; color: var(--muted); }
 dd { color: var(--ink); font-weight: 650; font-size: 15px; overflow-wrap: anywhere; }
 dd span { color: var(--muted); font-size: 13px; font-weight: 450; }
 
-#gpuPanel { margin-top: var(--gap); padding-block: 15px; }
-.gpuHeader, .gpuHeader h2, #gpuChoice, .gpuFooter, #gpuInspect {
+#overallPanel, #gpuPanel { margin-top: var(--gap); padding-block: 15px; }
+.historyHeader, .historyHeader h2, #gpuChoice, .gpuFooter, #gpuInspect, #overallInspect {
   display: flex;
   align-items: center;
   gap: 10px;
 }
-.gpuHeader { flex-wrap: wrap; gap: 8px 16px; }
-.gpuHeader svg { color: #a45818; width: 20px; height: 20px; }
-#gpuName, #gpuChoice, #gpuTime, .gpuFooter, #gpuNote { font-size: 12px; color: var(--muted); }
+.historyHeader { flex-wrap: wrap; gap: 8px 16px; }
+.historyHeader svg { color: #a45818; width: 20px; height: 20px; }
+#overallTitle svg { color: var(--teal); }
+.historyHeader, .gpuFooter, #gpuNote, #overallNote, #overallScope { font-size: 12px; color: var(--muted); }
+.historyHeader h2 { color: var(--ink); }
+#overallScope { margin-top: 10px; }
+#overallNote { margin-top: 12px; }
+#overallInspect { flex: 1 1 230px; min-width: 0; max-width: 460px; margin-left: auto; }
+#overallInspect input { flex: 1; min-width: 0; }
+#overallFreeze { min-width: 72px; }
 #gpuName { overflow-wrap: anywhere; font-size: 13px; }
 #gpuChoice { min-width: 0; }
 #gpuSelect {
@@ -186,14 +193,14 @@ dd span { color: var(--muted); font-size: 13px; font-weight: 450; }
   cursor: pointer;
 }
 #gpuTime { margin-left: auto; }
-#gpuToggle, #gpuLatest {
+#gpuToggle, #gpuLatest, #overallToggle, #overallFreeze {
   display: inline-flex;
   color: var(--teal);
   background: var(--mint);
   font-size: 12px;
   padding: 6px 10px;
 }
-#gpuToggle::after {
+:is(#gpuToggle, #overallToggle)::after {
   content: "";
   width: 6px;
   height: 6px;
@@ -202,28 +209,31 @@ dd span { color: var(--muted); font-size: 13px; font-weight: 450; }
   border-top: 1.5px solid currentColor;
   transform: rotate(45deg);
 }
-#gpuToggle[aria-expanded=false]::after { transform: rotate(225deg); margin-top: -3px; }
+:is(#gpuToggle, #overallToggle)[aria-expanded=false]::after { transform: rotate(225deg); margin-top: -3px; }
 #gpuNote { margin-top: 10px; }
-#gpuData {
+#gpuData, #overallData {
   margin-top: 14px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(290px, .8fr);
   gap: var(--gap);
   align-items: stretch;
 }
-#gpuData .chart {
+#gpuData { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(290px, .8fr); }
+#overallData { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+:is(#gpuData, #overallData) .chart {
   display: grid;
-  grid-template-columns: 1fr auto;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
   gap: 0 5px;
   padding-block: 9px;
 }
-#gpuData .chartValue { margin: 0; grid-column: 2; grid-row: 1; }
-#gpuData .chartValue strong { font-size: 18px; }
-#gpuData .chart p { grid-column: 1 / -1; min-height: 18px; }
-#gpuData .plotWrap, #gpuData .axis { grid-column: 1 / -1; }
-#gpuData .plotWrap { margin: 3px 0 4px; }
+:is(#gpuData, #overallData) .chartValue { margin: 0; grid-column: 2; grid-row: 1; }
+:is(#gpuData, #overallData) .chartValue strong { font-size: 18px; }
+:is(#gpuData, #overallData) .chart p { grid-column: 1 / -1; min-height: 18px; }
+:is(#gpuData, #overallData) .axis { grid-column: 1 / -1; }
+:is(#gpuData, #overallData) .plotWrap { grid-column: 1 / -1; min-width: 0; margin: 3px 0 4px; }
 #gpuData .plot { height: 58px; }
+#overallData .plot { height: 74px; }
 #gpuUtilChart { color: #a45818; }
 #gpuUtilChart h3::before { background: currentColor; color: #a45818; }
 #gpuMetrics {
@@ -318,9 +328,9 @@ tr.selected svg { color: var(--teal); }
   display: flex;
   flex-direction: column;
 }
-.chart.memory { color: var(--accent); }
+.chart.memory, .chart.swap { color: var(--accent); }
 .chart h3::before, #events li::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--teal); margin-right: 7px; }
-.memory h3::before { background: var(--accent); }
+.memory h3::before, .swap h3::before { background: var(--accent); }
 .chartValue { margin: 4px 0 1px; }
 .chartValue strong { font-size: 24px; }
 .cap { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--amber); }
@@ -419,6 +429,8 @@ footer { padding: 19px 0 30px; }
   #aggregate { padding-left: 18px; }
 }
 @media (max-width: 950px) {
+  #overallInspect { order: 2; flex-basis: 100%; max-width: none; }
+  #overallTime { margin-left: auto; }
   #gpuData { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #gpuMetrics { grid-column: 1 / -1; grid-template-columns: repeat(4, minmax(0, 1fr)); }
   #gpuName, #gpuChoice { order: 2; flex-basis: 100%; }
@@ -437,6 +449,10 @@ footer { padding: 19px 0 30px; }
   .reading { align-items: flex-start; flex-direction: column; }
 }
 @media (max-width: 730px) {
+  #overallData { grid-template-columns: minmax(0, 1fr); }
+  #overallData .plot { height: 54px; }
+  #overallTime { order: 1; flex-basis: 100%; }
+  #overallToggle { margin-left: auto; }
   .gpuFooter { flex-direction: column-reverse; align-items: stretch; }
   #gpuTime { order: 3; margin-left: 0; }
   #gpuToggle { margin-left: auto; }
@@ -462,7 +478,7 @@ footer { padding: 19px 0 30px; }
   #gpuData .plotWrap { margin-top: 7px; }
   #gpuMetrics dd { font-size: 15px; }
   #gpuMetrics { gap: 8px; }
-  .gpuFooter p { font-size: 11px; }
+  .gpuFooter p, #overallScope { font-size: 11px; }
   :root { --pad: 14px; --gap: 11px; --radius: 12px; }
   .bar { grid-template-columns: minmax(0, 1fr) auto; gap: 7px; }
   .modes { grid-row: 2; grid-column: 1 / -1; }
@@ -499,6 +515,9 @@ footer { padding: 19px 0 30px; }
 @media (max-width: 390px) {
   .brand { font-size: 16px; }
   .brand span { font-size: 11px; }
+  #overallPanel .historyHeader { gap: 6px; }
+  #overallTitle { font-size: 15px; gap: 6px; }
+  #overallToggle { padding-inline: 7px; }
   #processOrder, .agentFilter { min-width: 90px; }
   #processPages button { padding: 5px; }
   .processTable :is(th, td):first-child { width: 37%; padding-left: 10px; }

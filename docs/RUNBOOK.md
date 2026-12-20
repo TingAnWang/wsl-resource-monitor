@@ -1,6 +1,6 @@
 # WSL Resource Monitor: step-by-step runbook
 
-Use this guide as a human operator or give it to an AI agent working in your WSL terminal. It covers version **0.3.0**. The examples use the default installation path; replace it with the path printed by the installer if you chose a custom prefix.
+This guide covers **0.4.0** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
 
 The monitor observes Linux processes visible inside the current WSL distribution. It can place **new commands** under CPU, memory, swap, task and time limits. Existing processes are observation-only. Windows applications, remote inference and automatic intervention against unknown software are outside its control. GPU readings are shared device telemetry; there is no per-agent GPU accounting or GPU/VRAM quota.
 
@@ -8,28 +8,29 @@ The monitor observes Linux processes visible inside the current WSL distribution
 
 Open the [repository](https://github.com/TingAnWang/wsl-resource-monitor) while signed in with an account that has access. If the repository is private, its owner must grant access or share the three release files directly. GitHub CLI is optional.
 
-Download these files into a fresh directory under your WSL Linux home:
+Save these three files together in a fresh directory under your WSL Linux home. Once you have them, you can install offline.
 
-- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.3.0/wsl-resource-0.3.0.tar.gz?raw=true)
-- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.3.0/wsl-resource-0.3.0.tar.gz.sha256?raw=true)
-- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.3.0/wsl-resource-0.3.0.manifest.sha256?raw=true)
+- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.4.0/wsl-resource-0.4.0.tar.gz?raw=true)
+- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.4.0/wsl-resource-0.4.0.tar.gz.sha256?raw=true)
+- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.4.0/wsl-resource-0.4.0.manifest.sha256?raw=true)
 
 In Windows PowerShell, run `wsl.exe --list --verbose` and confirm your distribution uses version 2. In its Linux terminal, run `python3 --version`; installation requires Python 3.12 or newer. The tested baseline is Ubuntu 24.04, Python 3.12 and systemd 255 on WSL 2. Other machines still need their own preflight.
 
-**Upgrading from 0.2.0?** Follow [upgrade from 0.2.0](INSTALL_WSL.md#upgrade-from-020), including verification and old-version removal, instead of the fresh-install commands below. Keep existing state settings. After the upgrade, resume at **step 2** of this runbook. Do not install over an ownership conflict.
+**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.4.0, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
 
 For a fresh installation, run each command below in order from the directory containing the downloads. Stop if verification or installation fails.
 
 ```sh
-sha256sum -c wsl-resource-0.3.0.tar.gz.sha256
-tar -xzf wsl-resource-0.3.0.tar.gz
-cd wsl-resource-0.3.0
+sha256sum -c wsl-resource-0.4.0.tar.gz.sha256
+tar -xzf wsl-resource-0.4.0.tar.gz
+sha256sum -c wsl-resource-0.4.0.manifest.sha256
+cd wsl-resource-0.4.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 ```
 
-Expected: checksum checks say `OK`, installation prints its executable path, and the version is `0.3.0`. Checksums detect changed bytes; obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
+Look for `OK` on each checksum check, the installed executable path and version `0.4.0`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
 
 ## 2. Check capabilities and the record directory
 
@@ -65,12 +66,12 @@ In a terminal you can leave running:
 
 Open the **complete link printed by this server**, including its token. A plain address is insufficient in a new browser tab. Keep the link private. If the port is occupied, rerun with `--port 0` to select a free port.
 
-1. In **Processes**, search by name or PID and sort by CPU, RSS or storage I/O.
-2. Select a process to inspect its history and coverage. Wait for two usable samples before interpreting rates.
-3. Inspect host readings and **Shared GPU**, when available. GPU readings can include activity outside WSL and cannot identify which agent used the device.
-4. Use **Pause view** or the sample slider to inspect a past frame. Sampling continues; browser history is bounded and is not a persistent record.
-5. Switch to **Simulation** to explore CPU throttling, memory/task limits, timeouts and unavailable telemetry. These illustrations do not run workloads or prove enforcement on this machine.
-6. Return to Live to observe actual readings.
+1. In **Live**, look at [Overall WSL usage](DASHBOARD.md#overall-wsl-usage). CPU covers all logical CPUs. RAM used is total minus available. Swap used is total minus free. The charts use Linux host samples and fill in even with no controlled jobs or selected row.
+2. In **Processes**, search by name or PID and sort by CPU, RSS or storage I/O. Changing the filter or page leaves overall history intact.
+3. Select a process to inspect its history and coverage. Wait for two usable samples before interpreting rates. Compare its **CPU / core** reading with overall CPU, keeping the different denominators in mind.
+4. Move the **Inspect** slider next to the overall charts to pause overall, **Shared GPU** and workload charts at the same sample. GPU readings can include activity outside WSL and cannot identify which agent used the device.
+5. Choose **Resume** to return all live charts to the latest sample. Sampling continues while paused. The browser retains up to 180 live samples in memory.
+6. Switch to **Simulation** to explore CPU throttling, memory/task limits, timeouts and unavailable telemetry. These illustrations do not run workloads or prove enforcement on this machine. Return to **Live** to observe actual readings.
 
 The dashboard is read-only. Ctrl-C in its server terminal stops monitoring and leaves agents and controlled jobs running. Closing the browser alone does not stop the server. For automatic inclusion of available Orca trees, omit `--discovery process`. See [dashboard details](DASHBOARD.md).
 
@@ -171,4 +172,4 @@ Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop 
 6. When a command fails, report the diagnostic and unknowns. Do not bypass preflight, silently raise budgets, select another record store, or substitute PID killing.
 7. At completion, check receipts and cleanup; report measured usage with its scope and gaps. Leave unrelated work alone and avoid rerunning accepted checks without a new reason.
 
-For the already completed low-limit checks and their scope, see [validation](VALIDATION.md). This runbook and validation summary are maintained in the repository alongside the unchanged 0.3.0 download; that archive contains the installation and individual feature guides.
+The 0.4.0 archive includes this runbook and the [validation guide](VALIDATION.md). The guide separates the current dashboard checks from the historical 0.3.0 low-limit results.

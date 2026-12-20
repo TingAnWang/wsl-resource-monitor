@@ -25,7 +25,7 @@ from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
 
@@ -83,7 +83,8 @@ class DistributionTests(unittest.TestCase):
             "README.md", "DISTRIBUTION_README.md", "install.py", "pyproject.toml", "MANIFEST.sha256"})
         self.assertEqual({name for name in files if name.startswith(("delta_resource/", "bin/"))},
                          set(install.RUNTIME) | {"bin/delta-resource"})
-        for name in ("docs/INSTALL_WSL.md", "docs/PROCESSES.md", "examples/agents.toml",
+        for name in ("docs/INSTALL_WSL.md", "docs/PROCESSES.md", "docs/RUNBOOK.md",
+                     "docs/VALIDATION.md", "examples/agents.toml",
                      "delta_resource/process_monitor.py", "tests/test_capabilities.py",
                      "tests/test_process_monitor.py", "tests/test_process_cli.py",
                      "tests/test_process_dashboard.py", "tests/test_process_capabilities.py"):
@@ -252,26 +253,37 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b"unrelated")
 
     def test_migrate_with_matching_020_uninstaller(self):
+        self.check_upgrade("delta-resource", "0.2.0",
+                           "7739ee6df08e82d006c6e7f0311697594b72cd5a3900ea66ceeabb5f5fe70bc7")
+
+    def test_migrate_with_matching_030_uninstaller(self):
+        self.check_upgrade("wsl-resource", "0.3.0",
+                           "dd4adf67704bfafcac97266b8c45483cf9a802647f8d15c886212b7a3859187e")
+
+    def check_upgrade(self, command, version, digest):
+        def contents(directory):
+            return {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+
         # The old archive is deliberately not nested inside the new one.
-        filename = "delta-resource-0.2.0.tar.gz"
-        for directory in (ROOT / "dist", ROOT / "downloads/v0.2.0"):
+        release = f"{command}-{version}"
+        filename = f"{release}.tar.gz"
+        for directory in (ROOT / "dist", ROOT / f"downloads/v{version}"):
             archive = directory / filename
             if archive.is_file():
                 break
         else:
-            self.skipTest("Cross-version check needs the original 0.2.0 archive in dist/")
+            self.skipTest(f"Cross-version check needs {filename} in dist/ or downloads/v{version}/")
         payload = archive.read_bytes()
-        self.assertEqual(hashlib.sha256(payload).hexdigest(),
-                         "7739ee6df08e82d006c6e7f0311697594b72cd5a3900ea66ceeabb5f5fe70bc7")
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), digest)
         with tarfile.open(fileobj=io.BytesIO(payload)) as bundle:
             bundle.extractall(self.base, filter="data")
-        previous = self.base / "delta-resource-0.2.0"
-        old_command = self.prefix / "bin/delta-resource"
-        old_store = self.state.parent / "delta-resource"
+        previous = self.base / release
+        old_command = self.prefix / "bin" / command
+        old_store = self.state.parent / command
         self.env.pop("WSL_RESOURCE_STATE_DIR")
         self.env["XDG_STATE_HOME"] = str(self.state.parent)
         self.installer(source=previous)
-        self.assertEqual(self.invoke(old_command, "--version").stdout.strip(), "0.2.0")
+        self.assertEqual(self.invoke(old_command, "--version").stdout.strip(), version)
         self.invoke(old_command, "sessions", "monitor", "--interval", "0.1", "--duration", "0.1",
                     "--record", "--json")
         # Use the original record writer to make an offline manifest, with no job launch.
@@ -279,22 +291,28 @@ class DistributionTests(unittest.TestCase):
             import sys
             sys.path.insert(0, sys.argv[1])
             from delta_resource import __version__, records
-            assert __version__ == "0.2.0"
+            assert __version__ == sys.argv[2]
             records.RunRecord.create(records.default_state_dir(), {
                 "job_id": "legacy-fixture", "name": "offline", "tool_version": __version__,
             })
-        """), previous)
-        history = {p: p.read_bytes() for p in old_store.rglob("*") if p.is_file()}
+        """), previous, version)
+        history = contents(old_store)
         self.assertTrue(history)
 
-        # A mismatched uninstaller has no authority over the old command.
+        # Reusing the command name does not permit an in-place version change.
+        before = contents(self.prefix)
+        if old_command == self.tool:
+            result = self.installer(codes=(2,))
+            self.assertIn("Package and installer versions disagree", result.stderr)
         self.installer("--uninstall", codes=(2,))
-        self.assertEqual(self.invoke(old_command, "--version").stdout.strip(), "0.2.0")
+        self.assertEqual(contents(self.prefix), before)
+        self.assertEqual(self.invoke(old_command, "--version").stdout.strip(), version)
         self.installer("--uninstall", source=previous)
         self.assertFalse(old_command.exists())
+        self.assertEqual(contents(old_store), history)
         self.installer()
         self.assertEqual(self.invoke(self.tool, "--version").stdout.strip(), VERSION)
-        self.assertFalse(old_command.exists())
+        self.assertFalse((self.prefix / "bin/delta-resource").exists())
         for override in (None, "DELTA_RESOURCE_STATE_DIR", "WSL_RESOURCE_STATE_DIR"):
             if override:
                 self.env[override] = str(old_store)
@@ -304,8 +322,8 @@ class DistributionTests(unittest.TestCase):
             if override:
                 del self.env[override]
         self.installer("--uninstall")
-        self.assertFalse(self.state.exists())
-        self.assertEqual({p: p.read_bytes() for p in old_store.rglob("*") if p.is_file()}, history)
+        self.assertEqual(list(self.state.parent.iterdir()), [old_store])
+        self.assertEqual(contents(old_store), history)
 
     def test_python_and_platform_rejected_before_writes(self):
         for action, message in (("sys.version_info=(3, 11, 9)", "Python 3.12"),
