@@ -113,7 +113,7 @@ def parser():
     _session_commands(commands)
     _process_commands(commands)
     dashboard = commands.add_parser("dashboard", allow_abbrev=False,
-                                    help="serve a read-only resource dashboard on 127.0.0.1")
+                                    help="serve monitoring and opt-in real limit tests on 127.0.0.1")
     dashboard.add_argument("--port", type=_dashboard_port, default=8765,
                            help="loopback port, default 8765 (0 selects a free port)")
     dashboard.add_argument("--interval", type=seconds, default=2.0,

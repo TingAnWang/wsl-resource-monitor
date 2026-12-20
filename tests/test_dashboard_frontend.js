@@ -2,6 +2,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { webcrypto } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -70,7 +71,7 @@ class Element {
   }
 }
 
-async function dashboard(first, hash = "#token=" + token, stored) {
+async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) {
   const elements = new Map();
   for (const match of html.matchAll(/<(\w+)[^>]*\sid="([^"]+)"[^>]*>/g)) {
     const el = new Element(match[1]);
@@ -80,6 +81,7 @@ async function dashboard(first, hash = "#token=" + token, stored) {
   const $ = id => elements.get(id) || elements.get("scenarios").children.find(button => button.id === id);
   const storage = new Map(stored ? [["delta-resource.dashboard.token", stored]] : []);
   const requests = [];
+  const limitRequests = [];
   const timers = new Map();
   let id = 0;
   let now = 0;
@@ -87,12 +89,12 @@ async function dashboard(first, hash = "#token=" + token, stored) {
   const location = { pathname: "/", hash };
   function schedule(cb, repeat) { timers.set(++id, { cb, repeat }); return id; }
   const context = {
-    URLSearchParams, AbortController, location,
+    URLSearchParams, AbortController, location, crypto: testApi.crypto ?? webcrypto,
     window: new Element("window"),
-    document: {
+    document: Object.assign(new Element("document"), {
       body: new Element("body"), getElementById: $,
       createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag)
-    },
+    }),
     history: { replaceState: (_, __, url) => { location.replaced = url; location.hash = ""; } },
     sessionStorage: {
       getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
@@ -102,6 +104,13 @@ async function dashboard(first, hash = "#token=" + token, stored) {
     setTimeout: cb => schedule(cb, false), clearTimeout: id => timers.delete(id),
     setInterval: cb => schedule(cb, true), clearInterval: id => timers.delete(id),
     fetch: async (url, options) => {
+      if (url.startsWith("/api/limit-tests")) {
+        limitRequests.push({ url, options, hash: location.hash });
+        const result = await (testApi.respond?.(url, options) ?? 404);
+        if (result instanceof Error) throw result;
+        const status = typeof result === "number" ? result : result.http ?? 200;
+        return { status, ok: status >= 200 && status < 300, json: async () => result.payload ?? result };
+      }
       requests.push({ url, options, hash: location.hash });
       if (reply instanceof Error) throw reply;
       const status = typeof reply === "number" ? reply : 200;
@@ -111,7 +120,11 @@ async function dashboard(first, hash = "#token=" + token, stored) {
   script.runInNewContext(context);
   await flush();
   return {
-    $, location, requests, storage,
+    $, location, requests, limitRequests, storage,
+    visibility(hidden) {
+      context.document.hidden = hidden;
+      context.document.listeners.visibilitychange();
+    },
     text: () => Array.from(elements.values()).map(el => el.textContent).join(" "),
     tick(ms = 1000) {
       now += ms;
@@ -119,7 +132,7 @@ async function dashboard(first, hash = "#token=" + token, stored) {
     },
     async next(data) {
       reply = data;
-      const pending = [...timers].filter(([, timer]) => !timer.repeat);
+      const pending = [...timers].filter(([, timer]) => !timer.repeat && timer.cb.name === "poll");
       assert.equal(pending.length, 1, "one outstanding poll");
       const [[id, { cb }]] = pending;
       timers.delete(id);
@@ -1109,4 +1122,397 @@ test("overall history shares the 180-frame bound and clears old charts on server
   await next(wslFrame(1, { cpu_percent_all_cores: 90 }));
   assert.equal(overallValues($)[0], "90%");
   assert.deepEqual(overallPaths($).map(lines => lines.length), [1, 1, 1]);
+});
+
+const limitIds = ["cpu", "memory", "tasks", "timeout", "shared"];
+const runId = "a".repeat(32);
+function testStatus(state = "idle", selection = "cpu", changes = {}) {
+  const idle = state === "idle";
+  const finished = state === "finished";
+  return {
+    schema: "wsl-resource/limit-tests-v1", state, selection: idle ? null : selection,
+    run_id: idle ? null : runId, request_id: idle ? null : "b".repeat(32),
+    message: idle ? "Choose a test." : "Test job report.",
+    started_at: idle ? null : "2026-12-20T12:00:00Z",
+    finished_at: finished ? "2026-12-20T12:00:07Z" : null,
+    summary: { passed: finished ? 1 : 0, failed: 0, inconclusive: 0, cancelled: 0, not_run: idle ? 5 : 4 },
+    cleanup: { status: idle || state === "blocked" ? "not_needed" : finished ? "verified" : "pending", detail: "" },
+    cases: limitIds.map((id, i) => {
+      const selected = !idle && state !== "blocked" && (selection === id || selection === "all");
+      return { id, label: id, detail: "", metrics: {}, elapsed_seconds: null, checks: [],
+        status: !selected ? "not_run" : finished ? "passed" : selection === "all" && i ? "queued" : "running" };
+    }),
+    ...changes
+  };
+}
+
+function delayed() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function limitDashboard(initial = testStatus(), crypto = webcrypto) {
+  const api = { get: initial, start: 500, cancel: 500 };
+  const app = await dashboard(frame(1), undefined, undefined, {
+    crypto, respond(url, options) {
+      const handler = api[url === "/api/limit-tests" ? "get" : url.split("/").at(-1)];
+      return typeof handler === "function" ? handler(JSON.parse(options.body)) : handler;
+    }
+  });
+  return {
+    ...app, api,
+    posts: () => app.limitRequests.filter(r => r.options.method === "POST"),
+    async click(id) { app.$(id).click(); await flush(); },
+    async poll(data = api.get, ms = 1000) { api.get = data; app.tick(ms); await flush(); }
+  };
+}
+
+test("real tests never auto-start and use one authenticated read loop independent of examples and snapshots", async () => {
+  const { $, click, poll, next, visibility, posts, requests, limitRequests } = await limitDashboard();
+  assert.equal($("limitPanel").hidden, true);
+  assert.equal(limitRequests.length, 1);
+  await click("limitRun");
+  await click("simulation");
+  assert.equal($("limitPanel").hidden, false);
+  assert.deepEqual($("limitCase").children.map(option => option.value), limitIds);
+  assert.match($("limitBudget").textContent, /35% CPU.*96 MiB.*12 tasks.*12 s.*zero swap/);
+  assert.match($("limitResults").textContent, /2 jobs.*each 50% CPU.*18 s/);
+  assert.match(html, /Playback uses example data and runs no workloads/);
+  assert.doesNotMatch(html, /Illustrative data only · No workloads run/);
+  for (const id of ["sim-oom", "playback", "live", "simulation", "sim-cpu", "playback"]) await click(id);
+  const n = limitRequests.length;
+  await poll();
+  await poll();
+  assert.equal(limitRequests.length, n + 2);
+  visibility(true);
+  await poll();
+  assert.equal(limitRequests.length, n + 2);
+  visibility(false);
+  await flush();
+  assert.equal(limitRequests.length, n + 3);
+  await next(frame(2));
+  assert.equal(requests.length, 2);
+  assert.equal(posts().length, 0);
+  for (const { url, options, hash } of limitRequests) {
+    assert.equal(url, "/api/limit-tests");
+    assert.equal(hash, "");
+    assert.equal(options.headers.Authorization, "Bearer " + token);
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.cache, "no-store");
+    assert.equal(options.mode, "same-origin");
+    assert.equal(options.body, undefined);
+  }
+  const unauthenticated = await dashboard(null, "");
+  unauthenticated.$("simulation").click();
+  assert.equal(unauthenticated.limitRequests.length, 0);
+  assert.equal(unauthenticated.$("limitRun").disabled, true);
+});
+
+test("Run selected uses one random request and reports one outcome separately from illustrative charts", async () => {
+  const { $, click, poll, api, posts, text } = await limitDashboard();
+  const start = delayed();
+  api.start = start.promise;
+  await click("simulation");
+  $("limitCase").change("memory");
+  assert.match($("limitBudget").textContent, /40% CPU.*64 MiB/);
+  const example = $("cpuChart").textContent;
+  $("limitResults").children[1].open = true;
+  await click("limitRun");
+  const [{ url, options }] = posts();
+  assert.equal(url, "/api/limit-tests/start");
+  assert.equal(options.headers["Content-Type"], "application/json");
+  assert.equal(options.headers.Authorization, "Bearer " + token);
+  const body = JSON.parse(options.body);
+  assert.match(body.request_id, /^[0-9a-f]{32}$/);
+  assert.deepEqual(body, { case: "memory", request_id: body.request_id });
+  assert.equal($("limitAll").disabled, true);
+  assert.equal($("limitRun").disabled, true);
+  for (const id of ["limitAll", "limitRun", "limitStop", "live"]) await click(id);
+  await poll();
+  assert.equal(posts().length, 1);
+  assert.equal($("limitActive").hidden, false);
+  api.get = testStatus("running", "memory", { request_id: body.request_id });
+  start.resolve({ http: 202, payload: api.get });
+  await flush();
+  assert.match($("limitActive").textContent, /Memory limit.*Running/);
+  await click("limitActive");
+  assert.equal($("limitStop").disabled, false);
+  assert.equal($("limitProgress").max, 1);
+  const result = testStatus("finished", "memory", { request_id: body.request_id });
+  Object.assign(result.cases[1], { elapsed_seconds: 3.2, detail: "<img src=x>",
+    metrics: { cpu_seconds: 0, memory_peak_bytes: 60 * MiB },
+    checks: [{ label: "Local OOM", expected: 1, observed: 1, passed: true },
+      { label: "No spill", expected: false, observed: false, passed: true }] });
+  await poll(result);
+  assert.match($("limitState").textContent, /Memory limit · Passed/);
+  assert.equal($("limitProgress").value, 1);
+  assert.match($("limitCount").textContent, /1 of 1/);
+  assert.equal($("limitSummary").textContent, "1 passed");
+  assert.match($("limitElapsed").textContent, /7 s/);
+  assert.match($("limitCleanup").textContent, /Verified/);
+  const details = $("limitResults").children[1];
+  assert.equal(details.open, true);
+  assert.match(details.textContent, /3.2 s.*<img src=x>.*0 s.*60 MiB.*ExpectedObserved.*Local OOM11Pass.*falsefalse/);
+  assert.ok(!details.descendants().some(el => el.tag === "img"));
+  assert.equal($("cpuChart").textContent, example);
+  assert.doesNotMatch($("events").textContent, /Local OOM/);
+  assert.ok(!text().includes(token));
+  assert.equal(posts().length, 1);
+});
+
+test("Run all stops only its exact run, waits for the server and keeps uncertain cleanup visible", async () => {
+  const { $, click, poll, api, posts } = await limitDashboard();
+  api.start = body => {
+    api.get = testStatus("running", "all", { request_id: body.request_id });
+    return { http: 202, payload: api.get };
+  };
+  await click("simulation");
+  await click("limitAll");
+  assert.equal(JSON.parse(posts()[0].options.body).case, "all");
+  assert.equal($("limitProgress").max, 5);
+  const stop = delayed();
+  api.cancel = stop.promise;
+  await click("limitStop");
+  await click("limitStop");
+  assert.equal(posts().length, 2);
+  assert.equal(posts()[1].url, "/api/limit-tests/cancel");
+  assert.deepEqual(JSON.parse(posts()[1].options.body), { run_id: runId });
+  assert.match($("limitState").textContent, /Requesting stop/);
+  assert.match($("limitCleanup").textContent, /Pending/);
+  assert.equal($("limitRun").disabled, true);
+  api.get = { ...api.get, state: "cancelling" };
+  stop.resolve({ http: 202, payload: api.get });
+  await flush();
+  assert.match($("limitState").textContent, /Stopping/);
+  assert.equal($("limitStop").disabled, true);
+  await click("live");
+  assert.match($("limitActive").textContent, /Stopping/);
+  const final = testStatus("finished", "all", { cleanup: { status: "unverified", detail: "Check owned jobs." } });
+  final.cases[0].status = "cancelled";
+  for (const row of final.cases.slice(1)) row.status = "not_run";
+  await poll(final);
+  assert.match($("limitActive").textContent, /Cleanup unverified/);
+  await click("simulation");
+  assert.equal($("limitProgress").value, 1);
+  assert.match($("limitSummary").textContent, /1 cancelled.*4 not run/);
+  assert.match($("limitCleanup").textContent, /Unverified.*Check owned jobs/);
+  assert.equal($("limitAll").disabled, true);
+  assert.equal(posts().length, 2);
+});
+
+test("a lost start reply stays ambiguous until GET confirms it or a user explicitly retries the identical ID", async () => {
+  const { $, api, posts, poll, click, text } = await limitDashboard();
+  api.start = new Error("private transport error");
+  await click("simulation");
+  $("limitCase").change("tasks");
+  await click("limitRun");
+  assert.match($("limitState").textContent, /Start unconfirmed/);
+  assert.equal($("limitRetry").hidden, false);
+  assert.equal($("limitAll").disabled, true);
+  assert.equal($("limitCleanup").hidden, true);
+  await click("live");
+  assert.equal($("limitActive").hidden, false);
+  await poll();
+  await click("simulation");
+  await poll();
+  assert.equal(posts().length, 1, "neither mode changes nor status polls send a retry");
+  const original = JSON.parse(posts()[0].options.body);
+  assert.equal(original.case, "tasks");
+  api.start = body => {
+    api.get = testStatus("running", "tasks", { request_id: body.request_id });
+    return 500; // The server accepted this ID, but the response was lost again.
+  };
+  await click("limitRetry");
+  assert.equal(posts().length, 2);
+  assert.equal(posts()[1].options.body, posts()[0].options.body);
+  assert.match($("limitState").textContent, /Task limit · Running/);
+  assert.equal($("limitRetry").hidden, true);
+  assert.equal($("limitStop").disabled, false);
+  assert.doesNotMatch(text(), /private transport|test-token/);
+  await poll({ ...api.get, state: "finished", cleanup: { status: "verified" } });
+  api.start = 409;
+  await click("limitRun");
+  assert.notEqual(JSON.parse(posts()[2].options.body).request_id, original.request_id);
+});
+
+test("a late GET cannot overwrite a newer start or a subsequent run, and conflicting stops never retarget", async () => {
+  const { $, api, click, poll, posts, limitRequests } = await limitDashboard();
+  await click("simulation");
+  const old = delayed();
+  await poll({ payload: old.promise });
+  const previous = limitRequests.at(-1);
+  api.start = body => {
+    api.get = testStatus("running", "cpu", { request_id: body.request_id });
+    return { http: 202, payload: api.get };
+  };
+  await click("limitRun");
+  assert.equal(previous.options.signal.aborted, true);
+  const otherId = "d".repeat(32);
+  api.get = testStatus("running", "timeout", { run_id: otherId });
+  api.cancel = 409;
+  await click("limitStop");
+  assert.match($("limitState").textContent, /Wall timeout · Running/);
+  assert.match($("limitIssue").textContent, /previous|refused/);
+  old.resolve(testStatus());
+  await flush();
+  assert.match($("limitState").textContent, /Wall timeout · Running/);
+  assert.equal($("limitRun").disabled, true);
+  assert.equal(posts().length, 2);
+  assert.deepEqual(JSON.parse(posts()[1].options.body), { run_id: runId });
+  api.cancel = { http: 200, payload: testStatus("finished", "timeout", { run_id: otherId }) };
+  await click("limitStop");
+  assert.deepEqual(JSON.parse(posts()[2].options.body), { run_id: otherId });
+  assert.equal($("limitStop").disabled, true);
+});
+
+test("lost stop replies never imply successful cleanup or trigger a new cancellation", async () => {
+  const { $, api, click, poll, posts } = await limitDashboard(testStatus("running", "shared"));
+  assert.equal($("limitActive").hidden, false);
+  await click("limitActive");
+  api.cancel = { http: 200, payload: testStatus("finished", "shared", { run_id: "d".repeat(32) }) };
+  api.get = new Error("secret server output");
+  await click("limitStop");
+  assert.match($("limitState").textContent, /Stop unconfirmed/);
+  assert.match($("limitIssue").textContent, /Cleanup is unknown/);
+  assert.doesNotMatch($("limitCleanup").textContent, /Verified/);
+  await poll(testStatus("running", "shared"));
+  assert.equal($("limitStop").disabled, false);
+  assert.match($("limitIssue").textContent, /still reports/);
+  await poll(testStatus("cancelling", "shared"));
+  assert.equal($("limitStop").disabled, true);
+  assert.equal(posts().length, 1);
+});
+
+test("conflicts, blocked preflight, failed checks, uncertain cleanup and unknown metadata never look passed", async () => {
+  const { $, api, click, poll, text, posts } = await limitDashboard();
+  await click("simulation");
+  api.start = { http: 409, payload: { error: "private conflict details" } };
+  api.get = testStatus("running", "memory");
+  await click("limitAll");
+  assert.match($("limitIssue").textContent, /conflict/);
+  assert.equal($("limitRun").disabled, true);
+  await poll(testStatus("blocked", "memory", { message: "The shared slice is occupied." }));
+  assert.match($("limitState").textContent, /Preflight blocked/);
+  assert.match($("limitMessage").textContent, /slice is occupied/);
+  assert.equal($("limitRun").disabled, false);
+  const failed = testStatus("finished", "cpu");
+  failed.cases[0].checks.push({ label: "CPU", expected: 35, observed: null, passed: false });
+  await poll(failed);
+  assert.match($("limitState").textContent, /Failed/);
+  assert.match($("limitResults").textContent, /CPU35—Fail/);
+  failed.cases[0].status = "inconclusive";
+  await poll(failed);
+  assert.match($("limitState").textContent, /Inconclusive/);
+  await poll(testStatus("finished", "cpu", { cleanup: { status: "unverified" } }));
+  assert.match($("limitState").textContent, /Cleanup unverified/);
+  assert.equal($("limitRun").disabled, true);
+  for (const bad of [{ schema: "other" }, { run_id: "not-an-id" }, { cases: [] },
+    { cleanup: { status: "unknown" } }, { state: "unsupported" }]) {
+    await poll(testStatus("running", "cpu", { ...bad, message: "private metadata" }));
+    assert.match($("limitIssue").textContent, /Unrecognized/);
+    assert.equal($("limitStop").disabled, true);
+    assert.equal($("limitAll").disabled, true);
+  }
+  assert.equal(posts().length, 1);
+  assert.doesNotMatch(text(), /private metadata|private conflict/);
+});
+
+test("stale status blocks actions, polling stays bounded, and an unavailable API leaves playback usable", async () => {
+  const { $, poll, limitRequests, click, posts } = await limitDashboard();
+  await click("simulation");
+  const delayedStatus = delayed();
+  await poll(delayedStatus.promise);
+  const n = limitRequests.length;
+  await poll(undefined, 5000);
+  await click("limitRun");
+  await click("limitRefresh");
+  assert.equal(limitRequests.length, n);
+  assert.equal(posts().length, 0);
+  assert.equal($("limitAll").disabled, true);
+  assert.match($("limitIssue").textContent, /stale/);
+  delayedStatus.resolve(testStatus());
+  await flush();
+  await poll(404);
+  assert.match($("limitIssue").textContent, /does not provide/);
+  await poll();
+  assert.equal(limitRequests.length, n + 1);
+  await click("sim-tasks");
+  assert.match($("name").textContent, /Task limit/);
+  assert.equal($("limitRun").disabled, true);
+  const unavailable = await limitDashboard(testStatus(), {});
+  await unavailable.click("simulation");
+  assert.equal(unavailable.$("limitRun").disabled, true);
+  assert.match(unavailable.$("limitIssue").textContent, /Secure request IDs/);
+});
+
+test("denied test requests clear authentication and stop polling without exposing response diagnostics", async () => {
+  for (const status of [401, 403]) {
+    const { $, api, storage, click, poll, limitRequests, posts, text } = await limitDashboard();
+    await click("simulation");
+    api.start = { http: status, payload: { error: "private failure" } };
+    await click("limitRun");
+    assert.equal(storage.size, 0);
+    assert.match($("limitIssue").textContent, /Access required/);
+    assert.doesNotMatch(text(), /private failure|test-token/);
+    const n = limitRequests.length;
+    await poll();
+    await click("live");
+    await click("simulation");
+    assert.equal(limitRequests.length, n);
+    assert.equal(posts().length, 1);
+    assert.equal($("limitStop").disabled, true);
+  }
+});
+
+test("a mismatched start response is reconciled by GET without posting a second job", async () => {
+  const { $, api, click, posts, limitRequests } = await limitDashboard();
+  const confirmation = delayed();
+  await click("simulation");
+  api.start = body => {
+    api.get = confirmation.promise;
+    return { http: 202, payload: testStatus("finished", "memory", { request_id: body.request_id }) };
+  };
+  await click("limitRun");
+  assert.match($("limitState").textContent, /Start unconfirmed/);
+  assert.equal($("limitStop").disabled, true);
+  assert.equal(limitRequests.at(-1).url, "/api/limit-tests");
+  const original = JSON.parse(posts()[0].options.body);
+  confirmation.resolve(testStatus("running", "cpu", { request_id: original.request_id }));
+  await flush();
+  assert.match($("limitState").textContent, /CPU throttling · Running/);
+  assert.equal(posts().length, 1);
+  assert.equal($("limitStop").disabled, false);
+});
+
+test("server request capacity refuses further starts and unknown check values stay inconclusive", async () => {
+  const { $, api, click, poll, posts } = await limitDashboard();
+  await click("simulation");
+  const uncertain = testStatus("finished", "shared");
+  uncertain.cases[4].checks = [{ label: "Sibling alive", expected: true, observed: null, passed: null }];
+  await poll(uncertain);
+  assert.match($("limitState").textContent, /Inconclusive/);
+  assert.match($("limitResults").textContent, /Sibling alivetrue—Unknown/);
+  api.start = 429;
+  await click("limitAll");
+  await poll();
+  assert.match($("limitIssue").textContent, /request limit/);
+  assert.equal($("limitRetry").hidden, true);
+  assert.equal($("limitRun").disabled, true);
+  assert.equal(posts().length, 1);
+});
+
+test("snapshot authentication loss invalidates an outstanding status read", async () => {
+  const { $, click, poll, next, posts } = await limitDashboard();
+  await click("simulation");
+  const late = delayed();
+  await poll(late.promise);
+  await next(401);
+  late.resolve(testStatus("running"));
+  await flush();
+  assert.match($("limitIssue").textContent, /Access required/);
+  assert.equal($("limitStop").disabled, true);
+  assert.equal($("limitAll").disabled, true);
+  assert.equal(posts().length, 0);
 });

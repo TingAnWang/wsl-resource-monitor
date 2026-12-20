@@ -25,7 +25,7 @@ from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
 
@@ -85,6 +85,8 @@ class DistributionTests(unittest.TestCase):
                          set(install.RUNTIME) | {"bin/delta-resource"})
         for name in ("docs/INSTALL_WSL.md", "docs/PROCESSES.md", "docs/RUNBOOK.md",
                      "docs/VALIDATION.md", "examples/agents.toml",
+                     "delta_resource/limit_tests.py", "delta_resource/_limit_payload.py",
+                     "tests/test_limit_tests.py", "tests/test_dashboard_limit_tests.py",
                      "delta_resource/process_monitor.py", "tests/test_capabilities.py",
                      "tests/test_process_monitor.py", "tests/test_process_cli.py",
                      "tests/test_process_dashboard.py", "tests/test_process_capabilities.py"):
@@ -126,6 +128,11 @@ class DistributionTests(unittest.TestCase):
         self.env["WSL_RESOURCE_STATE_DIR"] = str(self.state)
         self.assertEqual(self.invoke(self.tool, "--version").stdout.strip(), VERSION)
         self.assertFalse((self.prefix / "bin/delta-resource").exists())
+        root = self.generation()
+        self.assertEqual({str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()},
+                         set(install.RUNTIME) | {install.MARKER})
+        for module in ("delta_resource/limit_tests.py", "delta_resource/_limit_payload.py"):
+            self.assertEqual((root / module).read_bytes(), (source / module).read_bytes())
         self.assertIn("wsl-resource", self.invoke(self.tool, "--help").stdout)
         snapshot = json.loads(self.invoke(self.tool, "processes", "status", "--json",
                                           "--agent-rules", source / "examples/agents.toml").stdout)
@@ -167,11 +174,22 @@ class DistributionTests(unittest.TestCase):
                 body = request("/" if path == "index.html" else "/" + path)
                 self.assertEqual(body, (source / "delta_resource/static" / path).read_bytes())
             request("/api/snapshot", 401)
+            request("/api/limit-tests", 401)
             auth = {"Authorization": "Bearer " + url.fragment.removeprefix("token=")}
             frame = json.loads(request("/api/snapshot", headers=auth))
             self.assertEqual(frame["schema"], "delta-resource/dashboard-v1")
             self.assertIn("processes", frame)
             self.assertEqual(frame["process_discovery"]["mode"], "process")
+            # Viewing status on a relocated installation must never start a test.
+            for _ in range(2):
+                tests = json.loads(request("/api/limit-tests", headers=auth))
+                self.assertEqual(tests["schema"], "wsl-resource/limit-tests-v1")
+                self.assertEqual(tests["state"], "idle")
+                self.assertIsNone(tests["run_id"])
+                self.assertEqual([row["id"] for row in tests["cases"]],
+                                 ["cpu", "memory", "tasks", "timeout", "shared"])
+                self.assertEqual(tests["summary"]["not_run"], 5)
+                self.assertEqual(tests["cleanup"]["status"], "not_needed")
         finally:
             proc.send_signal(signal.SIGINT)
             try:
@@ -259,6 +277,10 @@ class DistributionTests(unittest.TestCase):
     def test_migrate_with_matching_030_uninstaller(self):
         self.check_upgrade("wsl-resource", "0.3.0",
                            "dd4adf67704bfafcac97266b8c45483cf9a802647f8d15c886212b7a3859187e")
+
+    def test_migrate_with_matching_040_uninstaller(self):
+        self.check_upgrade("wsl-resource", "0.4.0",
+                           "74983643e18cf4b5cdcab802b4e103c734e903ad0719fd94ef99c7017ac7daee")
 
     def check_upgrade(self, command, version, digest):
         def contents(directory):

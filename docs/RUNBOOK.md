@@ -1,6 +1,6 @@
 # WSL Resource Monitor: step-by-step runbook
 
-This guide covers **0.4.0** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
+This guide covers **0.5.0** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
 
 The monitor observes Linux processes visible inside the current WSL distribution. It can place **new commands** under CPU, memory, swap, task and time limits. Existing processes are observation-only. Windows applications, remote inference and automatic intervention against unknown software are outside its control. GPU readings are shared device telemetry; there is no per-agent GPU accounting or GPU/VRAM quota.
 
@@ -10,27 +10,27 @@ Open the [repository](https://github.com/TingAnWang/wsl-resource-monitor) while 
 
 Save these three files together in a fresh directory under your WSL Linux home. Once you have them, you can install offline.
 
-- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.4.0/wsl-resource-0.4.0.tar.gz?raw=true)
-- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.4.0/wsl-resource-0.4.0.tar.gz.sha256?raw=true)
-- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.4.0/wsl-resource-0.4.0.manifest.sha256?raw=true)
+- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.5.0/wsl-resource-0.5.0.tar.gz?raw=true)
+- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.5.0/wsl-resource-0.5.0.tar.gz.sha256?raw=true)
+- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.5.0/wsl-resource-0.5.0.manifest.sha256?raw=true)
 
 In Windows PowerShell, run `wsl.exe --list --verbose` and confirm your distribution uses version 2. In its Linux terminal, run `python3 --version`; installation requires Python 3.12 or newer. The tested baseline is Ubuntu 24.04, Python 3.12 and systemd 255 on WSL 2. Other machines still need their own preflight.
 
-**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.4.0, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
+**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.4.0](INSTALL_WSL.md#upgrade-from-040), [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.5.0, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
 
 For a fresh installation, run each command below in order from the directory containing the downloads. Stop if verification or installation fails.
 
 ```sh
-sha256sum -c wsl-resource-0.4.0.tar.gz.sha256
-tar -xzf wsl-resource-0.4.0.tar.gz
-sha256sum -c wsl-resource-0.4.0.manifest.sha256
-cd wsl-resource-0.4.0
+sha256sum -c wsl-resource-0.5.0.tar.gz.sha256
+tar -xzf wsl-resource-0.5.0.tar.gz
+sha256sum -c wsl-resource-0.5.0.manifest.sha256
+cd wsl-resource-0.5.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 ```
 
-Look for `OK` on each checksum check, the installed executable path and version `0.4.0`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
+Look for `OK` on each checksum check, the installed executable path and version `0.5.0`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
 
 ## 2. Check capabilities and the record directory
 
@@ -64,16 +64,32 @@ In a terminal you can leave running:
 "$HOME/.local/bin/wsl-resource" dashboard --discovery process --interval 2
 ```
 
-Open the **complete link printed by this server**, including its token. A plain address is insufficient in a new browser tab. Keep the link private. If the port is occupied, rerun with `--port 0` to select a free port.
+Open the **complete link printed by this server**, including its token. A plain address is insufficient in a new browser tab. Keep the link private because the token also authorizes real test actions. If the port is occupied, rerun with `--port 0` to select a free port.
 
 1. In **Live**, look at [Overall WSL usage](DASHBOARD.md#overall-wsl-usage). CPU covers all logical CPUs. RAM used is total minus available. Swap used is total minus free. The charts use Linux host samples and fill in even with no controlled jobs or selected row.
 2. In **Processes**, search by name or PID and sort by CPU, RSS or storage I/O. Changing the filter or page leaves overall history intact.
 3. Select a process to inspect its history and coverage. Wait for two usable samples before interpreting rates. Compare its **CPU / core** reading with overall CPU, keeping the different denominators in mind.
 4. Move the **Inspect** slider next to the overall charts to pause overall, **Shared GPU** and workload charts at the same sample. GPU readings can include activity outside WSL and cannot identify which agent used the device.
 5. Choose **Resume** to return all live charts to the latest sample. Sampling continues while paused. The browser retains up to 180 live samples in memory.
-6. Switch to **Simulation** to explore CPU throttling, memory/task limits, timeouts and unavailable telemetry. These illustrations do not run workloads or prove enforcement on this machine. Return to **Live** to observe actual readings.
+6. In **Simulation**, use the illustrative scenario playback to explore throttling, memory and task limits, timeouts and unavailable data. Playing these examples starts no workloads. The separate **Real limit tests** panel can launch jobs. Leave its Run buttons alone for a monitoring-only check.
 
-The dashboard is read-only. Ctrl-C in its server terminal stops monitoring and leaves agents and controlled jobs running. Closing the browser alone does not stop the server. For automatic inclusion of available Orca trees, omit `--discovery process`. See [dashboard details](DASHBOARD.md).
+Monitoring is read-only. For automatic inclusion of available Orca trees, omit `--discovery process`. See [dashboard details](DASHBOARD.md). Closing the browser stops neither the server nor its active test. Ctrl-C in the server terminal requests cancellation and cleanup checks for its own active test while shutting down. Other jobs and agents keep running.
+
+## Real limit tests for humans and AI operators
+
+**Optional.** Skip this section for routine installation, observation or an illustration. An AI operator should start only the real cases the user authorized. A request to view the dashboard or play an example does not authorize a workload.
+
+1. **Check readiness.** Read `doctor --json` from step 2. Use an idle controlled group with at least **512 MiB available RAM** in WSL. Only one dashboard can run tests at a time for this Linux user, even with different state settings. If the group is busy or cannot be verified, investigate or wait for the existing work to finish. Leave unrelated jobs alone.
+2. **Choose the scope.** Open **Simulation → Real limit tests** and read the [fixed budgets](DASHBOARD.md#real-limit-tests). The group ceiling is 60% of one logical CPU, 256 MiB RAM, 24 tasks and zero swap. No RAM is reserved. The memory check deliberately triggers a job-local out-of-memory kill at a 64 MiB cap. The task check expects a refused fork at eight tasks. There is no GPU workload or whole-machine protection.
+3. **Start once.** Choose a test and press **Run selected**, or press **Run all** for CPU, memory, tasks, timeout and the shared pair in that order. A full run uses up to six temporary jobs. The server checks prerequisites and reads back limits before allowing test work. A blocked preflight can follow an accepted request. No selected process or existing job becomes a test target.
+4. **Observe or cancel.** Expand each case for expected and observed values. **Live** shows an active test indicator. Switching views, pausing a chart or closing a tab does not cancel work. **Stop test** requests cancellation of this test run only. Wait for the result. The shared case itself intentionally stops one job, checks that its sibling survives, then cancels that sibling. No manual stop is needed to exercise it.
+5. **Check the outcome.** Record the selected cases, counts, elapsed time, any failed or missing checks and cleanup status. CPU seconds sum the jobs' last counters. Memory peak is the highest individual job peak. A failure, inconclusive result or uncertainty about cleanup stops the remaining plan. Report unrun cases separately. An expected kill or refusal can count as success only with the matching evidence.
+
+**Lost response.** Use **Refresh status** on the original server. Check for an active or completed run before doing anything else. Do not assume the start failed or repeat it under a new ID. **Retry same request** can start real work if the first request never reached the server. Use it only on that same server and within the original authorization. The [test API](DASHBOARD_API.md#start-and-reconcile) tracks at most 128 accepted request IDs in server memory. Restart loses statuses and replay protection. If the server reaches that limit, resolve any outstanding work and record the final results before a planned restart.
+
+**Cleanup.** Wait while cleanup is pending. Look for verified cleanup of started jobs, or no cleanup needed if no jobs started. A cancellation request, timeout or disconnected browser cannot establish that all test processes exited. Successful cleanup removes temporary test evidence. The panel provides no durable test history.
+
+**If cleanup is unverified or a prior run blocks a new one**, leave the private `/run/user/UID/wsl-resource-limit-tests/RUN_ID` directory intact. Here `UID` is the numeric Linux user ID and `RUN_ID` identifies that test. An abnormal exit can also leave this evidence. Check the recorded identities against the user manager, services, remaining processes and cgroups, with administrator help if needed. Only after independently confirming that the owned work has exited and its service and cgroup are gone, archive the evidence privately outside the test directory. Never delete evidence to bypass a refusal, kill a PID by guesswork or restart and retry blindly.
 
 ## 5. Verify one small controlled job
 
@@ -154,22 +170,24 @@ The default CLI candidate is `~/.orca/cli/bin/orca`. If necessary, pass its full
 | `wsl-resource` is not found | Use the full installed path shown above or the custom path printed by the installer. No PATH edit is required. |
 | Controls unavailable | Read `doctor --json` and [WSL prerequisites](INSTALL_WSL.md#when-controlled-jobs-are-blocked). Monitoring may remain available. |
 | Dashboard authentication fails | Reopen the full link from the currently running server; a restart creates a new token. |
+| Real test API unavailable | Check the running server's version and link. Older dashboards do not offer the 0.5.0 test API. |
+| Real test blocked or cleanup uncertain | Review the [real test recovery steps](#real-limit-tests-for-humans-and-ai-operators). Retain evidence until cleanup is independently verified. |
 | CPU rate or process is missing | Wait for two samples; inspect scope, identity and coverage. Unknown is not zero. |
 | NVIDIA readings unavailable | Read the feature diagnostics. CPU/RAM/process monitoring can continue without GPU support. |
 | Expected history is absent | Check the Linux user and state settings; do not delete, merge or move stores to resolve ambiguity. |
 | Launch reports an active shared-budget conflict | Inspect current jobs and coordinate their completion or use their agreed settings; do not alter a running sibling's limits. |
 | Stop or final status is unverified | Preserve diagnostics and records, inspect manager connectivity and identity; do not claim cleanup succeeded. |
 
-Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop your controlled jobs separately. To remove the program, use `python3 install.py --uninstall` from the extracted release, repeating any custom `--prefix`. Removal preserves records. WSL restart, boot configuration and system-wide changes require separate coordination: `wsl.exe --shutdown` stops all running distributions.
+Resolve any real test cleanup and record the outcome before stopping the dashboard. Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop your other controlled jobs separately. To remove the program, use `python3 install.py --uninstall` from the matching release, repeating any custom `--prefix`. Removal preserves records. Coordinate WSL restart, boot configuration and system-wide changes separately. `wsl.exe --shutdown` stops all running distributions.
 
 ## Checklist for an AI operator
 
 1. Confirm the intended WSL distribution, Linux user, installed path and existing state selection. Read this runbook and `doctor --json` before proposing controls.
 2. Start with read-only, finite-duration observations. Report coverage and missing values; keep dashboard tokens, raw records and identifying diagnostics private.
-3. Distinguish observation from enforcement. Only a newly wrapped, verified owned job is controlled. An agent-name match is not ownership.
+3. Distinguish observation from enforcement. Only a newly wrapped, verified owned job is controlled. An agent-name match is not ownership. For authorized [real limit tests](#real-limit-tests-for-humans-and-ai-operators), start once and report cleanup independently of case results.
 4. Before starting work, use the authorized command and suitable explicit limits. Do not launch a paid model, repeated stress test, installer or WSL restart merely to demonstrate monitoring.
 5. Record generated job IDs and use exact IDs for reports or authorized stops. Session/model labels do not confer stop authority or configure the provider.
 6. When a command fails, report the diagnostic and unknowns. Do not bypass preflight, silently raise budgets, select another record store, or substitute PID killing.
 7. At completion, check receipts and cleanup; report measured usage with its scope and gaps. Leave unrelated work alone and avoid rerunning accepted checks without a new reason.
 
-The 0.4.0 archive includes this runbook and the [validation guide](VALIDATION.md). The guide separates the current dashboard checks from the historical 0.3.0 low-limit results.
+The 0.5.0 archive includes this runbook and the [validation guide](VALIDATION.md). The guide separates this release's checks from the 0.4.0 chart results and the 0.3.0 low-limit pass.

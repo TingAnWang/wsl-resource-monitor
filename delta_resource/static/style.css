@@ -395,6 +395,101 @@ footer { padding: 19px 0 30px; }
 .simulation { background: #f7f7f5; }
 .simulation #inspect, .simulation footer span:last-child { display: none; }
 .simulation .badge, #illustration { margin: 0; color: #7d4808; background: #fff0cd; }
+#illustration { display: block; margin-top: 12px; font-weight: 550; }
+#limitPanel { border-top: 3px solid var(--teal); overflow-wrap: anywhere; }
+#limitTitle { scroll-margin-top: 120px; }
+.limitHeading, .limitHeading h2, .limitActions, #limitAlert {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+.limitHeading h2 svg { color: var(--teal); }
+.realTag, #limitState, .caseStatus {
+  background: #e8eef5;
+  color: #3a506b;
+  font-weight: 650;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 8px;
+}
+.realTag, #limitActive, #limitPanel [data-tone=active] { color: #155896; background: #e6f2ff; }
+#limitPanel [data-tone=good] { color: #00685b; background: var(--mint); }
+#limitPanel [data-tone=warn], #limitAlert { color: #794709; background: #fff3d8; }
+#limitPanel [data-tone=bad] { color: #a02923; background: #ffe8e6; }
+#limitRefresh { margin-left: auto; font-size: 12px; }
+.limitIntro { margin: 10px 0 14px; font-size: 13px; }
+.limitActions label { font-weight: 600; font-size: 13px; }
+#limitCase {
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  font-size: 13px;
+  border: 1px solid #bfcfdb;
+  background: white;
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-height: 37px;
+}
+#limitStop { color: #aa2621; border-color: #e7aaa9; }
+#limitStop:enabled { background: #fff0ed; }
+#limitStop:enabled:hover { background: #ffded7; }
+#limitBudget { margin-top: 11px; font-size: 13px; font-weight: 600; }
+.limitScope, .caseBudget, .caseTime, .caseMetrics, #limitElapsed { font-size: 12px; color: var(--muted); }
+.limitScope { margin-top: 6px; }
+.limitReport { margin: 14px 0 8px; padding: 12px 14px; border-radius: 10px; background: var(--wash); font-size: 13px; }
+.limitReport p:not(:empty) { margin-top: 5px; }
+#limitProgress { flex: 1 1 120px; max-width: 360px; height: 7px; --accent: #2670b2; }
+#limitState[data-tone=good] ~ #limitProgress { --accent: var(--teal); }
+#limitState[data-tone=warn] ~ #limitProgress { --accent: var(--amber); }
+#limitState[data-tone=bad] ~ #limitProgress { --accent: #aa2621; }
+#limitElapsed { margin-left: auto; }
+#limitCleanup { width: fit-content; max-width: 100%; border-radius: 5px; padding-inline: 4px; }
+#limitAlert { margin-top: 8px; padding: 9px 12px; border-radius: 8px; }
+#limitAlert p { margin: 0; flex: 1 1 280px; }
+#limitResults details { border-bottom: 1px solid var(--line); }
+#limitResults summary { padding-block: 10px; }
+#limitResults summary::marker { color: var(--teal); }
+.caseLine {
+  display: inline-grid;
+  width: calc(100% - 24px);
+  vertical-align: middle;
+  grid-template-columns: minmax(150px, 1fr) minmax(200px, 1.3fr) 70px 120px;
+  align-items: center;
+  gap: 7px 14px;
+}
+.caseTime, .caseStatus { justify-self: end; }
+.caseBudget, .caseTime { font-weight: 450; }
+.caseDetail { margin: 0 0 12px 17px; font-size: 13px; }
+.caseMetrics { margin-block: 5px 9px; }
+.caseDetail table { text-align: left; }
+.caseDetail :is(th, td) { width: 25%; padding: 8px; text-align: left; font-size: 12px; }
+.caseDetail th { position: static; background: var(--wash); }
+.caseDetail td { vertical-align: top; }
+@media (max-width: 730px) {
+  .caseLine { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 6px; }
+  .caseBudget { grid-row: 2; }
+  .caseTime { grid-row: 2; grid-column: 2; }
+  .caseDetail { margin-left: 0; }
+  .caseDetail :is(th, td) { padding: 6px 3px; font-size: 11px; }
+  #limitCase { flex: 1 1 70%; }
+  .limitActions button { flex: 1; padding-inline: 6px; }
+  #limitRun { flex-grow: 1.45; }
+  #limitElapsed { margin-left: 0; }
+}
+@media (max-width: 460px) {
+  #limitPanel .limitHeading { gap: 6px; }
+  #limitPanel .realTag { order: 2; }
+  #limitRefresh { padding: 5px 6px; }
+  .limitActions { gap: 6px; }
+  .limitActions label, #limitCase { flex-basis: 100%; }
+  #limitRun, #limitAll, #limitStop { min-height: 42px; font-size: 12px; }
+  #limitProgress { flex-basis: 100%; }
+  .caseBudget { grid-column: 1 / -1; }
+  .caseTime { grid-row: 3; grid-column: 1; justify-self: start; }
+  .caseLine { width: calc(100% - 18px); }
+}
 .simulation #metrics { margin-top: 18px; }
 .simulation .plot { height: 153px; }
 #scenarioChart { grid-column: 1 / -1; }

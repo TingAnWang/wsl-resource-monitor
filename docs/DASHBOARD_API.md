@@ -4,22 +4,80 @@ Run `bin/wsl-resource dashboard` from the project directory. The defaults are `-
 
 `--discovery auto` samples individual Linux processes and queries Orca when a trusted CLI is available. An absent optional Orca CLI alone is not a coverage failure. `--discovery process` never queries Orca; `--discovery orca` retains only the existing Orca discovery. All modes retain host and controlled-job monitoring. Supply `--orca-cli PATH` to select a trusted local Orca **IDE** executable; a bare program name is rejected. Explicitly selecting an unavailable executable produces a warning. `--process-scope all-readable` includes other readable Linux users; the default samples your user. `--agent-rules PATH` loads exact recognition rules once at startup and is valid only with auto or process discovery. Invalid rules refuse startup. See [process discovery](PROCESSES.md).
 
-Open the complete link printed at startup. Each launch chooses a new random 32-byte bearer secret. The link has the form `http://127.0.0.1:PORT/#token=SECRET`. Keep it private, including terminal scrollback. The browser removes the fragment and uses tab session storage. An API client must send the secret in the `Authorization` header. A restart requires the new link.
+Open the complete link printed at startup. Each launch chooses a new random 32-byte bearer secret. The link has the form `http://127.0.0.1:PORT/#token=SECRET`. Keep it private, including terminal scrollback. This credential authorizes local monitoring **and real test actions**. The browser removes the fragment and uses tab session storage. An API client must send the secret in the `Authorization` header. A restart requires the new link.
 
-Ctrl-C interrupts the sampler, closes the listener and lets bounded requests finish. The CLI returns 130. It leaves jobs and existing agents alone. Serving the dashboard creates no observation log, startup entry or service. The simulation runs in the page and supplies no API data.
+Ctrl-C shuts down the sampler and listener, requests cancellation of this server's active test and checks cleanup. Other jobs and agents remain untouched. The CLI normally returns 130 on interruption. Starting the dashboard creates no startup service or observation log. The illustrative scenarios run in the browser. A separate panel in Simulation calls the real test API.
 
 ## HTTP surface
 
-Only IPv4 loopback is bound. Every request needs a single `Host` of `127.0.0.1:PORT` or `localhost:PORT`. The default HTTP port can be omitted when serving on port 80. If present, the single `Origin` must match `http://` plus that exact host and port. No CORS headers are issued.
+Only IPv4 loopback is bound. Every request needs a single `Host` of `127.0.0.1:PORT` or `localhost:PORT`. The default HTTP port can be omitted when serving on port 80. GET allows an absent `Origin`. POST requires exactly one `Origin`. Whenever present, it must match `http://` plus the exact host and port. No CORS headers are issued.
 
-| GET target | Authentication | Result |
+| Method and target | Authentication | Result |
 | --- | --- | --- |
-| `/`, `/app.js`, `/style.css` | None | Packaged HTML, JavaScript and CSS only |
-| `/api/snapshot` | `Authorization: Bearer SECRET` | Latest dashboard-v1 JSON frame with current sample age |
+| GET `/`, `/app.js`, `/style.css` | None | Packaged HTML, JavaScript and CSS only |
+| GET `/api/snapshot` | `Authorization: Bearer SECRET` | Latest dashboard-v1 JSON frame with current sample age |
+| GET `/api/limit-tests` | Same bearer | Current server's test metadata and status only |
+| POST `/api/limit-tests/start` | Same bearer and exact Origin | Request a fixed background test plan |
+| POST `/api/limit-tests/cancel` | Same bearer and exact Origin | Request cancellation of this server's matching run |
 
-The paths are exact. There are no query parameters, action routes, directory listings or arbitrary file reads. Each connection accepts one request with no body. The server allows up to eight simultaneous handlers, 16 KiB of request headers including the start line, three seconds for reception and a three-second send timeout. Excess connections and timed-out clients may be disconnected. Responses include `no-store`, a same-origin resource policy, a restrictive content security policy and `no-referrer`. Ordinary request logging is disabled.
+The paths are exact. There are no query parameters, directory listings, arbitrary file reads or other mutation routes. Each connection accepts one request. GET has no body. The server allows up to eight simultaneous handlers and 16 KiB of request headers including the start line. Headers and body share a three-second read deadline. The send timeout is three seconds. Excess connections and timed-out clients may be disconnected. Responses include `no-store`, a same-origin resource policy, a restrictive content security policy and `no-referrer`. Ordinary request logging is disabled.
 
-Errors use short JSON such as `{"error":"Unauthorized"}`. Expect 400 for malformed requests or bodies, 401 for missing or incorrect bearer authentication, 403 for host or origin mismatches, 404 for unknown paths, 405 for unsupported methods and 431 for oversized headers. HEAD receives no body. Sampling failures on an otherwise valid API request are reported inside a 200 envelope.
+Expect 400 for malformed requests, 401 for missing or incorrect bearer authentication, 403 for host or origin mismatches, 404 for unknown GET paths, 405 for unsupported methods or POST targets and 431 for oversized headers. HEAD receives no body. Snapshot sampling failures are reported inside a 200 envelope.
+
+## Real limit tests
+
+The test API uses **`wsl-resource/limit-tests-v1`**, separate from the monitoring frame. GET returns the current status without starting jobs or doing systemd work. Page load, illustrative playback, mode changes and polling cannot initiate a test. The authenticated **start** POST is the only way to request work. Budget values and payloads come from the [fixed test plan](DASHBOARD.md#real-limit-tests). No executable, arguments, PID, path, job ID or custom limits are accepted.
+
+For either POST, send exactly `Content-Type: application/json`, one positive decimal `Content-Length` without leading zeros, the required bearer and the exact same-origin `Origin`. Count the UTF-8 bytes in the body. The maximum is 4 KiB. Omit `Transfer-Encoding` and `Expect`. Send exactly the fields below as JSON strings. Duplicate or extra keys, missing fields, wrong types and malformed identifiers are refused.
+
+POST framing errors include **400** for duplicate or invalid lengths, **411** for missing length, **413** for an oversized body and **415** for an unsupported content type. A body read can time out with **408**.
+
+### Start and reconcile
+
+POST `/api/limit-tests/start` takes a case and a new random request identifier. An example body follows. Generate a fresh 32-character lowercase hexadecimal identifier per intentional new request.
+
+```json
+{"case":"cpu","request_id":"0123456789abcdef0123456789abcdef"}
+```
+
+Allowed selections are `cpu`, `memory`, `tasks`, `timeout`, `shared` and `all`. A new accepted request returns **202** with status. The worker runs preflight asynchronously. An occupied or unverifiable slice, another dashboard holding the Linux user's test lock, unresolved private evidence or unmet prerequisites can yield `blocked` after acceptance. A 202 alone proves neither workload release nor a pass.
+
+| Request to the same server | Response |
+| --- | --- |
+| Same request ID and selection | Return the associated status without launching again. **202** while active, **200** after completion. |
+| Reuse an ID with a different selection, or submit a different request while active | **409** conflict. |
+| New ID after 128 distinct accepted IDs | **429** until server restart. Existing replays still work. |
+
+If a start response is lost, **read status first** and compare `request_id`, `selection` and `run_id`. Do not retry POST automatically. Only an intentional replay of the same ID and selection against that same running server has duplicate protection. If the first request never arrived, resending it can start a job. A later run can replace the current GET status. After a restart, results and replay history are gone. Investigate uncertain work before initiating anything else.
+
+### Cancel
+
+POST `/api/limit-tests/cancel` accepts only the current server-issued `run_id` as 32 lowercase hexadecimal characters. Use the value from an observed status, distinct in purpose from the client-generated `request_id`.
+
+```json
+{"run_id":"fedcba9876543210fedcba9876543210"}
+```
+
+Cancellation of that server's matching run returns its status with **202** while pending or **200** if already finished. Repeated cancellation is harmless. A stale or unknown ID returns **409** and cannot stop another run. A client disconnect does not cancel a test. Check cleanup independently of the HTTP code.
+
+### Reading test status
+
+All five case rows are always present in plan order. Unknown readings and unavailable identifiers or times are `null`. The browser receives bounded, sanitized data without private diagnostics, tokens, command lines, environments or evidence paths.
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `wsl-resource/limit-tests-v1` |
+| `run_id`, `request_id`, `selection` | Server run, client request and requested case or `all`. All three are null at idle. |
+| `state`, `message` | `idle`, `running`, `cancelling`, `finished` or `blocked`, with an operator explanation. |
+| `started_at`, `finished_at` | Run timestamps when available. |
+| `cases` | Array ordered `cpu`, `memory`, `tasks`, `timeout`, `shared`. Each row has `id`, `label`, `status`, `detail`, `elapsed_seconds`, `checks` and `metrics`. |
+| Case `status` | `not_run`, `queued`, `running`, `passed`, `failed`, `inconclusive` or `cancelled`. |
+| Case `checks` | Array of comparisons with `label`, `expected`, `observed` and `passed`. |
+| Case `metrics` | `cpu_seconds` sums the last available counters of owned jobs. `memory_peak_bytes` is the largest single-job peak. Neither represents host usage or simultaneous aggregate memory. |
+| `summary` | Case counts for `passed`, `failed`, `inconclusive`, `cancelled` and `not_run`. At idle all five are unrun. |
+| `cleanup` | `status` is `not_needed`, `pending`, `verified` or `unverified`. Read `detail` before deciding whether work is complete. |
+
+Check each selected case and cleanup together. Failure, inconclusive evidence or uncertain cleanup stops subsequent cases. A `finished` state alone does not mean success. If cleanup is `unverified`, preserve private evidence and follow the [operator recovery steps](RUNBOOK.md#real-limit-tests-for-humans-and-ai-operators). Restarting the HTTP server cannot resolve uncertain cleanup.
 
 ## Reading a frame
 
@@ -54,7 +112,7 @@ Before applying the 64-job display cap or filtering IDs, the dashboard checks al
 
 The dashboard then checks each recorded start and receipt against the service name generated for that job ID and the exact cgroup path under the local user's controlled slice. The recorded job and slice invocation IDs must each contain 32 lowercase hexadecimal digits. This checks historical evidence without querying a running service. Inconsistent rows have `record_consistent: false`, no outcome, no measurements and no verified limits. A copy bearing another job's service identity fails this check even when the receipts otherwise agree. Coverage notes flag matching copies and nested charges that the session report excludes from totals.
 
-Cumulative CPU usage and throttling time are seconds. `throttled_periods` and `oom_kills` come from kernel counters. The accepted probes do not read `pids.events`, so `pids_limit_hits` stays null even at the task limit. A null measurement is unknown. A measured zero, including zero allowed swap, stays zero.
+Cumulative CPU usage and throttling time are seconds. `throttled_periods` and `oom_kills` come from kernel counters. Live monitoring leaves `pids_limit_hits` null even at the task limit. The separate task-limit test reads `pids.events` for its own job. A null measurement is unknown. A measured zero, including zero allowed swap, stays zero.
 
 ## Shared GPU devices
 

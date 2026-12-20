@@ -1,4 +1,4 @@
-"""Local read-only dashboard. Only the sampling thread sees native records."""
+"""Local dashboard. HTTP readers see projections and a fixed, opt-in test plan."""
 
 from collections import Counter, deque
 from datetime import UTC, datetime
@@ -10,10 +10,11 @@ import json
 import os
 import re
 import secrets
+import signal
 import threading
 import time
 
-from . import backend, cli, monitor, records, session_identity, session_monitor, session_records
+from . import backend, cli, limit_tests, monitor, records, session_identity, session_monitor, session_records
 
 SCHEMA = "delta-resource/dashboard-v1"
 MAX_JOBS = 64
@@ -662,7 +663,16 @@ _STATIC = {
 _CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 _MAX_REQUEST = 16 * 1024
+_MAX_BODY = 4096
+_TESTS = "/api/limit-tests"
 _TIMEOUT = 3.0
+
+
+def _unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
 
 
 def _assets():
@@ -679,14 +689,15 @@ class _Handler(BaseHTTPRequestHandler):
 
     def handle(self):
         # Bound the entire header block and time, including slow trickles.
-        # Parse exactly one request. Never read an entity or reuse a connection.
-        deadline = time.monotonic() + _TIMEOUT
+        # Parse exactly one request. Only an authenticated, framed test POST
+        # can read a body. Its deadline includes all time spent reading headers.
+        self._deadline = time.monotonic() + _TIMEOUT
         data = bytearray()
         self.request_version = self.default_request_version
         self.command = None
         try:
             while b"\r\n\r\n" not in data:
-                remaining = deadline - time.monotonic()
+                remaining = self._deadline - time.monotonic()
                 if remaining <= 0:
                     return
                 if len(data) >= _MAX_REQUEST:
@@ -697,6 +708,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 data.extend(chunk)
             self.connection.settimeout(_TIMEOUT)
+            header = data.partition(b"\r\n\r\n")[0]
+            self._bad_post_headers = bool(re.search(rb"(?<!\r)\n|\r(?!\n)|\r\n[ \t]|\x00", header))
             self.rfile.close()
             self.rfile = io.BytesIO(data)
             self.handle_one_request()
@@ -726,29 +739,99 @@ class _Handler(BaseHTTPRequestHandler):
             code = 405
         self._reply(code, "application/json", json.dumps({"error": self.responses[code][0]}).encode())
 
-    def do_GET(self):
+    def _reject(self, code):
+        self.send_error(code)
+        return False
+
+    def _allowed(self, post=False):
         # parse_request normalizes double leading slashes. Check the wire form too.
         if (self.request_version not in ("HTTP/1.0", "HTTP/1.1")
-                or self.requestline != f"GET {self.path} {self.request_version}"
+                or self.requestline != f"{self.command} {self.path} {self.request_version}"
                 or self.headers.defects or "Transfer-Encoding" in self.headers or "Expect" in self.headers
-                or self.headers.get_all("Content-Length", []) not in ([], ["0"])):
-            return self.send_error(400)
+                or (post and self._bad_post_headers)
+                or (not post and self.headers.get_all("Content-Length", []) not in ([], ["0"]))):
+            return self._reject(400)
         host = self.headers.get("Host")
+        origins = self.headers.get_all("Origin", [])
         if (host not in self.server.hosts or self.headers.get_all("Host") != [host]
-                or self.headers.get_all("Origin", []) not in ([], [f"http://{host}"])):
-            return self.send_error(403)
-        if self.path in self.server.assets:
-            return self._reply(200, *self.server.assets[self.path])
-        if self.path != "/api/snapshot":
-            return self.send_error(404)
+                or ((post or origins) and origins != [f"http://{host}"])):
+            return self._reject(403)
+        if not post:
+            if self.path in self.server.assets:
+                self._reply(200, *self.server.assets[self.path])
+                return False
+            if self.path not in ("/api/snapshot", _TESTS):
+                return self._reject(404)
         auth = self.headers.get_all("Authorization", [])
         if len(auth) != 1 or not secrets.compare_digest(auth[0].encode("latin-1"), self.server.authorization):
-            return self.send_error(401)
+            return self._reject(401)
+        return True
+
+    def do_GET(self):
+        if not self._allowed():
+            return
         try:
-            body = json.dumps(self.server.sampler.read(), allow_nan=False, separators=(",", ":")).encode()
+            source = self.server.limits if self.path == _TESTS else self.server.sampler
+            body = json.dumps(source.read(), allow_nan=False, separators=(",", ":")).encode()
         except Exception:
             return self.send_error(500)
         self._reply(200, "application/json", body)
+
+    def _body(self, size):
+        # The first recv may have already delivered some or all of the body.
+        data = bytearray(self.rfile.read())
+        while len(data) < size:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            self.connection.settimeout(remaining)
+            chunk = self.connection.recv(size - len(data))
+            if not chunk:
+                raise ValueError
+            data.extend(chunk)
+        if len(data) != size:
+            raise ValueError
+        if time.monotonic() >= self._deadline:
+            raise TimeoutError
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+
+    def do_POST(self):
+        if self.path not in (_TESTS + "/start", _TESTS + "/cancel"):
+            return self.send_error(405)
+        if not self._allowed(post=True):
+            return
+        if self.headers.get_all("Content-Type") != ["application/json"]:
+            return self.send_error(415)
+        sizes = self.headers.get_all("Content-Length", [])
+        if not sizes:
+            return self.send_error(411)
+        if len(sizes) != 1 or not re.fullmatch("[1-9][0-9]{0,8}", sizes[0]):
+            return self.send_error(400)
+        if int(sizes[0]) > _MAX_BODY:
+            return self.send_error(413)
+        try:
+            data = self._body(int(sizes[0]))
+        except TimeoutError:
+            return self.send_error(408)
+        except (ValueError, RecursionError):
+            return self.send_error(400)
+        finally:
+            self.connection.settimeout(_TIMEOUT)
+        fields = {"case", "request_id"} if self.path.endswith("/start") else {"run_id"}
+        if (type(data) is not dict or data.keys() != fields
+                or any(type(value) is not str for value in data.values())):
+            return self.send_error(400)
+        try:
+            if "case" in data:
+                code, frame = self.server.limits.start(data["case"], data["request_id"])
+            else:
+                code, frame = self.server.limits.cancel(data["run_id"])
+            if frame is None:
+                return self.send_error(code)
+            body = json.dumps(frame, allow_nan=False, separators=(",", ":")).encode()
+        except Exception:
+            return self.send_error(500)
+        self._reply(code, "application/json", body)
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -758,6 +841,7 @@ class DashboardServer(ThreadingHTTPServer):
 
     def __init__(self, sampler, port):
         self.sampler = sampler
+        self.limits = limit_tests.LimitTests()
         self.assets = _assets()
         self._slots = threading.BoundedSemaphore(8)
         token = secrets.token_urlsafe(32)
@@ -767,6 +851,16 @@ class DashboardServer(ThreadingHTTPServer):
         if self.server_port == 80:
             self.hosts.update(("127.0.0.1", "localhost"))
         self.url = f"http://127.0.0.1:{self.server_port}/#token={token}"
+
+    def shutdown(self):
+        self.limits.request_shutdown()
+        super().shutdown()
+
+    def server_close(self):
+        try:
+            self.limits.close()
+        finally:
+            super().server_close()
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
@@ -804,9 +898,18 @@ def serve(state_dir, *, port=8765, interval=2.0, orca_cli=None, discovery="auto"
 
         thread = threading.Thread(target=serve_http, name="dashboard-http")
         thread.start()
+        handle_term = (threading.current_thread() is threading.main_thread()
+                       and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
         try:
+            if handle_term:
+                # Follow Ctrl-C's unwind path. Do not take locks from a signal handler.
+                signal.signal(signal.SIGTERM, signal.default_int_handler)
             print(f"Open {server.url}", flush=True)
             sampler.run(stopped)
         finally:
-            server.shutdown()
-            thread.join()
+            try:
+                server.shutdown()
+                thread.join()
+            finally:
+                if handle_term:
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)

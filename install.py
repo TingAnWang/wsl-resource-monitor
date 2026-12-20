@@ -21,18 +21,20 @@ import stat
 import tempfile
 
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SOURCE = Path(__file__).absolute().parent
 RUNTIME = (
     "bin/wsl-resource",
     "delta_resource/__init__.py",
     "delta_resource/__main__.py",
     "delta_resource/_gate.py",
+    "delta_resource/_limit_payload.py",
     "delta_resource/backend.py",
     "delta_resource/capabilities.py",
     "delta_resource/cli.py",
     "delta_resource/config.py",
     "delta_resource/dashboard.py",
+    "delta_resource/limit_tests.py",
     "delta_resource/monitor.py",
     "delta_resource/process_monitor.py",
     "delta_resource/records.py",
@@ -87,9 +89,15 @@ def read_file(path, *, owned=False):
 def runtime(root, *, owned=False):
     for directory in DIRECTORIES:
         check_directory(root / directory, owned=owned, source=not owned)
-    files = {name: read_file(root / name, owned=owned) for name in RUNTIME}
-    if f'__version__ = "{VERSION}"'.encode() not in files["delta_resource/__init__.py"].splitlines():
-        raise ValueError("Package and installer versions disagree")
+    # Older versions lack some files in this release. Reject them before
+    # looking for those files so users know which uninstaller to use.
+    files = {}
+    for name in RUNTIME:
+        files[name] = read_file(root / name, owned=owned)
+        if name == "delta_resource/__init__.py" and (
+                f'__version__ = "{VERSION}"'.encode() not in files[name].splitlines()):
+            raise ValueError("Package and installer versions disagree. "
+                             "Use the matching installer for each version.")
     return files
 
 

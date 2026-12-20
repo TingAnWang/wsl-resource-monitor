@@ -283,29 +283,50 @@
     return false;
   }
 
+  function dashboardRequest(path, signal, body) {
+    const token = sessionStorage.getItem(tokenKey);
+    if (!authorized || !token) throw new Error("Dashboard access required");
+    const options = {
+      headers: { Authorization: "Bearer " + token },
+      mode: "same-origin", redirect: "error", cache: "no-store", credentials: "omit", signal
+    };
+    if (body) {
+      options.method = "POST";
+      options.headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(body);
+    }
+    return fetch(path, options);
+  }
+
+  function revokeAccess() {
+    authorized = false;
+    live.state = "access";
+    sessionStorage.removeItem(tokenKey);
+    renderLimitControls();
+    health();
+  }
+
   async function poll() {
+    if (!authorized) return;
     const request = new AbortController();
     const timeout = setTimeout(() => request.abort(), 6000);
     try {
-      const response = await fetch("/api/snapshot", {
-        headers: { Authorization: "Bearer " + sessionStorage.getItem(tokenKey) },
-        mode: "same-origin", redirect: "error", cache: "no-store", credentials: "omit",
-        signal: request.signal
-      });
+      const response = await dashboardRequest("/api/snapshot", request.signal);
+      if (!authorized) return;
       if (response.status === 401 || response.status === 403) {
-        live.state = "access";
-        sessionStorage.removeItem(tokenKey);
+        revokeAccess();
       } else if (!response.ok) {
         live.state = "offline";
       } else {
-        receive(await response.json());
+        const data = await response.json();
+        if (authorized) receive(data);
       }
     } catch {
-      live.state = "offline";
+      if (authorized) live.state = "offline";
     } finally {
       clearTimeout(timeout);
       health();
-      if (live.state !== "access") setTimeout(poll, Math.min(5000, Math.max(500, live.interval * 1000)));
+      if (authorized) setTimeout(poll, Math.min(5000, Math.max(500, live.interval * 1000)));
     }
   }
 
@@ -1016,13 +1037,350 @@
     sim.timer = null;
   }
 
+  // Real tests have their own API and UI. The scenario clock above never
+  // dispatches an action or supplies a measurement to these results.
+  const plans = [
+    ["cpu", "CPU throttling", "35% CPU · 96 MiB · 12 tasks · 12 s"],
+    ["memory", "Memory limit", "40% CPU · 64 MiB · 12 tasks · 12 s"],
+    ["tasks", "Task limit", "40% CPU · 96 MiB · 8 tasks · 12 s"],
+    ["timeout", "Wall timeout", "40% CPU · 96 MiB · 12 tasks · 5 s"],
+    ["shared", "Shared budget and stop/cancel", "2 jobs · each 50% CPU · 96 MiB · 12 tasks · 18 s"]
+  ];
+  const caseLabels = {
+    not_run: "Not run", queued: "Queued", running: "Running", passed: "Passed",
+    failed: "Failed", inconclusive: "Inconclusive", cancelled: "Cancelled"
+  };
+  const cleanupLabels = { not_needed: "Not needed", pending: "Pending", verified: "Verified", unverified: "Unverified" };
+  const testApi = "/api/limit-tests";
+  const tests = {
+    status: null, checked: null, request: null, pending: null, stopping: null,
+    issue: "", advisory: "", unsupported: false, exhausted: false, lastPoll: -Infinity
+  };
+  const canGenerateId = typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function";
+  const validId = value => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+  const running = data => data?.state === "running" || data?.state === "cancelling";
+  const planFor = id => plans.find(plan => plan[0] === id);
+  const readable = value => validText(value) ? value.slice(0, 400) : "";
+  function setText(el, text) {
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  function validTestStatus(data) {
+    if (data?.schema !== "wsl-resource/limit-tests-v1" ||
+        !["idle", "running", "cancelling", "finished", "blocked"].includes(data.state) ||
+        typeof data.cleanup?.status !== "string" || !Object.hasOwn(cleanupLabels, data.cleanup.status) ||
+        !Array.isArray(data.cases) || data.cases.length !== plans.length) return false;
+    if (data.state === "idle") {
+      if (data.run_id !== null || data.request_id !== null || data.selection !== null) return false;
+    } else if (!validId(data.run_id) || !validId(data.request_id) ||
+               !(planFor(data.selection) || data.selection === "all")) return false;
+    return data.cases.every((item, i) => item?.id === plans[i][0] && typeof item.status === "string" &&
+      Object.hasOwn(caseLabels, item.status) && Array.isArray(item.checks) && item.checks.length <= 64);
+  }
+
+  function checkValue(value) {
+    if (typeof value === "boolean" || Number.isFinite(value)) return String(value);
+    return readable(value) || dash;
+  }
+
+  function resultTable(checks) {
+    const table = node("table");
+    const headers = node("tr");
+    for (const text of ["Check", "Expected", "Observed", "Result"]) {
+      const th = node("th", "", text);
+      th.setAttribute("scope", "col");
+      headers.append(th);
+    }
+    const head = node("thead");
+    head.append(headers);
+    const body = node("tbody");
+    for (const check of checks.slice(0, 64)) {
+      const tr = node("tr");
+      tr.append(node("td", "", readable(check?.label) || "Unnamed check"),
+        node("td", "", checkValue(check?.expected)), node("td", "", checkValue(check?.observed)),
+        node("td", "", check?.passed === true ? "Pass" : check?.passed === false ? "Fail" : "Unknown"));
+      body.append(tr);
+    }
+    table.append(head, body);
+    return table;
+  }
+
+  // Keep native disclosure elements and their open/focus state across polls.
+  const caseViews = plans.map(([id, label, budget]) => {
+    const option = node("option", "", label);
+    option.value = id;
+    $("limitCase").append(option);
+    const result = node("details");
+    const summary = node("summary");
+    const line = node("span", "caseLine");
+    const duration = node("span", "caseTime");
+    const badge = node("span", "caseStatus", "Unknown");
+    line.append(node("span", "", label), node("span", "caseBudget", budget), duration, badge);
+    summary.append(line);
+    const body = node("div", "caseDetail", "No result available.");
+    result.append(summary, body);
+    $("limitResults").append(result);
+    return { duration, badge, body };
+  });
+  $("limitCase").value = plans[0][0];
+
+  function outcome(item) {
+    if (item.status !== "passed") return item.status;
+    if (item.checks.some(check => check?.passed === false)) return "failed";
+    return item.checks.some(check => check?.passed !== true) ? "inconclusive" : "passed";
+  }
+
+  function renderTestCase(item, i, verified) {
+    const view = caseViews[i];
+    const result = outcome(item);
+    const signature = JSON.stringify([item, verified]);
+    if (view.signature === signature) return;
+    view.signature = signature;
+    view.badge.textContent = result === "passed" && !verified ? "Checks matched" : caseLabels[result];
+    view.badge.dataset.tone = result === "failed" ? "bad" : result === "passed" && verified ? "good" :
+      result === "running" ? "active" : ["inconclusive", "cancelled"].includes(result) ? "warn" : "";
+    view.duration.textContent = seconds(item.elapsed_seconds);
+    const metrics = item.metrics;
+    const values = "Job CPU time (sum) " + seconds(metrics?.cpu_seconds) +
+      " · Highest single-job memory peak " + bytes(metrics?.memory_peak_bytes);
+    view.body.replaceChildren(node("p", "", readable(item.detail)), node("p", "caseMetrics", values),
+      item.checks.length ? resultTable(item.checks) : node("p", "", "No checks reported."));
+  }
+
+  function renderTestReport(data) {
+    const rows = data.selection && data.selection !== "all" ?
+      data.cases.filter(item => item.id === data.selection) : data.cases;
+    const results = rows.map(outcome);
+    const cleanup = data.cleanup.status;
+    const verified = cleanup === "verified";
+    const counts = ["passed", "failed", "inconclusive", "cancelled", "not_run"].map(key =>
+      [results.filter(value => value === key).length,
+        key === "passed" && !verified ? "matched checks" : caseLabels[key].toLowerCase()]);
+    const completed = counts.slice(0, 4).reduce((sum, [n]) => sum + n, 0);
+    const passed = verified && results.every(value => value === "passed") && !data.summary?.failed;
+    const selection = data.selection === "all" ? "All tests" : planFor(data.selection)?.[1];
+    const finish = results.includes("failed") || data.summary?.failed ? "Failed" :
+      results.includes("inconclusive") ? "Inconclusive" : results.includes("cancelled") ? "Cancelled" :
+        passed ? "Passed" : "Incomplete";
+    const label = { idle: "Ready", running: "Running", cancelling: "Stopping", blocked: "Preflight blocked",
+      finished: finish }[data.state];
+    tests.label = (selection ? selection + " · " : "") + (cleanup === "unverified" ? "Cleanup unverified" : label);
+    tests.tone = cleanup === "unverified" || label === "Failed" ? "bad" : running(data) ? "active" :
+      label === "Passed" ? "good" : data.state === "idle" ? "" : "warn";
+    $("limitProgress").max = rows.length;
+    $("limitProgress").value = completed;
+    setText($("limitCount"), completed + " of " + rows.length + " reported");
+    $("limitSummary").textContent = counts.filter(([n]) => n).map(([n, name]) => n + " " + name).join(" · ");
+    $("limitMessage").textContent = readable(data.message);
+    const text = ["Cleanup " + cleanupLabels[cleanup], readable(data.cleanup.detail)].filter(Boolean).join(" · ");
+    setText($("limitCleanup"), text);
+    $("limitCleanup").dataset.tone = cleanup === "unverified" ? "bad" : cleanup === "pending" ? "warn" : "";
+    data.cases.forEach((item, i) => renderTestCase(item, i, verified));
+  }
+
+  function testControls() {
+    const data = tests.status;
+    const active = running(data);
+    const busy = tests.request?.action;
+    const stale = tests.checked === null || performance.now() - tests.checked > 4500;
+    const fresh = authorized && !document.hidden && !stale && !tests.issue && data;
+    const safe = fresh && !busy && !active && ["verified", "not_needed"].includes(data.cleanup.status);
+    return {
+      active, busy, stale, fresh,
+      start: safe && !tests.pending && !tests.exhausted && canGenerateId,
+      retry: safe && tests.pending && tests.pending.previous === data.run_id && !tests.exhausted,
+      stop: fresh && !busy && data.state === "running" && !tests.pending && !tests.stopping
+    };
+  }
+
+  function renderLimitControls() {
+    const data = tests.status;
+    const { active, busy, stale, fresh, start, retry, stop } = testControls();
+    if (active && planFor(data.selection)) $("limitCase").value = data.selection;
+    const plan = planFor($("limitCase").value);
+    $("limitRun").disabled = !start || !plan;
+    $("limitAll").disabled = !start;
+    $("limitStop").disabled = !stop;
+    $("limitCase").disabled = !!(busy || tests.pending || active);
+    $("limitRefresh").disabled = !authorized || !!busy;
+    $("limitRetry").hidden = !retry;
+    for (const id of ["limitMessage", "limitSummary", "limitCleanup", "limitProgress", "limitCount", "limitElapsed"]) {
+      $(id).hidden = !data || !!tests.pending;
+    }
+    $("limitResults").hidden = !!tests.pending;
+    const budget = (active && data.selection === "all") || tests.pending?.body.case === "all" ?
+      "All five cases · per-job ceilings below" : plan ? "Selected · " + plan[2] : "";
+    setText($("limitBudget"), budget ? budget + " · zero swap. CPU is relative to one logical CPU." : "");
+    const label = busy === "start" ? "Starting real test…" : busy === "cancel" ? "Requesting stop…" :
+      tests.pending ? "Start unconfirmed" : tests.stopping ? "Stop unconfirmed" :
+        data ? (fresh ? "" : "Last report · ") + tests.label : tests.request ? "Checking status…" : "Status unavailable";
+    setText($("limitState"), label);
+    $("limitState").dataset.tone = !fresh || tests.pending || tests.stopping ? "warn" : busy ? "active" : tests.tone;
+    const notes = [];
+    if (!authorized) notes.push("Access required. Reopen the complete link from the running dashboard.");
+    else if (tests.issue) notes.push(tests.issue);
+    else if (data && stale) notes.push("Status is stale. Refresh to confirm the current test and cleanup.");
+    if (tests.exhausted) notes.push("This server has reached its test request limit. New starts are disabled.");
+    if (!canGenerateId) notes.push("Secure request IDs are unavailable in this browser.");
+    if (tests.pending && !busy) {
+      const title = planFor(tests.pending.body.case)?.[1] || "All tests";
+      notes.push(title + " may have started. No request will be repeated automatically.");
+      if (retry) notes.push("Retry uses the same request ID and can launch the test if the original never arrived.");
+    }
+    if (tests.stopping && !busy) notes.push("The stop request is unconfirmed. Cleanup is unknown.");
+    if (tests.advisory) notes.push(tests.advisory);
+    setText($("limitIssue"), notes.join(" "));
+    $("limitAlert").hidden = !notes.length;
+    $("limitActive").hidden = simulating || !(active || busy || tests.pending || tests.stopping ||
+      data?.cleanup.status === "unverified" || data?.cleanup.status === "pending");
+    setText($("limitActive"), "Real test · " + label + " · View");
+    const startTime = Date.parse(readable(data?.started_at));
+    const endTime = Date.parse(readable(data?.finished_at));
+    const elapsedMs = (active && fresh ? Date.now() : endTime) - startTime;
+    setText($("limitElapsed"), data && data.state !== "idle" ?
+      "Elapsed " + seconds(active ? Math.floor(elapsedMs / 1000) : elapsedMs / 1000) : "");
+  }
+
+  function acceptTestStatus(data) {
+    if (tests.pending) {
+      const pending = tests.pending;
+      if (data.request_id === pending.body.request_id && data.selection === pending.body.case) {
+        tests.pending = null;
+        tests.advisory = "";
+      } else if (data.run_id && data.run_id !== pending.previous) {
+        tests.pending = null;
+        tests.advisory = "The server is reporting a different run. The previous start could not be confirmed.";
+      }
+    }
+    if (tests.stopping) {
+      if (data.run_id !== tests.stopping) {
+        tests.advisory = "The reported run changed. The previous stop and cleanup could not be confirmed.";
+      } else if (data.state === "running") {
+        tests.advisory = "The server still reports this test running. You can request a stop again.";
+      } else {
+        tests.advisory = "";
+      }
+      tests.stopping = null;
+    } else if (running(tests.status) && tests.status.run_id !== data.run_id) {
+      tests.advisory = "The previous test is no longer reported. Its outcome and cleanup are unknown.";
+    }
+    if (running(tests.status) && tests.status.run_id === data.run_id && data.state !== "running") tests.advisory = "";
+    tests.status = data;
+    tests.checked = performance.now();
+    tests.issue = "";
+    tests.unsupported = false;
+    renderTestReport(data);
+  }
+
+  // A user action may supersede a GET. Only the current request can publish
+  // a response, even if the old response body resolves after the new one.
+  async function requestTests(action = "", body) {
+    if (!authorized || tests.request?.action || (tests.request && !action)) return;
+    tests.request?.controller.abort();
+    const request = { action, controller: new AbortController() };
+    tests.request = request;
+    tests.lastPoll = performance.now();
+    const timeout = setTimeout(() => request.controller.abort(), 4000);
+    const current = () => authorized && tests.request === request;
+    renderLimitControls();
+    try {
+      const response = await dashboardRequest(testApi + (action ? "/" + action : ""), request.controller.signal, body);
+      if (!current()) return;
+      if (response.status === 401 || response.status === 403) {
+        revokeAccess();
+        return;
+      }
+      if (response.status === 404 || response.status === 405) {
+        tests.unsupported = true;
+        tests.issue = "This dashboard does not provide the real test API. Illustrative playback is still available.";
+        return;
+      }
+      if (action && [400, 409, 411, 413, 415, 429].includes(response.status)) {
+        tests.pending = null;
+        tests.stopping = null;
+        tests.issue = "Checking status after a refused request.";
+        if (response.status === 429) tests.exhausted = true;
+        else if (response.status === 409) {
+          tests.advisory = action === "start" ? "Start refused. Another run or request conflicts." :
+            "Stop refused. The selected run is no longer current.";
+        } else tests.advisory = "The dashboard rejected the test request. Check server compatibility.";
+        return;
+      }
+      if (!response.ok) throw new Error();
+      const data = await response.json();
+      if (!current()) return;
+      if (!validTestStatus(data) || request.controller.signal.aborted ||
+          (action === "start" && (data.request_id !== body.request_id || data.selection !== body.case)) ||
+          (action === "cancel" && data.run_id !== body.run_id)) {
+        tests.issue = "Unrecognized test status. Refresh to check the server.";
+        return;
+      }
+      acceptTestStatus(data);
+    } catch {
+      if (current()) tests.issue = "Could not confirm real test status. Check the local dashboard.";
+    } finally {
+      clearTimeout(timeout);
+      if (tests.request === request) {
+        tests.request = null;
+        renderLimitControls();
+        // Lost replies and conflicts are reconciled exclusively by reading.
+        if (action && tests.issue && !tests.unsupported && authorized) requestTests();
+      }
+    }
+  }
+
+  function pollTests(force = false) {
+    const frequent = simulating || running(tests.status) || tests.pending || tests.stopping ||
+      tests.status?.cleanup.status === "pending";
+    const due = performance.now() - tests.lastPoll >= (frequent ? 1000 : 10000);
+    if (authorized && !document.hidden && !tests.request && !tests.unsupported && (force || due)) requestTests();
+    else renderLimitControls();
+  }
+
+  function startTest(selection, retry = false) {
+    const controls = testControls();
+    if (!simulating || !(retry ? controls.retry : controls.start)) return;
+    if (!retry) {
+      if (selection !== "all" && !planFor(selection)) return;
+      const random = new Uint8Array(16);
+      try {
+        crypto.getRandomValues(random);
+      } catch {
+        tests.advisory = "Secure request ID generation failed. No request sent.";
+        renderLimitControls();
+        return;
+      }
+      const id = Array.from(random, byte => byte.toString(16).padStart(2, "0")).join("");
+      tests.pending = { body: { case: selection, request_id: id }, previous: tests.status.run_id };
+    }
+    tests.advisory = "";
+    requestTests("start", tests.pending.body);
+  }
+
+  $("limitCase").addEventListener("change", renderLimitControls);
+  $("limitRun").addEventListener("click", () => startTest($("limitCase").value));
+  $("limitAll").addEventListener("click", () => startTest("all"));
+  $("limitRetry").addEventListener("click", () => startTest(null, true));
+  $("limitStop").addEventListener("click", () => {
+    if (!simulating || !testControls().stop) return;
+    tests.stopping = tests.status.run_id;
+    tests.advisory = "";
+    requestTests("cancel", { run_id: tests.stopping });
+  });
+  $("limitRefresh").addEventListener("click", () => requestTests());
+  $("limitActive").addEventListener("click", () => {
+    mode(true);
+    $("limitTitle").focus?.();
+  });
+  document.addEventListener("visibilitychange", () => pollTests(true));
+
   function mode(simulation) {
     simulating = simulation;
     pressed($("live"), !simulation);
     pressed($("simulation"), simulation);
-    $("heading").textContent = simulation ? "Controller simulation" : "WSL overview";
+    $("heading").textContent = simulation ? "Simulation & tests" : "WSL overview";
     for (const id of ["liveTools", "overview", "overallPanel", "gpuPanel", "workloads", "paused"]) $(id).hidden = simulation;
-    for (const id of ["controls", "illustration"]) $(id).hidden = !simulation;
+    for (const id of ["controls", "illustration", "limitPanel"]) $(id).hidden = !simulation;
     document.body.classList.toggle("simulation", simulation);
     if (simulation) {
       renderSimulation();
@@ -1030,6 +1388,8 @@
       stopPlayback();
       renderLive();
     }
+    if (simulation) pollTests(true);
+    renderLimitControls();
     health();
   }
 
@@ -1138,8 +1498,10 @@
   window.addEventListener("hashchange", () => {
     if (location.hash) location.reload();
   });
-  const authorized = authenticate();
+  let authorized = authenticate();
   mode(false);
   setInterval(health, 1000);
   if (authorized) poll();
+  pollTests(true);
+  setInterval(pollTests, 1000);
 })();

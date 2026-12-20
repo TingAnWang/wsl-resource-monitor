@@ -6,9 +6,9 @@ After [installing WSL Resource Monitor](INSTALL_WSL.md), start the dashboard in 
 "$HOME/.local/bin/wsl-resource" dashboard
 ```
 
-Open the complete link printed in that terminal. The dashboard uses port 8765 by default. Choose another with `--port 8766` or a free port with `--port 0`. It serves only on your machine's loopback address. Keep the printed link private because its fragment supplies the browser's access token. Each server restart prints a new link.
+Open the complete link printed in that terminal. The dashboard uses port 8765 by default. Choose another with `--port 8766` or a free port with `--port 0`. It serves only on your machine's loopback address. Keep the printed link private. Its access token authorizes reading local measurements and starting or cancelling [real limit tests](#real-limit-tests). Each server restart prints a new link.
 
-The monitor runs until you press Ctrl-C in its terminal. Closing a browser tab does not stop it. Stopping the dashboard leaves agents and controlled jobs running. It installs no startup service and does not save observations automatically. For saved session history, use the existing `sessions monitor --record` command separately.
+Closing a tab leaves the server and any test running. Ctrl-C in the server terminal shuts down monitoring and requests cancellation and cleanup checks for that server's own active test. Other jobs and agents keep running. The dashboard installs no startup service and does not save monitoring observations automatically. For saved session history, use `sessions monitor --record` separately.
 
 ## Overall WSL usage
 
@@ -28,7 +28,7 @@ Sampling continues while paused. The browser keeps up to 180 live samples, inclu
 
 ## Find a busy process
 
-The default **Live** view can inspect individual Linux processes without Orca. It starts with your Linux user. The dashboard is read-only. It cannot stop existing processes, change their priorities or put them under new limits.
+The default **Live** view can inspect individual Linux processes without Orca. It starts with your Linux user. Monitoring is read-only. Selecting a process gives no permission to stop it, change its priority or put it under new limits.
 
 1. Under **Workloads**, choose **Processes**. Wait for two comparable samples before interpreting CPU or storage rates. A dash indicates an unavailable measurement. A measured zero appears as zero.
 2. Sort by **CPU / core**, **RSS**, **Read rate** or **Write rate**. Select **High first** or **Low first** to reverse the order. Missing values sort last in both directions.
@@ -83,9 +83,39 @@ VRAM is displayed in MiB. Memory-interface busy means the percentage of the driv
 
 ## Simulation view
 
-Switch to **Simulation** to explore normal usage, CPU throttling, memory-limit/OOM behavior, task limits, wall timeout and missing telemetry. Select a scenario, play or pause it, restart it, or scrub its timeline. Usage curves, limit lines and stage descriptions explain what the controller does.
+**Simulation** has two separate activities. To explore the controls without running a job, choose an illustrative scenario and play, pause, restart or scrub its timeline. The browser draws examples of normal usage, CPU throttling, memory limits, task limits, wall timeout and missing telemetry. These charts always use illustrative data and provide no evidence of enforcement. Actual test outcomes appear in the **Real limit tests** panel.
 
-These scenarios use illustrative data inside the browser. They do not launch workloads, alter limits or establish new test results. Simulation hides the live panels and keeps its timeline separate from real observations. Return to **Live** for overall readings and connection status.
+Opening the page, switching views, changing the selection, polling status and playing an illustration launch no test jobs. Returning to **Live** during a real test leaves it running. The live indicator shows activity, and the overall charts can reflect the test's resource use.
+
+## Real limit tests
+
+These optional checks start **real temporary jobs** inside WSL. Read the plan first, especially the expected memory kill and refused task creation. In **Simulation**, select a **Test case** and choose **Run selected** once, or choose **Run all** for all five cases in this order. A full run uses up to six jobs because the last case uses a pair. You cannot supply a command, target an existing workload or change a limit here.
+
+| Case | Jobs | CPU per job | RAM per job | Tasks per job | Wall limit per job | Expected evidence |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| CPU throttling | 1 | 35% | 96 MiB | 12 | 12 s | A roughly 3.2-second CPU loop raises throttling counters. |
+| Memory limit | 1 | 40% | 64 MiB | 12 | 12 s | Bounded allocations trigger a job-local out-of-memory (OOM) kill. Check kernel evidence as well as the outcome. |
+| Task limit | 1 | 40% | 96 MiB | 8 | 12 s | A parent and seven children fill the budget. Linux refuses the next fork with `EAGAIN`. |
+| Wall timeout | 1 | 40% | 96 MiB | 12 | 5 s | The deadline ends the job, including a descendant that ignores the initial termination signal. |
+| Shared budget and stop/cancel | 2 | 50% | 96 MiB | 12 | 18 s | The pair shares CPU throttling. Stopping one leaves its sibling running. The test then cancels the sibling through its launcher. |
+
+All jobs and their shared slice have **zero swap**. The slice caps the group at **60% of one logical CPU, 256 MiB RAM and 24 tasks**. Each CPU percentage uses one logical CPU as its denominator. Short measurements can exceed the nominal percentage. Wall limits apply to individual jobs. Setup and cleanup also take time.
+
+### Before work starts
+
+The server checks [controlled-job prerequisites](INSTALL_WSL.md#when-controlled-jobs-are-blocked), verifies that the controlled group is unused and requires at least 512 MiB available RAM. Only one test run per Linux user may hold the test lock across dashboards. Missing prerequisites, a busy or unknown group, another test or unresolved prior cleanup can block a run. Wait for existing work to finish. Never stop an unrelated job to make room.
+
+Before releasing test work, the runner checks the manifest, job and parent identities, and kernel limits from outside and inside the job. Available memory is a point-in-time reading. These limits reserve no resources and offer no whole-machine protection. The plan includes neither a GPU workload nor a system-wide pressure test. Shared GPU readings remain device telemetry without hard GPU quotas.
+
+### Results and cancellation
+
+Expand a case to compare expected and observed checks. Read elapsed time, case counts and cleanup separately. An expected OOM kill, fork refusal or timeout can be a passing check. A missing measurement cannot prove success. CPU seconds sum the last available counters from that case's jobs. Peak memory is the largest **single-job** peak. Neither measures the whole machine.
+
+**Stop test** requests cancellation of this server's current run. It targets only that run's test jobs and prevents later cases from starting. It differs from the planned stop and cancellation within the shared case. A failure, inconclusive result or uncertain cleanup also halts the sequence. A finished run can contain failures or cases that never ran.
+
+Wait for the cleanup result. **Pending** means work remains. **Verified** means cleanup checks passed. **Not needed** applies when there were no test jobs to clean up. For **unverified**, preserve the private evidence and follow the [runbook](RUNBOOK.md#real-limit-tests-for-humans-and-ai-operators) before retrying. A stop click, a disconnected browser or a wall deadline alone cannot confirm cleanup.
+
+If a response goes missing, use **Refresh status** on the same server. Check whether it accepted the run before taking any further action. If **Retry same request** appears, it reuses the original request ID and can start the job if the first request never arrived. Use it only if you still intend to run that plan on that server. The [test API](DASHBOARD_API.md#real-limit-tests) tracks requests and results in server memory only. Never assume an interrupted request failed or replay it across restarts. If the test panel reports an older API, check the installed version and the server that printed your current link.
 
 ## Connection and sampling
 

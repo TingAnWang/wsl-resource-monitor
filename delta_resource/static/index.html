@@ -54,7 +54,7 @@
         <span id="sampleTime"></span>
         <button id="freeze" class="action" disabled><svg aria-hidden="true"><use href="#pause"/></svg>Pause view</button>
       </div>
-      <strong id="illustration" hidden>Illustrative data only · No workloads run</strong>
+      <button id="limitActive" class="action" aria-controls="limitPanel" hidden></button>
     </div>
     <div id="notice" class="notice" hidden></div>
     <div id="paused" class="notice" hidden>View paused. Sampling continues. Resume to see the latest readings.</div>
@@ -121,6 +121,41 @@
       </div>
     </section>
 
+    <section id="limitPanel" class="panel" aria-labelledby="limitTitle" hidden>
+      <div class="limitHeading">
+        <h2 id="limitTitle" tabindex="-1"><svg aria-hidden="true"><use href="#flask"/></svg>Real limit tests</h2>
+        <span class="realTag">Temporary WSL jobs</span>
+        <button id="limitRefresh" class="action">Refresh status</button>
+      </div>
+      <p class="limitIntro">These checks launch small, temporary WSL jobs. The memory test expects an out-of-memory kill inside its job. The task test expects Linux to refuse new tasks. No GPU work or system-wide pressure test.</p>
+      <div class="limitActions">
+        <label for="limitCase">Test case</label>
+        <select id="limitCase" aria-describedby="limitBudget"></select>
+        <button id="limitRun" class="action primary" aria-describedby="limitBudget" disabled>Run selected</button>
+        <button id="limitAll" class="action" aria-describedby="limitScope" disabled>Run all</button>
+        <button id="limitStop" class="action" aria-describedby="limitState" disabled>Stop test</button>
+      </div>
+      <p id="limitBudget"></p>
+      <p id="limitScope" class="limitScope">Shared slice · 60% of one CPU · 256 MiB RAM · 24 tasks · zero swap. Preflight needs an empty slice and at least 512 MiB available RAM.</p>
+      <div class="limitReport">
+        <div class="limitHeading">
+          <strong id="limitState" role="status"></strong>
+          <span id="limitCount" role="status"></span>
+          <progress id="limitProgress" value="0" max="5" aria-label="Real tests with an outcome"></progress>
+          <span id="limitElapsed"></span>
+        </div>
+        <p id="limitMessage"></p>
+        <p id="limitSummary"></p>
+        <p id="limitCleanup" role="status"></p>
+        <div id="limitAlert" hidden>
+          <p id="limitIssue" role="status"></p>
+          <button id="limitRetry" class="action" hidden>Retry same request</button>
+        </div>
+      </div>
+      <div id="limitResults"></div>
+      <p class="limitScope">Expand a case to compare expected and observed results. Switching views keeps the test running. Check cleanup after stopping. Restarting the dashboard clears these results.</p>
+    </section>
+
     <div class="workspace">
       <section id="workloads" class="panel">
         <h2>Workloads</h2>
@@ -165,7 +200,8 @@
       </section>
 
       <section id="controls" class="panel" aria-label="Illustrative playback" hidden>
-        <h2>Scenario</h2>
+        <h2>Illustrative scenarios</h2>
+        <strong id="illustration" hidden>Playback uses example data and runs no workloads.</strong>
         <div id="scenarios" role="group" aria-label="Choose a simulation"></div>
         <div class="playback">
           <div class="playActions">
@@ -236,7 +272,7 @@
       </section>
     </div>
     <footer>
-      <span>WSL · Read-only monitor</span>
+      <span>WSL · Live monitoring is read-only</span>
       <span>Up to 180 sampled frames per live view. Gaps and dashes indicate unavailable data.</span>
     </footer>
   </main>

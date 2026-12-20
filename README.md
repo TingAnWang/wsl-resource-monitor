@@ -1,28 +1,28 @@
 # WSL Resource Monitor
 
-Download the [v0.4.0 installation bundle](downloads/v0.4.0/wsl-resource-0.4.0.tar.gz?raw=true),
-its [SHA-256 checksum](downloads/v0.4.0/wsl-resource-0.4.0.tar.gz.sha256?raw=true),
-and the [file manifest](downloads/v0.4.0/wsl-resource-0.4.0.manifest.sha256?raw=true).
+Download the [v0.5.0 installation bundle](downloads/v0.5.0/wsl-resource-0.5.0.tar.gz?raw=true),
+its [SHA-256 checksum](downloads/v0.5.0/wsl-resource-0.5.0.tar.gz.sha256?raw=true),
+and the [file manifest](downloads/v0.5.0/wsl-resource-0.5.0.manifest.sha256?raw=true).
 Start with the [human and AI runbook](docs/RUNBOOK.md).
 The source can also be installed with `python3 install.py`.
-Previous [v0.3.0](downloads/v0.3.0/) and [v0.2.0](downloads/v0.2.0/) downloads remain available for matching-version removal and history migration.
+Previous [v0.4.0](downloads/v0.4.0/), [v0.3.0](downloads/v0.3.0/) and [v0.2.0](downloads/v0.2.0/) downloads remain available for matching-version removal and history migration.
 
-**Verified on the test laptop:** 314 offline tests passed with 14 optional live skips, including 36 frontend checks. Independent review and desktop/mobile browser checks accepted the overall view. See [validation and its limits](docs/VALIDATION.md). These are local results; another physical WSL machine remains untested.
+**Verified on the test laptop:** 345 offline tests passed with 14 optional live skips, including a wrapper running 48 frontend checks. All five real limit tests passed with 89 checks, and a separate Stop test check confirmed cancellation and cleanup. Independent review and desktop/mobile browser checks passed. See [validation and its limits](docs/VALIDATION.md). Other physical WSL machines and browser engines remain untested.
 
 Find out which Linux processes are using CPU, memory and storage I/O in WSL 2. Open a local dashboard or compare samples in a terminal. You can also run new commands with verified resource limits and inspect their recorded outcomes.
 
-**Version 0.4.0** adds [Overall WSL usage](docs/DASHBOARD.md#overall-wsl-usage) alongside your selected workload. See CPU across all logical CPUs, RAM used (total minus available) and swap used (total minus free). These charts use existing Linux host samples, even when no jobs are running or a filter hides every row. Pause, inspect a sample and resume across the overall, shared GPU and workload charts together. GPU readings still describe the shared device.
+**Version 0.5.0** adds [Real limit tests](docs/DASHBOARD.md#real-limit-tests) to **Simulation**. You can check CPU throttling, memory, tasks, timeouts and a shared budget using small temporary Linux jobs. Monitoring remains read-only. Opening the dashboard, switching tabs and playing the illustrative charts start no jobs.
 
-For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.4.0. Keep your record directory settings.
+For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.5.0. Keep your record directory settings.
 
 ## Install offline
 
 Use Python 3.12 or newer in your WSL distribution. Copy the archive and checksum to a fresh directory on the Linux filesystem. Run the following commands there as your normal user, stopping if a check fails.
 
 ```sh
-sha256sum -c wsl-resource-0.4.0.tar.gz.sha256
-tar -xzf wsl-resource-0.4.0.tar.gz
-cd wsl-resource-0.4.0
+sha256sum -c wsl-resource-0.5.0.tar.gz.sha256
+tar -xzf wsl-resource-0.5.0.tar.gz
+cd wsl-resource-0.5.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
@@ -40,7 +40,9 @@ The tested baseline is Ubuntu 24.04 on WSL 2 with Python 3.12 and systemd 255. `
 "$HOME/.local/bin/wsl-resource" dashboard
 ```
 
-Open the complete loopback link printed by the server. Keep it private because it contains a per-launch token. If the port is busy, use `dashboard --port 0`. Stop the server with Ctrl-C in its terminal. Closing the browser leaves the server running. No startup service is installed.
+Open the complete loopback link printed by the server. Keep it private because the per-launch token permits viewing local measurements and requesting real limit tests. If the port is busy, use `dashboard --port 0`. Closing the browser leaves the server and any test running. No startup service is installed.
+
+Compare [Overall WSL usage](docs/DASHBOARD.md#overall-wsl-usage) with a selected workload. CPU covers all logical CPUs, RAM used is total minus available, and swap used is total minus free. The overall, shared GPU and workload charts pause, inspect and resume together. Overall charts remain available with no jobs or matching rows.
 
 The default process view covers your Linux user. In the dashboard, filter by name or PID and sort by CPU, RSS or read/write rate. For a shorter terminal view, try `processes monitor --sort memory --limit 10` or add `--agents-only` for recognized candidates. Rate columns need two samples of the same process. Missing measurements appear as gaps. Check the coverage indicator before concluding that a process is absent. `--scope all-readable` explicitly broadens the CLI view to other readable processes. Use `--process-scope all-readable` on the dashboard.
 
@@ -53,6 +55,12 @@ Candidate agent labels are hints from exact-name matching. They cannot establish
 ```
 
 Rules using `argv_basename` opt into bounded command-line reads for your own processes. The output omits argument contents. See [process discovery](docs/PROCESSES.md) for rule syntax, privacy and sampling limits, and the [dashboard guide](docs/DASHBOARD.md) for charts and simulations.
+
+## Check resource limits in Simulation
+
+For an illustration, choose a scenario and use playback. To check this machine, use **Simulation → Real limit tests**. **Run selected** requests one case. **Run all** requests five cases in order, up to six jobs. These actions require authentication and start a preflight. A busy or unverifiable controlled group blocks the test. The fixed plans require at least 512 MiB available RAM and use zero swap. The memory case deliberately triggers a job-local out-of-memory kill. The task case expects a refused fork.
+
+Read the [fixed budgets and expected results](docs/DASHBOARD.md#real-limit-tests) before starting. **Stop test** requests cancellation of this server's test jobs only. Wait for cleanup confirmation. If cleanup is unverified, preserve the evidence and inspect the problem before any retry. Ctrl-C in the server terminal shuts down the dashboard and requests cancellation of its active test. No test targets existing workloads, tests GPU quotas or protects the whole machine.
 
 ## Run a bounded job
 
@@ -69,6 +77,8 @@ Use `run --help` for CPU, memory, swap, task and wall-time settings. Only a veri
 
 ## History and removal
 
-The browser keeps up to 180 live samples in memory. Process discovery does not record history automatically. Controlled jobs save records, and `sessions monitor --record` explicitly saves Orca observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. A sole legacy `delta-resource` store is reused in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
+The browser keeps up to 180 live samples in memory. Process discovery does not record history automatically. Dashboard test results last only for that server's lifetime. Test jobs use temporary private storage. See the [runbook](docs/RUNBOOK.md#real-limit-tests-for-humans-and-ai-operators) if cleanup is unverified.
 
-After your jobs finish and you stop the dashboard, run `python3 install.py --uninstall` from the extracted 0.4.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.
+Jobs started with `wsl-resource run` save records, and `sessions monitor --record` explicitly saves Orca observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. A sole legacy `delta-resource` store is reused in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
+
+After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.5.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.
