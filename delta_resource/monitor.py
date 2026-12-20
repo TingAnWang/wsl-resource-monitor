@@ -1,0 +1,604 @@
+"""Read-only Linux cgroup v2 and WSL-visible host observations."""
+
+import csv
+import errno
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from contextlib import ExitStack
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID
+
+
+_CGROUP_ROOT = Path("/sys/fs/cgroup")
+_PROC = Path("/proc")
+_MIB = 1024**2
+_MAX_UINT = 2**64 - 1
+_USAGE_FILES = {
+    "memory_current_bytes": "memory.current",
+    "memory_peak_bytes": "memory.peak",
+    "swap_current_bytes": "memory.swap.current",
+    "tasks_current": "pids.current",
+}
+_LIMIT_FILES = {
+    "cpu_percent": "cpu.max",
+    "memory_max_bytes": "memory.max",
+    "memory_swap_max_bytes": "memory.swap.max",
+    "tasks_max": "pids.max",
+}
+
+
+def _timestamp() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _uint(text: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,20}", text):
+        raise ValueError("invalid unsigned counter")
+    value = int(text)
+    if value > _MAX_UINT:
+        raise ValueError("counter out of range")
+    return value
+
+
+def _observe(reasons, key, read, *args):
+    """Keep unsupported values distinct from observations of zero."""
+    try:
+        return read(*args)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("symlink in cgroup path") from exc
+        reasons[key] = exc.strerror or "read failed"
+    except ValueError:
+        reasons[key] = "invalid or missing reading"
+    return None
+
+
+def _parts(path: str) -> list[str]:
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError("invalid cgroup path")
+    if path.startswith(str(_CGROUP_ROOT) + "/"):
+        path = path[len(str(_CGROUP_ROOT)) + 1:]
+    elif path.startswith("/"):
+        # systemd ControlGroup values are rooted in the hierarchy, e.g. /user.slice/...
+        path = path[1:]
+        if not path.split("/", 1)[0].endswith((".slice", ".scope", ".service")):
+            raise ValueError("expected a systemd ControlGroup or path under the cgroup root")
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("invalid cgroup path component")
+    return parts
+
+
+def _open_groups(stack: ExitStack, parts: list[str]) -> list[int]:
+    # Pin every component. A rename after validation cannot redirect a later read.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(_CGROUP_ROOT, flags)
+    stack.callback(os.close, parent)
+    groups = []
+    for part in parts:
+        parent = os.open(part, flags, dir_fd=parent)
+        stack.callback(os.close, parent)
+        groups.append(parent)
+    return groups
+
+
+def _file(group: int, name: str) -> str:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=group)
+    try:
+        data = os.read(fd, 65537)
+    finally:
+        os.close(fd)
+    if not data or len(data) > 65536:
+        raise ValueError("invalid cgroup file size")
+    return data.decode("ascii").strip()
+
+
+def _counters(group: int, name: str) -> dict:
+    result = {}
+    for row in _file(group, name).splitlines():
+        key, value = row.split()
+        if key in result or not re.fullmatch(r"[a-z_][a-z_0-9]*", key):
+            raise ValueError("invalid counter key")
+        result[key] = _uint(value)
+    if not result:
+        raise ValueError("empty counter table")
+    return result
+
+
+def _counter(group: int, name: str) -> int:
+    return _uint(_file(group, name))
+
+
+def _limit(group: int, name: str):
+    text = _file(group, name)
+    if name != "cpu.max":
+        return "max" if text == "max" else _uint(text)
+    quota, period = text.split()
+    period_us = _uint(period)
+    quota_us = None if quota == "max" else _uint(quota)
+    if not period_us or quota_us == 0:
+        raise ValueError("invalid CPU bandwidth")
+    return "max" if quota_us is None else 100 * quota_us / period_us
+
+
+def _limits(groups, reasons):
+    """Tightest configured upper bounds. Ancestor limits are shared with peers."""
+    local, effective = {}, {}
+    for key, filename in _LIMIT_FILES.items():
+        values = []
+        for group in groups:
+            scope = "local_limits" if group == groups[-1] else "ancestor_limits"
+            values.append(_observe(reasons, f"{scope}.{key}", _limit, group, filename))
+        local[key] = values[-1]
+        if None in values:
+            effective[key] = None
+            reasons[f"effective_limits.{key}"] = f"incomplete {filename} hierarchy"
+        else:
+            effective[key] = min((v for v in values if v != "max"), default="max")
+    return local, effective
+
+
+def _cpu_percent(current, previous):
+    why = current["reasons"]
+    key = "cpu_percent_one_core"
+    if not isinstance(previous, dict) or previous.get("available") is not True:
+        why[key] = "no previous available sample"
+    elif not current["boot_id"] or any(
+        previous.get(k) != current[k] for k in ("boot_id", "cgroup_path", "cgroup_id")
+    ):
+        why[key] = "different or unknown cgroup identity"
+    else:
+        usage, before = current["cpu_usage_usec"], previous.get("cpu_usage_usec")
+        start = previous.get("monotonic_ns")
+        if any(type(n) is not int or not 0 <= n <= _MAX_UINT for n in (usage, before, start)):
+            why[key] = "invalid CPU baseline or counter"
+        elif usage < before:
+            why[key] = "CPU counter reset"
+        elif current["monotonic_ns"] <= start:
+            why[key] = "non-positive sampling interval"
+        else:
+            return (usage - before) * 100_000 / (current["monotonic_ns"] - start)
+    return None
+
+
+def _boot_id() -> str:
+    return str(UUID((_PROC / "sys/kernel/random/boot_id").read_text().strip()))
+
+
+def sample_job(cgroup_path: str, previous: dict | None = None, *, include_gpu: bool = False) -> dict:
+    """Read one live job. Pass its prior snapshot for an interval CPU percentage."""
+    parts = _parts(cgroup_path)
+    reasons = {}
+    sample = {
+        "timestamp_utc": _timestamp(),
+        "available": False,
+        "cgroup_path": "/" + "/".join(parts),
+        "boot_id": _observe(reasons, "boot_id", _boot_id),
+        # The receipt writer consumes "reasons" and the event report reads "unavailable".
+        "reasons": reasons,
+        "unavailable": reasons,
+    }
+    try:
+        with ExitStack() as stack:
+            groups = _open_groups(stack, parts)
+            group = groups[-1]
+            info = os.fstat(group)
+            sample["cgroup_id"] = f"{info.st_dev}:{info.st_ino}"
+            sample["cpu_stat"] = _observe(reasons, "cpu_stat", _counters, group, "cpu.stat")
+            sample["monotonic_ns"] = time.monotonic_ns()
+            sample["memory_events"] = _observe(reasons, "memory_events", _counters, group, "memory.events")
+            for key, expected in (
+                ("cpu_stat", ("usage_usec", "nr_periods", "nr_throttled", "throttled_usec")),
+                ("memory_events", ("oom", "oom_kill", "oom_group_kill")),
+            ):
+                table = sample[key]
+                if table is not None:
+                    for counter in expected:
+                        if counter not in table:
+                            table[counter] = None
+                            reasons[f"{key}.{counter}"] = "counter absent"
+            sample["cpu_usage_usec"] = (sample["cpu_stat"] or {}).get("usage_usec")
+            if sample["cpu_usage_usec"] is None:
+                reasons["cpu_usage_usec"] = "cpu.stat usage_usec unavailable"
+            sample["cpu_percent_one_core"] = _cpu_percent(sample, previous)
+            for key, filename in _USAGE_FILES.items():
+                sample[key] = _observe(reasons, key, _counter, group, filename)
+            sample["local_limits"], sample["effective_limits"] = _limits(groups, reasons)
+            if not os.fstat(group).st_nlink:
+                raise FileNotFoundError(errno.ENOENT, "cgroup removed during sampling")
+            sample["available"] = True
+    except OSError as exc:
+        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise ValueError("non-directory or symlink in cgroup path") from exc
+        sample["monotonic_ns"] = time.monotonic_ns()
+        reasons["available"] = exc.strerror or "cgroup inaccessible"
+        for key in (*_USAGE_FILES, "cgroup_id", "cpu_stat", "memory_events", "cpu_usage_usec",
+                    "cpu_percent_one_core", "local_limits", "effective_limits"):
+            sample[key] = None
+    if include_gpu:
+        sample["gpu"] = _gpu(job=True)
+    return sample
+
+
+_GPU_TIMEOUT = 1.0
+_GPU_LOCK = threading.Lock()
+_GPU_PENDING = None  # At most one probe child, retained until exit is confirmed.
+_DEVICE_QUERY = "--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu"
+_HOST_DEVICE_QUERY = _DEVICE_QUERY + ",utilization.memory,temperature.gpu,power.draw,power.limit"
+_DEVICE_FIELDS = ("index", "gpu_uuid", "name", "memory_total_bytes", "memory_used_bytes", "utilization_percent")
+_EXTRA_FIELDS = ("memory_utilization_percent", "temperature_celsius", "power_draw_watts", "power_limit_watts")
+_POWER_FIELDS = ("power_draw_watts", "power_limit_watts")
+_PROCESS_QUERY = "--query-compute-apps=gpu_uuid,pid,used_gpu_memory"
+
+
+def _gpu_uuid(value):
+    """Accept only canonical driver UUID syntax, normalizing hexadecimal case."""
+    if not isinstance(value, str) or not re.fullmatch(
+            r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+        return None
+    identifier = UUID(value[4:])
+    return "GPU-" + str(identifier) if identifier.int else None
+
+
+def _gpu_reading(field, value):
+    """Validate scalar sensor values both at CSV ingestion and API projection."""
+    if field in _POWER_FIELDS:
+        # NVML reports unsigned milliwatts. nvidia-smi prints decimal watts.
+        return value if type(value) in (int, float) and 0 <= value <= (2**32 - 1) / 1000 else None
+    maximum = 255 if field == "temperature_celsius" else 100
+    return value if type(value) is int and 0 <= value <= maximum else None
+
+
+def _gpu_value(field, text):
+    text = text.strip()
+    if field == "name":
+        if not text.isprintable() or len(text) > 256:
+            raise ValueError("invalid device name")
+        return text
+    if field == "gpu_uuid":
+        identifier = _gpu_uuid(text)
+        if identifier is None:
+            raise ValueError("invalid device identifier")
+        return identifier
+    if field in _POWER_FIELDS:
+        if not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,9})?", text):
+            raise ValueError("invalid GPU power")
+        value = float(text)
+    else:
+        value = _uint(text)
+    if field in _EXTRA_FIELDS or field == "utilization_percent":
+        if _gpu_reading(field, value) is None:
+            raise ValueError("invalid GPU sensor reading")
+    if field == "pid" and not 0 < value < 2**31:
+        raise ValueError("invalid driver PID")
+    if field.endswith("_bytes"):
+        if (field == "memory_total_bytes" and value == 0) or value > _MAX_UINT // _MIB:
+            raise ValueError("invalid GPU memory")
+        return value * _MIB
+    return value
+
+
+def _gpu_rows(output: bytes, fields: tuple[str, ...]) -> list[dict]:
+    rows = []
+    for row in csv.reader(output.decode("utf-8").splitlines(), skipinitialspace=True, strict=True):
+        if not row:
+            continue
+        reasons = {}
+        values = {}
+        if len(row) != len(fields):
+            # Preserve a complete legacy prefix, but never guess the alignment
+            # of a short optional suffix.
+            if fields != _DEVICE_FIELDS + _EXTRA_FIELDS or not len(_DEVICE_FIELDS) <= len(row) < len(fields):
+                raise ValueError("invalid GPU row")
+            row = row[:len(_DEVICE_FIELDS)]
+            for key in _EXTRA_FIELDS:
+                values[key] = None
+                reasons[key] = "optional GPU columns missing"
+        for key, raw in zip(fields, row):
+            if raw.strip().strip("[]").casefold() in ("", "n/a", "unknown", "not supported", "not available"):
+                values[key] = None
+                reasons[key] = "unsupported GPU field"
+            else:
+                values[key] = _observe(reasons, key, _gpu_value, key, raw)
+        total, used = values.get("memory_total_bytes"), values["memory_used_bytes"]
+        if total is not None and used is not None and used > total:
+            values["memory_used_bytes"] = None
+            reasons["memory_used_bytes"] = "exceeds reported device total"
+        rows.append({**values, "reasons": reasons})
+    return rows
+
+
+class _PendingProbe:
+    """Only the caller holding _GPU_LOCK installs or retires this child."""
+
+    def __init__(self, process):
+        self.process = process
+        self.thread = None
+        self.exited = False
+        self.close_pending = True
+
+    def _close_pipe(self):
+        try:
+            self.process.stdout.close()
+            self.close_pending = False
+        except Exception:
+            pass  # Retry on the next observation even if the child has exited.
+
+    def _reap(self, timeout):
+        try:
+            self.exited = self.process.wait(timeout=timeout) is not None
+        except Exception:
+            pass  # Timeout or wait failure leaves ownership with the sampler.
+
+    def stop(self):
+        # Only the probe child we launched. A failed cleanup step must neither
+        # skip the others nor replace the original timeout or KeyboardInterrupt.
+        try:
+            self.process.kill()
+        except Exception:
+            pass
+        self._close_pipe()
+        try:
+            thread = threading.Thread(target=self._reap, args=(_GPU_TIMEOUT,), daemon=True)
+            thread.start()
+            self.thread = thread
+        except Exception:
+            self._reap(0)  # No worker available. Never wait past the caller's budget.
+
+    def finished(self, deadline):
+        if self.close_pending:
+            self._close_pipe()
+        if self.thread is not None and self.thread.is_alive():
+            self.thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if self.thread.is_alive():
+                return False
+        if not self.exited:
+            try:
+                self.exited = self.process.poll() is not None
+            except Exception:
+                self._reap(0)
+        return self.exited
+
+
+def _query(executable: str, query: str, *, deadline=None) -> bytes:
+    # On WSL even a killed nvidia-smi can take seconds to return from the driver.
+    # A later poll can use part of its own deadline to wait for cleanup. This
+    # lets it read the newly awake device without piling up blocked children.
+    global _GPU_PENDING
+    now = time.monotonic()
+    if deadline is None:
+        deadline = now + _GPU_TIMEOUT
+    if now >= deadline:
+        raise subprocess.TimeoutExpired(query, _GPU_TIMEOUT)
+    if not _GPU_LOCK.acquire(timeout=deadline - now):
+        raise BlockingIOError(errno.EBUSY, "another GPU probe is pending")
+    try:
+        if _GPU_PENDING is not None:
+            if not _GPU_PENDING.finished(deadline):
+                raise BlockingIOError(errno.EBUSY, "another GPU probe is pending")
+            _GPU_PENDING = None
+        if time.monotonic() >= deadline:
+            raise BlockingIOError(errno.EBUSY, "GPU probe budget exhausted")
+        process = subprocess.Popen(
+            [executable, query, "--format=csv,noheader,nounits"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={"LC_ALL": "C"},
+        )
+        try:
+            output, _ = process.communicate(timeout=max(0.0, deadline - time.monotonic()))
+        except BaseException:
+            _GPU_PENDING = _PendingProbe(process)
+            _GPU_PENDING.stop()
+            raise
+    finally:
+        _GPU_LOCK.release()
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, query)
+    return output
+
+
+def _host_devices(executable):
+    # Some older drivers reject the entire query for an unrecognized option.
+    # A single compatibility retry shares the original deadline. Do not retry
+    # timeouts, and never correlate two independent rows by index or driver PID.
+    deadline = time.monotonic() + _GPU_TIMEOUT
+    try:
+        output = _query(executable, _HOST_DEVICE_QUERY, deadline=deadline)
+    except subprocess.CalledProcessError:
+        output = _query(executable, _DEVICE_QUERY, deadline=deadline)
+        rows = _gpu_rows(output, _DEVICE_FIELDS)
+        for row in rows:
+            for field in _EXTRA_FIELDS:
+                row[field] = None
+                row["reasons"][field] = "extended GPU query failed"
+        return rows
+    return _gpu_rows(output, _DEVICE_FIELDS + _EXTRA_FIELDS)
+
+
+def _gpu(*, job=False):
+    # The Windows driver's PID namespace cannot be assumed to match Linux /proc.
+    reasons = {}
+    gpu = {"scope": "driver", "devices": None, "reasons": reasons}
+    queries = [("devices", _DEVICE_QUERY, _DEVICE_FIELDS)]
+    if job:
+        gpu["job_memory_used_bytes"] = None
+        reasons["job_memory_used_bytes"] = "driver observations cannot establish job ownership"
+    else:
+        queries.append(("processes", _PROCESS_QUERY, ("gpu_uuid", "pid", "memory_used_bytes")))
+    executable = shutil.which("nvidia-smi", path="/usr/lib/wsl/lib:/usr/bin:/usr/local/bin")
+    skipped = None
+    for key, query, fields in queries:
+        gpu[key] = None
+        if not executable:
+            reasons[key] = "nvidia-smi unavailable"
+            continue
+        if skipped:
+            reasons[key] = skipped
+            continue
+        try:
+            if key == "devices" and not job:
+                rows = _host_devices(executable)
+            else:
+                rows = _gpu_rows(_query(executable, query), fields)
+            if rows:
+                gpu[key] = rows
+            else:
+                reasons[key] = "no rows reported"
+        except subprocess.TimeoutExpired:
+            skipped = "skipped after device query timeout"
+            reasons[key] = "nvidia-smi timed out"
+        except subprocess.CalledProcessError as exc:
+            reasons[key] = f"nvidia-smi exited {exc.returncode}"
+        except BlockingIOError:
+            skipped = reasons[key] = "GPU probe busy"
+        except OSError:
+            reasons[key] = "cannot run nvidia-smi"
+        except (csv.Error, ValueError):
+            reasons[key] = "invalid nvidia-smi output"
+    return gpu
+
+
+def _host_ticks():
+    with (_PROC / "stat").open(encoding="ascii") as stat:
+        parts = stat.readline().split()
+    if len(parts) < 9 or parts[0] != "cpu":
+        raise ValueError("missing aggregate CPU row")
+    # user, nice, system, idle, iowait, irq, softirq, steal. Guest time overlaps.
+    return tuple(map(_uint, parts[1:9]))
+
+
+def _host_cpu_percent(before):
+    delta = [b - a for a, b in zip(before, _host_ticks())]
+    if min(delta) < 0 or not sum(delta):
+        raise ValueError("unusable host CPU interval")
+    return 100 * (sum(delta) - delta[3] - delta[4] - delta[7]) / sum(delta)
+
+
+def _memory_kib(meminfo, name):
+    match = re.search(rf"^{name}:[ \t]+([0-9]+)[ \t]+kB$", meminfo, re.MULTILINE)
+    if not match:
+        raise ValueError("missing meminfo value")
+    return _uint(match[1]) * 1024
+
+
+def _host_tasks():
+    fields = (_PROC / "loadavg").read_text().split()
+    if len(fields) < 4 or not re.fullmatch("[0-9]+/[0-9]+", fields[3]):
+        raise ValueError("missing task count")
+    return _uint(fields[3].split("/")[1])
+
+
+def probe_host() -> dict:
+    """Observe the Linux host visible to this process and the shared GPU driver."""
+    reasons = {}
+    before = _observe(reasons, "cpu_percent_all_cores", _host_ticks)
+    start = time.monotonic_ns()
+    kernel = os.uname().release
+    host = {
+        "timestamp_utc": _timestamp(),
+        "monotonic_ns": start,
+        "kernel": kernel,
+        "boot_id": _observe(reasons, "boot_id", _boot_id),
+        "wsl": "microsoft" in kernel.lower() or "wsl" in kernel.lower(),
+        "logical_cpus": os.cpu_count(),
+        "tasks_current": _observe(reasons, "tasks_current", _host_tasks),
+        "reasons": reasons,
+    }
+    if host["logical_cpus"] is None:
+        reasons["logical_cpus"] = "unknown CPU count"
+    comm = _observe(reasons, "systemd_pid1", (_PROC / "1/comm").read_text)
+    host["systemd_pid1"] = comm.strip() == "systemd" if comm is not None else None
+    controllers = _observe(reasons, "controllers", (_CGROUP_ROOT / "cgroup.controllers").read_text)
+    host["controllers"] = controllers.split() if controllers is not None else None
+    host["cgroup_v2"] = controllers is not None
+    meminfo = _observe(reasons, "meminfo", (_PROC / "meminfo").read_text) or ""
+    for key, name in (("memory_total_bytes", "MemTotal"), ("memory_available_bytes", "MemAvailable"),
+                      ("swap_total_bytes", "SwapTotal"), ("swap_free_bytes", "SwapFree")):
+        host[key] = _observe(reasons, key, _memory_kib, meminfo, name)
+    host["gpu"] = _gpu()
+    host["cpu_percent_all_cores"] = None
+    if before is not None:
+        # Reuse the time spent reading the other probes, with a minimum tick window.
+        remaining = 0.05 - (time.monotonic_ns() - start) / 1e9
+        if remaining > 0:
+            time.sleep(remaining)
+        host["cpu_percent_all_cores"] = _observe(reasons, "cpu_percent_all_cores", _host_cpu_percent, before)
+    host["cpu_interval_ns"] = time.monotonic_ns() - start
+    return host
+
+
+def _label(value, limit=28):
+    if not isinstance(value, str) or not value:
+        return "?"
+    safe = "".join(ch if ch.isprintable() else "?" for ch in value[:limit])
+    return safe if len(value) <= limit else safe[:-1] + "~"
+
+
+def _number(value, divisor=1, digits=0):
+    if type(value) not in (int, float) or not 0 <= value <= _MAX_UINT:
+        return "?"
+    return f"{value / divisor:.{digits}f}"
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def render_status(jobs: list[dict], host: dict | None = None) -> str:
+    """Render a supplied snapshot without refreshing it or inferring job liveness."""
+    lines = []
+    if host:
+        scope = "WSL" if host.get("wsl") else "Linux"
+        cpu = _number(host.get("cpu_percent_all_cores"), digits=1)
+        avail = _number(host.get("memory_available_bytes"), _MIB)
+        total = _number(host.get("memory_total_bytes"), _MIB)
+        lines.append(f"{scope}   CPU {cpu}% of all cores   RAM available {avail}/{total} MiB")
+        gpu = _mapping(host.get("gpu"))
+        devices = gpu.get("devices")
+        if not isinstance(devices, list) or not devices:
+            reason = _mapping(gpu.get("reasons")).get("devices")
+            suffix = f" ({_label(reason, 60)})" if reason else ""
+            lines.append(f"GPU (shared)   unknown{suffix}")
+            devices = []
+        for row in devices:
+            device = _mapping(row)
+            used = _number(device.get("memory_used_bytes"), _MIB)
+            total = _number(device.get("memory_total_bytes"), _MIB)
+            utilization = _number(device.get("utilization_percent"))
+            lines.append(f"GPU (shared)   {_label(device.get('name'), 48)}   "
+                         f"{utilization}%   VRAM {used}/{total} MiB")
+    if not jobs:
+        return "\n".join([*lines, "No jobs."])
+
+    rows = [("JOB ID", "NAME", "STATE", "CPU%/1", "RAM MiB", "PEAK", "SWAP", "TASKS", "OOM KILLS", "THROTTLES")]
+    for job in jobs:
+        sample = _mapping(job.get("sample"))
+        receipt = _mapping(job.get("receipt"))
+        state = receipt.get("outcome") or job.get("status") or job.get("lifecycle")
+        if job.get("record_consistent") is False:
+            # Retain contradictory evidence for inspection without presenting it as verified.
+            state = "inconsistent"
+            sample = {}
+        elif sample.get("available") is False:
+            sample = {}
+            if not receipt and state in (None, "unit_started", "running"):
+                state = "unavailable"
+        rows.append((
+            _label(job.get("job_id"), 128), _label(job.get("name")), _label(state),
+            _number(sample.get("cpu_percent_one_core"), digits=1),
+            *(_number(sample.get(key), _MIB, 1) for key in
+              ("memory_current_bytes", "memory_peak_bytes", "swap_current_bytes")),
+            _number(sample.get("tasks_current")),
+            _number(_mapping(sample.get("memory_events")).get("oom_kill")),
+            _number(_mapping(sample.get("cpu_stat")).get("nr_throttled")),
+        ))
+    widths = [max(map(len, column)) for column in zip(*rows)]
+    for row in rows:
+        lines.append("  ".join(v.ljust(w) if i < 3 else v.rjust(w)
+                               for i, (v, w) in enumerate(zip(row, widths))))
+    return "\n".join(lines)

@@ -1,0 +1,82 @@
+# Install Delta Resource on your WSL machine
+
+Use your own Linux account in the distribution that runs your work. All code, records and dashboard access stay local to that installation and account. You do not need an existing dashboard, Orca account or NVIDIA GPU.
+
+The tested baseline is **Ubuntu 24.04 on WSL 2**, with Python 3.12 and systemd 255. Missing capabilities were also tested with simulated inputs. Other distributions and a second physical machine have not been verified. The installer requires Linux and Python **3.12 or newer**. Controlled jobs have additional requirements below.
+
+## Install offline
+
+1. In Windows PowerShell, use `wsl.exe --list --verbose` to check that your distribution shows version **2**. This is separate from the WSL software release shown by `wsl.exe --version`. See [Microsoft's WSL commands](https://learn.microsoft.com/en-us/windows/wsl/basic-commands).
+2. In that distribution, run `python3 --version`. If needed, obtain a suitable Linux Python through your distribution or administrator first. Keep the interpreter used for installation available. You can use its full path instead of `python3`.
+3. Copy the archive and its matching checksum from a trusted source to a fresh directory under your Linux home. Use the [WSL Linux filesystem](https://learn.microsoft.com/en-us/windows/wsl/filesystems), including for installation and records. A checksum detects changed bytes. It cannot authenticate the sender.
+4. In that directory, run these commands as your normal user. Stop if any check fails.
+
+```sh
+sha256sum -c delta-resource-0.2.0.tar.gz.sha256
+tar -xzf delta-resource-0.2.0.tar.gz
+cd delta-resource-0.2.0
+sha256sum -c MANIFEST.sha256
+python3 install.py
+"$HOME/.local/bin/delta-resource" --version
+"$HOME/.local/bin/delta-resource" doctor
+```
+
+The installer places a launcher under `~/.local/bin` and versioned program files under `~/.local/lib`. It needs no sudo, pip, Node, network access or shell profile changes. It leaves system Python packages alone, following the isolation advice in the [Python Packaging User Guide](https://packaging.python.org/en/latest/guides/installing-stand-alone-command-line-tools/). Keep the extracted release for its documentation and uninstaller.
+
+If the default location has an unrelated command, symlinks or unsafe permissions, leave it intact. Choose a fresh absolute Linux prefix you own. Spaces are supported. Avoid control characters, double quotes, percent signs, dollar signs and backslashes in the installation and interpreter paths.
+
+```sh
+python3 install.py --prefix "$HOME/Delta Tools"
+"$HOME/Delta Tools/bin/delta-resource" doctor
+```
+
+For a custom prefix, use the executable path printed by the installer throughout this guide.
+
+## Read the preflight
+
+`doctor` reads the local setup. It does not start a service, open a listening port, run a test job, query agent lists or change system settings. **Exit 0** means the controlled-job preflight passed. **Exit 1** means a control prerequisite failed. Check the feature lines independently. Use `doctor --json` for `capabilities`, per-feature `next_steps`, manager properties, controller names and missing GPU sensor reasons. Keep diagnostics private as they may include host, device and process identifiers.
+
+| Feature | What the result tells you |
+| --- | --- |
+| Dashboard | Checks the static files, state access and a CPU/RAM sample. A partial sample can still provide useful readings. The WSL marker is a kernel-name hint. Check the actual WSL generation in PowerShell. |
+| Controlled jobs | Checks the local user manager, cgroup hierarchy, helper paths and runtime prerequisites. Every actual launch still verifies the service and kernel limits before releasing the command. |
+| Orca | `cli_found` means an eligible executable was found. Only `sessions status` or active observation can check connectivity and map sessions. |
+| NVIDIA | Uses shared device readings from the bounded host probe. Missing sensors appear as gaps. The status describes device telemetry, independently of the driver process list. |
+
+To use the dashboard even when controlled jobs are blocked, run this in a WSL terminal.
+
+```sh
+"$HOME/.local/bin/delta-resource" dashboard
+```
+
+Open the complete loopback link printed in **your** terminal. Keep its access token private. If the port is busy, use `dashboard --port 0` for a free port. Ctrl-C in the server terminal stops that dashboard. It leaves running agents and jobs alone. See the [dashboard guide](DASHBOARD.md).
+
+## When controlled jobs are blocked
+
+First check the current Linux login and the running user manager.
+
+```sh
+cat /proc/1/comm
+systemctl --user --no-pager show -p Version -p ControlGroup
+ls -ld "/run/user/$(id -u)"
+```
+
+- **Boot and version.** Controlled jobs target systemd 255 or newer with systemd as PID 1. The Linux distribution needs executable `systemctl`, `systemd-run` and `busctl` under `/usr/bin`. An older systemd may require a newer distribution. Enabling systemd alone does not upgrade it.
+- **User manager.** Use a normal login as the intended user. The expected group is `/user.slice/user-UID.slice/user@UID.service` with your numeric UID in both places. The runtime directory `/run/user/UID` must belong to that user, be writable and searchable, and deny all group and other access. If it is missing or the bus is unreachable, check login setup with the administrator. Avoid substituting another user's bus or a shared runtime directory.
+- **Controllers.** The manager's cgroup v2 directory must list `cpu`, `memory` and `pids` in `cgroup.controllers` and expose `memory.swap.max` even for a zero swap limit. If a check fails, ask the administrator about kernel support and delegation to the user manager. See the [kernel cgroup v2 reference](https://docs.kernel.org/admin-guide/cgroup-v2.html). A global controller list alone cannot confirm delegation.
+- **Paths and records.** A missing state directory is normal on first use. The default is `$XDG_STATE_HOME/delta-resource` or `~/.local/state/delta-resource`. Select a new private Linux path with `export DELTA_RESOURCE_STATE_DIR="$HOME/.local/state/delta-private"` if necessary. Use the same setting in each participating shell. Existing state directories must be owner-only, with no symlinks in the path. Changing this variable changes the visible history and leaves old files in place. If the helper check fails, reinstall the complete release with supported paths.
+
+### Manual boot changes are optional and disruptive
+
+If PID 1 is already systemd, skip this step. For WSL 2, [Microsoft's systemd setup guide](https://learn.microsoft.com/en-us/windows/wsl/systemd) specifies WSL software version 0.67.6 or later and distribution-specific package prerequisites. Ask the machine owner or administrator before making changes. Enabling systemd changes how this distribution starts services. With approval, preserve existing `/etc/wsl.conf` settings and set `systemd=true` in its single `[boot]` section.
+
+**Save work and coordinate downtime across every running distribution first.** Microsoft's PowerShell restart procedure uses `wsl.exe --shutdown`, which [immediately stops all WSL distributions and the WSL 2 VM](https://learn.microsoft.com/en-us/windows/wsl/basic-commands#shutdown), including active jobs and dashboards. Reopen the distribution and rerun `doctor` after the planned restart. Neither installation nor diagnostics performs these steps.
+
+## Optional sources
+
+- **Orca IDE.** Wrapped jobs and declared session labels work independently of Orca. To inspect existing local sessions, point `ORCA_CLI_COMMAND` at the trusted Orca IDE executable or supply its full path with `sessions status --orca-cli PATH` or `dashboard --orca-cli PATH`. The default candidate is `~/.orca/cli/bin/orca`. Avoid the bare name `orca` and the unrelated `/usr/bin/orca` screen reader. See [session observation](SESSIONS.md).
+- **NVIDIA.** The monitor searches for `nvidia-smi` under `/usr/lib/wsl/lib`, `/usr/bin` and `/usr/local/bin`. If unavailable, CPU and memory monitoring can continue. WSL exposes a limited set of NVIDIA features through the Windows driver. Follow [NVIDIA's WSL guidance](https://docs.nvidia.com/cuda/wsl-user-guide/index.html) and avoid installing a Linux display driver in WSL. Device readings cannot establish per-agent ownership or enforce GPU/VRAM quotas.
+
+## Remove the program
+
+Wait for your controlled jobs to finish and stop your dashboard before replacing or removing its files. From the extracted release run `python3 install.py --uninstall`. For a custom prefix use the same prefix again, for example `python3 install.py --prefix "$HOME/Delta Tools" --uninstall`. Removal preserves records and unrelated files. It does not change WSL configuration.

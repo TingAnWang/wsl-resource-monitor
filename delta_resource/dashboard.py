@@ -1,0 +1,680 @@
+"""Local read-only dashboard. Only the sampling thread sees native records."""
+
+from collections import Counter, deque
+from datetime import UTC, datetime
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
+import io
+import json
+import re
+import secrets
+import threading
+import time
+
+from . import backend, cli, monitor, records, session_identity, session_monitor, session_records
+
+SCHEMA = "delta-resource/dashboard-v1"
+MAX_JOBS = 64
+MAX_EVENTS = 96
+MAX_DEVICES = 16
+_METRICS = (
+    "cpu_percent_one_core", "cpu_percent_machine", "memory_bytes", "memory_peak_bytes",
+    "swap_bytes", "tasks", "processes", "cpu_usage_seconds", "throttled_periods",
+    "throttled_seconds", "oom_kills", "pids_limit_hits",
+)
+_OUTCOMES = ("succeeded", "failed", "stopped", "cancelled", "oom", "timeout", "launch_failed", "unknown")
+_LIVE = ("running", "stopping")
+_REASONS = {
+    "cpu_baseline": "Waiting for a second CPU sample.",
+    "membership_changed": "Process membership changed during the interval.",
+    "member_changed": "A process changed during sampling.",
+    "cpu_reset": "CPU counter reset.",
+    "cpu_count_unavailable": "Logical CPU count unavailable or changed.",
+    "instance_changed": "Session instance changed.",
+    "partial_baseline": "Previous measurement was incomplete.",
+    "missing_counters": "Some process counters are missing.",
+    "nested_overlap": "Nested process trees overlap.",
+    "member_limit": "Process list truncated.",
+    "metadata_incomplete": "Incomplete Orca metadata.",
+    "census_incomplete": "Incomplete process census.",
+    "no_local_root": "No matching local process.",
+    "identity_conflict": "Conflicting identities.",
+    "unreadable_identity": "Process identity unreadable.",
+    "terminal_inactive": "Terminal inactive.",
+    "pid_namespace_mismatch": "Process namespace changed.",
+}
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _uint(value):
+    return value if type(value) is int and 0 <= value < 2**64 else None
+
+
+def _percent(value):
+    return value if type(value) in (int, float) and 0 <= value < 2**64 else None
+
+
+def _seconds(value):
+    usec = _uint(value)
+    return None if usec is None else usec / 1_000_000
+
+
+def _label(value, fallback):
+    # Only public job and device labels reach here. Avoid rendering paths,
+    # command fragments or obvious credentials even in a manually edited store.
+    if (not isinstance(value, str) or not 1 <= len(value) <= 128 or not value.isprintable()
+            or not value.strip() or records._SECRET_TEXT.search(value)
+            or re.search(r"[/\\<>]|(?:^|\s)--|\b(?:sk-|ghp_|github_pat_)\S+", value, re.I)):
+        return fallback
+    return value
+
+
+def _gpu_devices(raw, warnings):
+    rows = _mapping(raw).get("devices")
+    if not isinstance(rows, list) or not rows:
+        warnings.add("Shared GPU readings are unavailable.")
+        return []
+    if len(rows) > MAX_DEVICES:
+        warnings.add(f"Showing at most {MAX_DEVICES} shared GPU devices.")
+
+    # A second claim outside the display window still makes a key ambiguous.
+    # Never identify a device by enumeration order, index, name or process ID.
+    counts = Counter(monitor._gpu_uuid(_mapping(row).get("gpu_uuid")) for row in rows)
+    devices = []
+    for raw_device in rows:
+        if len(devices) == MAX_DEVICES:
+            break
+        item = _mapping(raw_device)
+        index = _uint(item.get("index"))
+        uuid = monitor._gpu_uuid(item.get("gpu_uuid"))
+        if index is None:
+            warnings.add("GPU discovery omitted an invalid device row.")
+            continue
+        if uuid is not None and counts[uuid] != 1:
+            warnings.add("GPU discovery omitted duplicate device identities.")
+            continue
+        if uuid is None:
+            warnings.add("Unidentified GPUs have current readings only.")
+        name = _label(item.get("name"), f"GPU {index}")
+        if re.search(r"GPU-[a-f0-9-]{36}", name, re.I):
+            name = f"GPU {index}"
+        total = _uint(item.get("memory_total_bytes")) or None
+        used = _uint(item.get("memory_used_bytes"))
+        if used is not None and total is not None and used > total:
+            used = None
+        utilization = monitor._gpu_reading("utilization_percent", item.get("utilization_percent"))
+        if None in (total, used, utilization):
+            warnings.add("Some shared GPU readings are incomplete.")
+        devices.append({
+            "index": index, "name": name,
+            "device_key": hashlib.sha256(uuid.encode("ascii")).hexdigest() if uuid else None,
+            "memory_total_bytes": total, "memory_used_bytes": used, "utilization_percent": utilization,
+            **{field: monitor._gpu_reading(field, item.get(field)) for field in monitor._EXTRA_FIELDS},
+        })
+    return devices
+
+
+def _host(raw, warnings):
+    data = _mapping(raw)
+    host = {key: _uint(data.get(key)) for key in (
+        "logical_cpus", "memory_total_bytes", "memory_available_bytes", "swap_total_bytes", "swap_free_bytes")}
+    host["logical_cpus"] = host["logical_cpus"] or None
+    cpu = _percent(data.get("cpu_percent_all_cores"))
+    host["cpu_percent_all_cores"] = cpu if cpu is not None and cpu <= 100 else None
+    if None in host.values():
+        warnings.add("Some host readings are unavailable.")
+    host["gpu"] = {"devices": _gpu_devices(data.get("gpu"), warnings)}
+    return host
+
+
+def _limits(raw=None):
+    data = _mapping(raw)
+    return {
+        "cpu_percent_one_core": _percent(data.get("cpu_percent")),
+        "memory_bytes": _uint(data.get("memory_max_bytes")),
+        "swap_bytes": _uint(data.get("memory_swap_max_bytes")),
+        "tasks": _uint(data.get("tasks_max")),
+    }
+
+
+def _counters(cpu, memory):
+    cpu = _mapping(cpu)
+    return {
+        "cpu_usage_seconds": _seconds(cpu.get("usage_usec")),
+        "throttled_periods": _uint(cpu.get("nr_throttled")),
+        "throttled_seconds": _seconds(cpu.get("throttled_usec")),
+        "oom_kills": _uint(_mapping(memory).get("oom_kill")),
+        # The accepted sampler reads pids.current and pids.max, not pids.events.
+        "pids_limit_hits": None,
+    }
+
+
+def _live(sample, cpus):
+    rate = _percent(sample.get("cpu_percent_one_core"))
+    metrics = dict.fromkeys(_METRICS)
+    metrics.update(_counters(sample.get("cpu_stat"), sample.get("memory_events")))
+    metrics.update(
+        cpu_percent_one_core=rate,
+        cpu_percent_machine=rate / cpus if rate is not None and cpus else None,
+        memory_bytes=_uint(sample.get("memory_current_bytes")),
+        memory_peak_bytes=_uint(sample.get("memory_peak_bytes")),
+        swap_bytes=_uint(sample.get("swap_current_bytes")),
+        tasks=_uint(sample.get("tasks_current")),
+    )
+    return {"metrics": metrics, "limits": _limits(sample.get("local_limits"))}
+
+
+def _incomplete(scope):
+    return (None in scope["limits"].values()
+            or any(scope["metrics"][key] is None for key in _METRICS
+                   if key not in ("pids_limit_hits", "processes", "cpu_percent_one_core", "cpu_percent_machine")))
+
+
+def _checked_receipts(rows):
+    """Resolve all receipt claims in store order before any display filtering."""
+    # Only rows with receipts can establish an invocation in the session report.
+    # Include legacy IDs, unassigned jobs and inconsistent claims in this pass.
+    evidence = {row["job_id"]: row for row in rows
+                if isinstance(row, dict) and isinstance(row.get("job_id"), str)
+                and isinstance(row.get("receipt"), dict)}
+    checked = {key: session_records._job(raw) for key, raw in evidence.items()}
+    session_records._deduplicate(checked.values(), evidence)
+    return checked
+
+
+def _generated_identity(raw):
+    """Match the launcher's generated service and recorded IDs without probing systemd."""
+    unit = backend.unit_name(raw["job_id"])
+    if (raw["receipt"].get("job_id") != raw["job_id"] or raw.get("unit") != unit
+            or raw.get("cgroup_path") != f"{backend.SLICE_PATH}/{unit}"
+            or not _uint(raw.get("cgroup_inode"))):
+        return False
+    for key in ("invocation_id", "aggregate_invocation_id"):
+        value = raw.get(key)
+        if not isinstance(value, str) or not backend.HEX_ID.fullmatch(value):
+            return False
+    return all(type(record.get(key)) is type(raw[key]) and record[key] == raw[key]
+               for record in (raw["unit_started"], raw["receipt"])
+               for key in ("unit", "cgroup_path", "cgroup_inode", "invocation_id", "aggregate_invocation_id"))
+
+
+def _completed(job, raw, checked):
+    # A generic historical invocation can match its receipt yet belong to a
+    # different generated job. Check this only after reconciling every claim.
+    if (not checked["record_consistent"]
+            or isinstance(raw.get("unit_started"), dict) and not _generated_identity(raw)):
+        job.update(record_consistent=False, status="inconsistent")
+        job["coverage"].append("Conflicting evidence. Outcome, usage and limits withheld.")
+        return
+    receipt = raw["receipt"]
+    outcome = checked["outcome"]
+    if outcome in _OUTCOMES:
+        job.update(status=outcome, outcome=outcome)
+    # The report retains per-attempt readings for these two cases but excludes
+    # them from grouped totals. The dashboard never adds attempts together.
+    if checked["excluded_reason"] == "duplicate_invocation":
+        job["coverage"].append("Duplicate record of the same invocation.")
+    elif checked["excluded_reason"] == "included_in_parent_cgroup":
+        job["coverage"].append("This usage may already be included in a parent cgroup.")
+    elif checked["excluded_reason"]:
+        job["coverage"].append("No verified invocation for final usage or limits.")
+        return
+    totals = _counters(receipt.get("last_cpu_stat"), receipt.get("last_memory_events"))
+    job["metrics"].update(totals, memory_peak_bytes=checked["peaks"]["memory_peak_bytes_kernel"])
+    job["coverage"].append("Last recorded counters and kernel peak may precede exit.")
+    # Require actual gate file readbacks. The report also checks their values,
+    # types and consistency with the budget and nested aggregate evidence.
+    limits = _mapping(receipt.get("verified_limits"))
+    files = _mapping(limits.get("cgroup_files"))
+    if (checked["verified_limits_recorded"]
+            and all(name in files for name in ("cpu.max", "memory.max", "memory.swap.max", "pids.max"))
+            and None not in _limits(limits).values()):
+        job.update(limits=_limits(limits), limits_source="verified_receipt")
+    else:
+        job["coverage"].append("Verified limit readbacks unavailable.")
+
+
+def _job(raw, cpus, checked=None):
+    job_id = raw["job_id"]
+    consistent = raw.get("record_consistent")
+    coverage = []
+    job = {
+        "id": job_id, "name": _label(raw.get("name"), "Controlled job"), "session_id": None,
+        "control_mode": "controlled", "status": "unverified", "outcome": None,
+        "record_consistent": consistent if type(consistent) is bool else None,
+        "metrics": dict.fromkeys(_METRICS), "limits": _limits(), "limits_source": "unknown",
+        "coverage": coverage,
+    }
+    if consistent is not True:
+        if consistent is False:
+            job["status"] = "inconsistent"
+        coverage.append("Record could not be verified. Outcome, usage and limits withheld.")
+        return job
+    if raw.get("record_issues") or raw.get("events_truncated"):
+        coverage.append("Recorded evidence is incomplete.")
+    if isinstance(raw.get("receipt"), dict):
+        if checked is None:
+            job["record_consistent"] = None
+            coverage.append("Receipt consistency could not be checked.")
+            return job
+        _completed(job, raw, checked)
+    elif raw.get("status") in _LIVE:
+        sample = _mapping(raw.get("sample"))
+        inode = _uint(raw.get("cgroup_inode"))
+        if (sample.get("available") is True and inode and sample.get("boot_id") and sample.get("cgroup_path")
+                and sample["cgroup_path"] == raw.get("cgroup_path")
+                and sample["boot_id"] == _mapping(raw.get("host")).get("boot_id")
+                and re.fullmatch(r"[0-9]+:" + str(inode), str(sample.get("cgroup_id")))):
+            job.update(_live(sample, cpus), status=raw["status"])
+            if any(v is not None for v in job["limits"].values()):
+                job["limits_source"] = "live_kernel"
+            if _incomplete(job):
+                coverage.append("Some kernel readings are unavailable.")
+            if job["metrics"]["cpu_percent_one_core"] is None:
+                coverage.append("No usable CPU interval.")
+        else:
+            coverage.append("Current cgroup identity or readings unavailable.")
+    else:
+        if raw.get("status") in ("unavailable", "incomplete", "stale"):
+            job["status"] = raw["status"]
+        coverage.append("No verified live sample or final receipt.")
+    if job["record_consistent"] and "session" in raw:
+        try:
+            declared_id = session_identity.validate(raw["session"])["session_id"]
+            job["session_id"] = _label(declared_id, None)
+        except ValueError:
+            coverage.append("Invalid session declaration.")
+    return job
+
+
+def _baseline(sample):
+    return {key: sample.get(key) for key in (
+        "available", "boot_id", "cgroup_id", "cgroup_path", "monotonic_ns", "cpu_usage_usec")}
+
+
+def _controlled(snapshot, warnings):
+    host = _host(snapshot["host"], warnings)
+    cpus = host["logical_cpus"]
+    previous, jobs, aggregate = {}, [], None
+    shared = _mapping(snapshot.get("aggregate"))
+    if shared.get("available") is True:
+        aggregate = _live(shared, cpus)
+        previous["aggregate"] = _baseline(shared)
+        if _incomplete(aggregate):
+            warnings.add("Shared slice readings are incomplete.")
+    elif shared:
+        warnings.add("Shared slice readings are unavailable.")
+
+    rows = snapshot["jobs"]
+    try:
+        checked = _checked_receipts(rows)
+    except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
+        # Never fall back to trusting isolated receipts after a failed store
+        # check. Live readings are independently verified by cli.snapshot.
+        checked = {}
+        warnings.add("Could not reconcile completed job records.")
+    if len(rows) > MAX_JOBS:
+        warnings.add(f"Showing at most {MAX_JOBS} jobs, live first and newest first within each group.")
+    # list_runs supplies creation order. Keep active jobs ahead of recent history.
+    for live in (True, False):
+        for raw in reversed(rows):
+            if len(jobs) == MAX_JOBS:
+                break
+            raw = _mapping(raw)
+            if (raw.get("status") in _LIVE) != live:
+                continue
+            if not isinstance(raw.get("job_id"), str) or not backend.HEX_ID.fullmatch(raw["job_id"]):
+                warnings.add("Some invalid job records were omitted.")
+                continue
+            try:
+                job = _job(raw, cpus, checked.get(raw["job_id"]))
+            except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
+                job = _job({"job_id": raw["job_id"], "record_consistent": False}, cpus)
+            jobs.append(job)
+            if job["status"] in _LIVE:
+                previous[job["id"]] = _baseline(raw["sample"])
+            if (job["status"] not in (*_LIVE, *_OUTCOMES) or raw.get("record_issues")
+                    or job["status"] in _LIVE and _incomplete(job)):
+                warnings.add("Some controlled job evidence or measurements are incomplete.")
+    return host, aggregate, jobs, previous
+
+
+def _sessions(observation, warnings):
+    # Validate and bound the private baseline with the recorder's pure protocol
+    # filter. Do not append the snapshot or publish its identifiers and members.
+    clean = session_records._snapshot(observation)
+    flags, rows = clean["coverage"], clean["sessions"]
+    if flags.get("truncated"):
+        warnings.add("Orca session or process discovery was truncated.")
+    if flags.get("partial") or clean["warning_count"]:
+        warnings.add("Session observations are incomplete.")
+    if flags.get("metadata_complete") is not True:
+        warnings.add("Local Orca metadata unavailable or incomplete.")
+    if flags.get("census_complete") is not True and rows:
+        warnings.add("A complete local process census was unavailable.")
+    counts = Counter(row["session_key"] for row in rows)
+    sessions = []
+    for row in rows:
+        key = row["session_key"]
+        status = row["mapping_status"]
+        if not _label(key.partition(":")[2], None):
+            warnings.add("An unsafe session label was omitted.")
+            continue
+        if counts[key] != 1:
+            warnings.add("Duplicate session identities were omitted.")
+            continue
+        agent = row["agent"] if row["agent"] in ("codex", "claude", "gemini", "opencode") else "unknown"
+        coverage = row["coverage"]
+        notes = [_REASONS[r] for r in coverage["reasons"] if r in _REASONS]
+        if coverage.get("partial") and not notes:
+            notes.append("Partial process observation.")
+        metrics = dict.fromkeys(_METRICS)
+        if flags.get("metadata_complete") is not True:
+            status = "unavailable"
+        if status == "verified" and not coverage.get("truncated"):
+            data = row["metrics"]
+            metrics.update(
+                cpu_percent_one_core=data["cpu_percent_one_core"],
+                cpu_percent_machine=data["cpu_percent_machine"],
+                memory_bytes=data["rss_bytes_sampled_sum"],
+                tasks=data["threads_count"], processes=data["process_count"],
+            )
+        sessions.append({
+            "id": key, "instance_key": row["instance_key"] if status == "verified" else None,
+            "agent": agent, "name": f"{agent} {key.partition(':')[2][:12]}",
+            "mapping_status": status, "control_mode": "observe_only",
+            "metrics": metrics, "coverage": notes[:6],
+        })
+    return sessions, clean
+
+
+def _same_interval(before, after):
+    return (before and after and all(before.get(k) and before[k] == after.get(k)
+                                     for k in ("boot_id", "cgroup_id", "cgroup_path"))
+            and _uint(before.get("monotonic_ns")) is not None
+            and _uint(after.get("monotonic_ns")) is not None
+            and before["monotonic_ns"] < after["monotonic_ns"])
+
+
+def _changes(old, new, before, after):
+    """Report observations and deltas only between adjacent comparable frames."""
+    if not old["sequence"] or old["sampling"]["status"] == "error":
+        return
+    for field, status in (("jobs", "status"), ("sessions", "mapping_status")):
+        prior = {row["id"]: row for row in old[field]}
+        for row in new[field]:
+            key = row["id"]
+            if key.startswith("unmapped:"):  # indexes are ephemeral
+                continue
+            last = prior.get(key)
+            state = row[status]
+            if last is None or state != last[status]:
+                change = f"{last[status]} → {state}" if last else f"First observed as {state}"
+                severity = ("error" if state in ("failed", "oom", "timeout", "launch_failed", "inconsistent")
+                            else "info" if state in ("running", "verified", "succeeded") else "warning")
+                yield key, status, change, severity
+            elif field == "sessions" and row["instance_key"] != last["instance_key"]:
+                yield key, "instance", "A different process instance was observed.", "info"
+
+    def scopes(frame):
+        rows = {row["id"]: row["metrics"] for row in frame["jobs"]}
+        if frame["aggregate"]:
+            rows["aggregate"] = frame["aggregate"]["metrics"]
+        return rows
+
+    prior = scopes(old)
+    for key, metrics in scopes(new).items():
+        if key not in prior or not _same_interval(before.get(key), after.get(key)):
+            continue
+        for counter, label, severity in (
+            ("throttled_periods", "throttled CPU period", "warning"),
+            ("oom_kills", "OOM kill", "error"),
+        ):
+            start, end = prior[key][counter], metrics[counter]
+            if start is not None and end is not None and end > start:
+                delta = end - start
+                yield key, counter, f"+{delta} {label}{'s' if delta != 1 else ''} since the previous sample.", severity
+
+
+class Sampler:
+    """A single writer publishes immutable frames. Readers never wait for probes."""
+
+    def __init__(self, state_dir, interval, orca_cli=None):
+        self.state_dir = state_dir
+        self.interval = interval
+        self.orca_cli = orca_cli
+        self._lock = threading.Lock()
+        self._created = time.monotonic()
+        self._sampled = None
+        self._jobs = {}
+        self._observed = None
+        self._events = deque(maxlen=MAX_EVENTS)
+        self._event_id = 0
+        self._frame = {
+            "schema": SCHEMA, "sequence": 0, "timestamp_utc": None, "interval_seconds": interval,
+            "sampling": {"status": "waiting", "warnings": []}, "host": _host({}, set()),
+            "jobs": [], "sessions": [], "aggregate": None, "events": [],
+        }
+
+    def read(self):
+        with self._lock:
+            frame, sampled = self._frame, self._sampled
+        now = time.monotonic()
+        age = None if sampled is None else max(0, now - sampled)
+        sampling = {**frame["sampling"], "age_seconds": age}
+        # Include collection time. An in-progress first probe can stall too.
+        if (now - self._created if age is None else age) > max(5, 2 * self.interval):
+            sampling.update(status="error", warnings=[
+                "Sampler overdue. No fresh frame available.", *sampling["warnings"]])
+        return {**frame, "sampling": sampling}
+
+    def sample(self):
+        started = time.monotonic()
+        stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
+        warnings = set()
+        try:
+            host, aggregate, jobs, previous = _controlled(cli.snapshot(self.state_dir, self._jobs), warnings)
+        except Exception:
+            # Probes can fail independently. Never expose their exception text.
+            warnings.add("Host and controlled job probe failed.")
+            host, aggregate, jobs, previous = _host({}, set()), None, [], None
+        try:
+            observation = session_monitor.probe_sessions(self._observed, orca_cli=self.orca_cli)
+            sessions, observed = _sessions(observation, warnings)
+        except Exception:
+            warnings.add("Orca session probe failed.")
+            sessions, observed = [], None
+        if time.monotonic() - started > self.interval:
+            warnings.add("Sampling exceeded the target interval.")
+        if previous is None and (observed is None or observed["coverage"].get("metadata_complete") is not True):
+            # Keep the last frame's age and sequence. Break both interval chains.
+            self._jobs, self._observed = {}, None
+            with self._lock:
+                self._frame = {**self._frame, "sampling": {"status": "error", "warnings": sorted(warnings)}}
+            return
+        frame = {
+            "schema": SCHEMA, "sequence": self._frame["sequence"] + 1,
+            "timestamp_utc": stamp, "interval_seconds": self.interval,
+            "host": host, "aggregate": aggregate, "jobs": jobs, "sessions": sessions,
+        }
+        for scope, kind, message, severity in _changes(self._frame, frame, self._jobs, previous or {}):
+            self._event_id += 1
+            self._events.append({
+                "id": str(self._event_id), "timestamp_utc": stamp, "scope_id": scope,
+                "kind": kind, "message": message, "severity": severity,
+            })
+        frame["events"] = list(self._events)
+        status = "partial" if warnings else "ok"
+        if self._event_id > MAX_EVENTS:
+            warnings.add(f"Showing the latest {MAX_EVENTS} dashboard events.")
+        frame["sampling"] = {"status": status, "warnings": sorted(warnings)}
+        self._jobs, self._observed = previous or {}, observed
+        with self._lock:
+            self._frame, self._sampled = frame, started
+
+    def run(self, stopped):
+        while not stopped.is_set():
+            start = time.monotonic()
+            self.sample()
+            # One probe at a time, without scheduling catch-up work on overruns.
+            stopped.wait(max(0, start + self.interval - time.monotonic()))
+
+
+_STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+}
+_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+_MAX_REQUEST = 16 * 1024
+_TIMEOUT = 3.0
+
+
+def _assets():
+    root = resources.files("delta_resource").joinpath("static")
+    return {path: (mime, root.joinpath(name).read_bytes()) for path, (name, mime) in _STATIC.items()}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    default_request_version = "HTTP/1.0"
+
+    def log_message(self, *args):
+        # Neither request targets nor malformed headers belong in logs.
+        pass
+
+    def handle(self):
+        # Bound the entire header block and time, including slow trickles.
+        # Parse exactly one request. Never read an entity or reuse a connection.
+        deadline = time.monotonic() + _TIMEOUT
+        data = bytearray()
+        self.request_version = self.default_request_version
+        self.command = None
+        try:
+            while b"\r\n\r\n" not in data:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                if len(data) >= _MAX_REQUEST:
+                    return self.send_error(431)
+                self.connection.settimeout(remaining)
+                chunk = self.connection.recv(_MAX_REQUEST - len(data))
+                if not chunk:
+                    return
+                data.extend(chunk)
+            self.connection.settimeout(_TIMEOUT)
+            self.rfile.close()
+            self.rfile = io.BytesIO(data)
+            self.handle_one_request()
+        except OSError:
+            pass
+
+    def _reply(self, code, content_type, data):
+        self.send_response_only(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", _CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Connection", "close")
+        if code == 405:
+            self.send_header("Allow", "GET")
+        elif code == 401:
+            self.send_header("WWW-Authenticate", "Bearer")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def send_error(self, code, *args, **kwargs):
+        if code == 501:
+            code = 405
+        self._reply(code, "application/json", json.dumps({"error": self.responses[code][0]}).encode())
+
+    def do_GET(self):
+        # parse_request normalizes double leading slashes. Check the wire form too.
+        if (self.request_version not in ("HTTP/1.0", "HTTP/1.1")
+                or self.requestline != f"GET {self.path} {self.request_version}"
+                or self.headers.defects or "Transfer-Encoding" in self.headers or "Expect" in self.headers
+                or self.headers.get_all("Content-Length", []) not in ([], ["0"])):
+            return self.send_error(400)
+        host = self.headers.get("Host")
+        if (host not in self.server.hosts or self.headers.get_all("Host") != [host]
+                or self.headers.get_all("Origin", []) not in ([], [f"http://{host}"])):
+            return self.send_error(403)
+        if self.path in self.server.assets:
+            return self._reply(200, *self.server.assets[self.path])
+        if self.path != "/api/snapshot":
+            return self.send_error(404)
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) != 1 or not secrets.compare_digest(auth[0].encode("latin-1"), self.server.authorization):
+            return self.send_error(401)
+        try:
+            body = json.dumps(self.server.sampler.read(), allow_nan=False, separators=(",", ":")).encode()
+        except Exception:
+            return self.send_error(500)
+        self._reply(200, "application/json", body)
+
+
+class DashboardServer(ThreadingHTTPServer):
+    """Only loopback, fixed assets and a bounded number of readers."""
+
+    daemon_threads = False  # server_close joins the bounded in-flight requests
+
+    def __init__(self, sampler, port):
+        self.sampler = sampler
+        self.assets = _assets()
+        self._slots = threading.BoundedSemaphore(8)
+        token = secrets.token_urlsafe(32)
+        self.authorization = f"Bearer {token}".encode()
+        super().__init__(("127.0.0.1", port), _Handler)
+        self.hosts = {f"{name}:{self.server_port}" for name in ("127.0.0.1", "localhost")}
+        if self.server_port == 80:
+            self.hosts.update(("127.0.0.1", "localhost"))
+        self.url = f"http://127.0.0.1:{self.server_port}/#token={token}"
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def handle_error(self, request, client_address):
+        # Suppress socketserver's default traceback, including parser errors.
+        pass
+
+
+def serve(state_dir, *, port=8765, interval=2.0, orca_cli=None):
+    # Keep probes on the main thread so Ctrl-C interrupts a blocked sample too.
+    sampler = Sampler(state_dir, interval, orca_cli)
+    stopped = threading.Event()
+    with DashboardServer(sampler, port) as server:
+        def serve_http():
+            try:
+                server.serve_forever(poll_interval=0.1)
+            finally:
+                stopped.set()
+
+        thread = threading.Thread(target=serve_http, name="dashboard-http")
+        thread.start()
+        try:
+            print(f"Open {server.url}", flush=True)
+            sampler.run(stopped)
+        finally:
+            server.shutdown()
+            thread.join()

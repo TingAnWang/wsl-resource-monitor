@@ -1,0 +1,286 @@
+"""Offline per-user installation of Delta Resource. Requires only Linux and Python 3.12+."""
+
+import sys
+
+if sys.version_info < (3, 12):
+    raise SystemExit("Delta Resource requires Python 3.12 or newer.")
+if sys.platform != "linux":
+    raise SystemExit("Run the installer on Linux inside WSL 2.")
+
+import argparse
+from contextlib import ExitStack
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import tempfile
+
+
+VERSION = "0.2.0"
+SOURCE = Path(__file__).absolute().parent
+RUNTIME = (
+    "bin/delta-resource",
+    "delta_resource/__init__.py",
+    "delta_resource/__main__.py",
+    "delta_resource/_gate.py",
+    "delta_resource/backend.py",
+    "delta_resource/capabilities.py",
+    "delta_resource/cli.py",
+    "delta_resource/config.py",
+    "delta_resource/dashboard.py",
+    "delta_resource/monitor.py",
+    "delta_resource/records.py",
+    "delta_resource/runner.py",
+    "delta_resource/session_identity.py",
+    "delta_resource/session_monitor.py",
+    "delta_resource/session_records.py",
+    "delta_resource/static/app.js",
+    "delta_resource/static/index.html",
+    "delta_resource/static/style.css",
+)
+DIRECTORIES = ("bin", "delta_resource", "delta_resource/static")
+MARKER = ".delta-resource-install.json"
+
+
+def check_directory(path, *, owned=False, source=False):
+    """Check each existing component before descending, including dangling links."""
+    for part in (*reversed(path.parents), path):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"Expected a directory without symlinks at {part}")
+        # A trusted, extracted source tree can inherit a group-writable umask.
+        # Destination checks apply to every component of the installation path.
+        if source:
+            continue
+        private = owned and part == path
+        if info.st_uid not in (0, os.getuid()) or (private and info.st_uid != os.getuid()):
+            raise ValueError(f"Unexpected directory owner at {part}")
+        # Allow a root-owned sticky ancestor such as /tmp.
+        if info.st_mode & 0o022 and (private or info.st_uid or not info.st_mode & stat.S_ISVTX):
+            raise ValueError(f"Refusing a directory writable by others at {part}")
+        if private and not os.access(part, os.W_OK | os.X_OK):
+            raise ValueError(f"Expected a writable installation directory at {part}")
+    return True
+
+
+def read_file(path, *, owned=False):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"Expected a regular file without links at {path}")
+    if owned and (info.st_uid != os.getuid() or info.st_mode & 0o022):
+        raise ValueError(f"Unsafe installed file at {path}")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError(f"File changed during inspection at {path}")
+        return stream.read()
+
+
+def runtime(root, *, owned=False):
+    for directory in DIRECTORIES:
+        check_directory(root / directory, owned=owned, source=not owned)
+    files = {name: read_file(root / name, owned=owned) for name in RUNTIME}
+    if f'__version__ = "{VERSION}"'.encode() not in files["delta_resource/__init__.py"].splitlines():
+        raise ValueError("Package and installer versions disagree")
+    return files
+
+
+def manifest(root, files, launcher):
+    data = {
+        "format": "delta-resource-install-v1",
+        "directory": root.name,
+        "version": VERSION,
+        "launcher_sha256": hashlib.sha256(launcher).hexdigest(),
+        "files": {name: hashlib.sha256(body).hexdigest() for name, body in files.items()},
+    }
+    return (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
+
+
+def existing_install(prefix, command):
+    try:
+        launcher = read_file(command, owned=True)
+    except FileNotFoundError:
+        return None
+    match = re.match(rb"#!/bin/sh\n# (delta-resource-[0-9.]+-[a-z0-9_]+)\n", launcher)
+    if not match:
+        raise ValueError(f"Unrecognized command at {command}")
+    root = prefix / "lib" / match[1].decode("ascii")
+    check_directory(root, owned=True)
+    # Recompute from fixed paths. Never take deletion targets from a manifest.
+    expected = manifest(root, runtime(root, owned=True), launcher)
+    if read_file(root / MARKER, owned=True) != expected:
+        raise ValueError(f"Installation was modified or is unowned at {root}")
+    return root
+
+
+def remove_empty(path):
+    try:
+        path.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        if error.errno != errno.ENOTEMPTY:
+            raise
+
+
+def retire(root):
+    for name in (*RUNTIME, MARKER):
+        (root / name).unlink()
+    for name in reversed(DIRECTORIES):
+        remove_empty(root / name)
+    remove_empty(root)
+
+
+def mkdir(path, rollback):
+    path.mkdir(mode=0o700)
+    rollback.callback(remove_empty, path)
+
+
+def published(command, staged):
+    """Check the public name itself without following a competing symlink."""
+    try:
+        return os.path.samestat(command.lstat(), staged)
+    except FileNotFoundError:
+        return False
+
+
+def publish(prefix, command, files, old):
+    # Each generation is immutable. The one public entry point is the commit.
+    with ExitStack() as handles, ExitStack() as rollback:
+        for directory in (prefix / "bin", prefix / "lib"):
+            if not check_directory(directory, owned=True):
+                mkdir(directory, rollback)
+        root = Path(tempfile.mkdtemp(dir=prefix / "lib", prefix=f"delta-resource-{VERSION}-"))
+        rollback.callback(remove_empty, root)
+        for name in DIRECTORIES:
+            mkdir(root / name, rollback)
+        launcher = (
+            f"#!/bin/sh\n# {root.name}\n"
+            f'exec {shlex.quote(sys.executable)} -I -S -B '
+            f'"${{0%/*}}/../lib/{root.name}/bin/delta-resource" "$@"\n'
+        ).encode()
+        for name, data in {**files, MARKER: manifest(root, files, launcher)}.items():
+            path = root / name
+            with path.open("xb") as stream:
+                rollback.callback(path.unlink)
+                os.fchmod(stream.fileno(), 0o700 if name == "bin/delta-resource" else 0o600)
+                stream.write(data)
+        if old:
+            fd, tmp = tempfile.mkstemp(dir=command.parent, prefix=".delta-resource-")
+            rollback.callback(os.unlink, tmp)
+        else:
+            # Stage without a name. A failed unlink after linking a named file
+            # would leave two aliases that our ownership checks rightly refuse.
+            directory_fd = os.open(command.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+            handles.callback(os.close, directory_fd)
+            try:
+                fd = os.open(".", os.O_TMPFILE | os.O_WRONLY, 0o700, dir_fd=directory_fd)
+            except (AttributeError, OSError) as error:
+                raise ValueError(f"Cannot stage an anonymous file in {command.parent} "
+                                 f"(Linux O_TMPFILE required): {error}") from error
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(launcher)
+            os.fchmod(fd, 0o700)
+            staged = os.fstat(fd)
+            if not old:
+                # Hold a read-only reference so the writer closes before exec.
+                ready = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY)
+                handles.callback(os.close, ready)
+        if old and existing_install(prefix, command) != old:
+            raise ValueError(f"Installation changed during staging at {command}")
+        try:
+            if old:
+                os.replace(tmp, command)
+            else:
+                # linkat follows only our kernel descriptor reference. The destination
+                # must be absent. Its first and only name is the public command.
+                os.link(f"/proc/self/fd/{ready}", command.name, dst_dir_fd=directory_fd,
+                        follow_symlinks=True)
+            rollback.pop_all()
+        except BaseException:
+            # SIGINT can arrive after the syscall succeeds but before Python
+            # disarms rollback. Detach first so an inconclusive stat also keeps
+            # the runtime. Only roll back a known unpublished candidate.
+            pending = rollback.pop_all()
+            if not published(command, staged):
+                pending.close()
+            elif old:
+                retire(old)
+            raise
+
+
+def change(prefix, uninstall):
+    if prefix.anchor != "/" or prefix == Path("/") or ".." in prefix.parts:
+        raise ValueError("Use an absolute per-user prefix without '..' components")
+    for path in (str(prefix), sys.executable):
+        if not path.isprintable() or any(c in path for c in '"%$\\'):
+            raise ValueError(f"Unsupported character in Python or installation path {path!r}")
+    if not os.path.isabs(sys.executable) or not os.access(sys.executable, os.X_OK):
+        raise ValueError("A persistent executable Python interpreter is required")
+    if re.match(r"^/mnt/[a-zA-Z](/|$)", str(prefix)):
+        raise ValueError("Use the Linux filesystem for the installation prefix")
+    files = None if uninstall else runtime(SOURCE)
+    command = prefix / "bin/delta-resource"
+    with ExitStack() as rollback, ExitStack() as lock:
+        present = check_directory(prefix, owned=True)
+        if not uninstall:
+            check_directory(command.parent, owned=True)
+            mount = next(parent for parent in command.parents if parent.exists())
+            if os.statvfs(mount).f_flag & (os.ST_NOEXEC | os.ST_RDONLY):
+                raise ValueError(f"Choose a writable filesystem that permits execution instead of {mount}")
+        if not present:
+            if uninstall:
+                raise ValueError(f"No installation at {prefix}")
+            for directory in (*reversed(prefix.parents), prefix):
+                if not check_directory(directory, owned=directory == prefix):
+                    mkdir(directory, rollback)
+        fd = os.open(prefix, os.O_DIRECTORY | os.O_NOFOLLOW)
+        lock.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        for directory in (prefix / "bin", prefix / "lib"):
+            check_directory(directory, owned=True)
+        old = existing_install(prefix, command)
+        if uninstall:
+            if old is None:
+                raise ValueError(f"No installation at {prefix}")
+            command.unlink()
+        else:
+            publish(prefix, command, files, old)
+        rollback.pop_all()
+        if old:
+            retire(old)
+    return command
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--prefix", type=Path, default=Path.home() / ".local",
+                        help="absolute per-user Linux path (default ~/.local)")
+    parser.add_argument("--uninstall", action="store_true",
+                        help="remove verified program files only, preserving monitoring records")
+    args = parser.parse_args()
+    try:
+        command = change(args.prefix, args.uninstall)
+    except KeyboardInterrupt:
+        parser.exit(130, f"Installer interrupted. Check {args.prefix / 'bin/delta-resource'} "
+                         "before retrying.\n")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if args.uninstall:
+        print(f"Removed {command}. Monitoring records preserved.")
+    else:
+        quoted = shlex.quote(str(command))
+        print(f"Installed Delta Resource {VERSION} at {command}")
+        print(f"{quoted} doctor")
+        print(f"{quoted} dashboard")
+
+
+if __name__ == "__main__":
+    main()

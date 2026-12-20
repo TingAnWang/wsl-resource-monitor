@@ -1,0 +1,288 @@
+"""Command-line interface for controlled jobs and read-only observations."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+from . import __version__, backend, config, monitor, records, runner, session_identity
+from .backend import ControlError
+from .capabilities import doctor, render_doctor
+
+
+def seconds(value):
+    number = float(value)
+    if not math.isfinite(number) or not 0.1 <= number <= 31536000:
+        raise argparse.ArgumentTypeError("seconds must be finite and in [0.1, 31536000]")
+    return number
+
+
+def _dashboard_port(value):
+    if not value.isascii() or not value.isdecimal() or not 0 <= int(value) <= 65535:
+        raise argparse.ArgumentTypeError("port must be in [0, 65535]")
+    return int(value)
+
+
+def _orca_path(value):
+    if "/" not in value or not value.isprintable():
+        raise argparse.ArgumentTypeError("provide a path to the Orca IDE CLI")
+    return value
+
+
+def _timing_options(command):
+    command.add_argument("--duration", type=seconds, help="seconds, default until interrupted")
+    command.add_argument("--interval", type=seconds, default=2.0, help="seconds between snapshots")
+
+
+def _session_commands(commands):
+    sessions = commands.add_parser("sessions", allow_abbrev=False,
+                                   help="observe existing local agents or report session history")
+    actions = sessions.add_subparsers(dest="session_action", required=True)
+    for name, description in (("status", "observe existing agents once without writing history"),
+                              ("monitor", "repeat read-only observations of existing agents"),
+                              ("report", "group declared job attempts and saved observations separately")):
+        command = actions.add_parser(name, allow_abbrev=False, help=description, description=description)
+        command.add_argument("--json", action="store_true", help="one JSON object per result")
+        if name == "report":
+            command.add_argument("session_key", nargs="?", metavar="SESSION_KEY",
+                                 help="exact key such as declared:review or orca:ID")
+        else:
+            command.add_argument("--orca-cli", metavar="PATH", help="path to the Orca IDE CLI")
+        if name == "monitor":
+            _timing_options(command)
+            command.add_argument("--record", action="store_true",
+                                 help="save each observation in the private state directory")
+
+
+def parser():
+    root = argparse.ArgumentParser(prog="delta-resource", allow_abbrev=False)
+    root.add_argument("--version", action="version", version=__version__)
+    commands = root.add_subparsers(dest="action", required=True)
+    launch = commands.add_parser("run", allow_abbrev=False, help="launch a bounded Linux job")
+    launch.add_argument("--name", required=True, help="public job label")
+    launch.add_argument("--task", help="non-sensitive assignment description")
+    launch.add_argument("--parent", help="related job or assignment ID (metadata only)")
+    launch.add_argument("--batch", action="store_true", help="always use direct stdio")
+    session_identity.add_arguments(launch)
+    config.add_limits(launch)
+    launch.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND ...")
+    check = commands.add_parser(
+        "doctor", help="inspect WSL and feature prerequisites", allow_abbrev=False,
+        description="Read-only setup checks. Exit 0 means controlled-job preflight passed. "
+                    "Exit 1 means it failed. The dashboard can still show available readings.",
+    )
+    check.add_argument("--json", action="store_true", help="include individual checks and next steps")
+    for name, help_text in (("status", "show live jobs and recorded outcomes"),
+                            ("monitor", "repeat status observations")):
+        sub = commands.add_parser(name, help=help_text, allow_abbrev=False)
+        sub.add_argument("--json", action="store_true")
+        if name == "monitor":
+            _timing_options(sub)
+    _session_commands(commands)
+    dashboard = commands.add_parser("dashboard", allow_abbrev=False,
+                                    help="serve a read-only resource dashboard on 127.0.0.1")
+    dashboard.add_argument("--port", type=_dashboard_port, default=8765,
+                           help="loopback port, default 8765 (0 selects a free port)")
+    dashboard.add_argument("--interval", type=seconds, default=2.0,
+                           help="target seconds between samples, default 2")
+    dashboard.add_argument("--orca-cli", type=_orca_path, metavar="PATH",
+                           help="path to the Orca IDE CLI")
+    commands.add_parser("stop", help="stop a verified owned service").add_argument("job_id")
+    commands.add_parser("report", help="read the completed Markdown report").add_argument("job_id")
+    return root
+
+
+def snapshot(state_dir, previous):
+    host = monitor.probe_host()
+    jobs = records.list_runs(state_dir)
+    aggregate = None
+    for job in jobs:
+        if job.get("record_consistent") is False:
+            job["status"] = "inconsistent"
+            continue
+        if job.get("receipt"):
+            job["status"] = job.get("outcome")
+            continue
+        started = job.get("unit_started")
+        if not isinstance(started, dict):
+            job["status"] = "incomplete" if job.get("lifecycle") != "stale" else "stale"
+            job.pop("sample", None)
+            continue
+        try:
+            state = backend.check_identity(job, observing=True)
+            old = previous.get(job["job_id"], job.get("sample"))
+            job["sample"] = monitor.sample_job(job["cgroup_path"], old)
+            if state == "deactivating":
+                job["status"] = "stopping"
+            elif not job["sample"]["available"]:
+                job["status"] = "unavailable"
+            else:
+                job["status"] = "running"
+            if aggregate is None:
+                aggregate = monitor.sample_job(backend.SLICE_PATH, previous.get("aggregate"))
+        except (OSError, ControlError, ValueError) as error:
+            job["status"] = "stale" if type(error) is ControlError else "unverified"
+            job["status_reason"] = str(error)
+            job.pop("sample", None)
+    return {"host": host, "aggregate": aggregate, "jobs": jobs}
+
+
+def aggregate_line(sample):
+    limits = sample.get("local_limits") or {}
+
+    def value(mapping, key, scale=1):
+        raw = mapping.get(key)
+        return f"{raw / scale:.1f}" if isinstance(raw, (int, float)) else "?"
+
+    cpu = value(sample, "cpu_percent_one_core")
+    memory = value(sample, "memory_current_bytes", config.MIB)
+    maximum = value(limits, "memory_max_bytes", config.MIB)
+    tasks = sample.get("tasks_current")
+    return (f"Shared slice   CPU {cpu}/{value(limits, 'cpu_percent')}% of one CPU   "
+            f"RAM {memory}/{maximum} MiB   tasks {tasks if tasks is not None else '?'}/"
+            f"{limits.get('tasks_max') or '?'}")
+
+
+def _ticks(args):
+    """Start immediately. A status command has no interval and yields exactly once."""
+    start = time.monotonic()
+    while True:
+        tick = time.monotonic()
+        yield
+        if not hasattr(args, "interval"):
+            return
+        due = tick + args.interval
+        if args.duration and max(time.monotonic(), due) >= start + args.duration:
+            return
+        time.sleep(max(0, due - time.monotonic()))
+
+
+def sessions(args, state_dir):
+    # Reporting never probes processes. Observation alone never writes a record.
+    if args.session_action == "report":
+        from . import session_records
+        summary = session_records.summarize(state_dir, session_key=args.session_key)
+        print(json.dumps(summary, allow_nan=False) if args.json else session_records.render_summary(summary))
+        return
+
+    from . import session_monitor
+    previous = None
+    for _ in _ticks(args):
+        current = session_monitor.probe_sessions(previous, orca_cli=args.orca_cli)
+        if args.session_action == "monitor" and args.record:
+            from . import session_records
+            try:
+                path = session_records.append_observation(state_dir, current)
+            except (OSError, ValueError) as error:
+                raise ControlError(f"could not record session observation: {error}") from error
+            if previous is None:
+                print(f"delta-resource recording observations in {path}", file=sys.stderr)
+        if args.json:
+            print(json.dumps(current, allow_nan=False), flush=True)
+        else:
+            if args.session_action == "monitor" and sys.stdout.isatty():
+                print("\033[H\033[2J", end="")
+            print(session_monitor.render_status(current), flush=True)
+        previous = current
+
+
+def _declared_labels(jobs):
+    """Keep session labels separate from the job table's per-attempt counters."""
+    labels = []
+    for job in jobs:
+        if "session" not in job:
+            continue
+        try:
+            session = session_identity.validate(job["session"])
+        except session_identity.IdentityError:
+            label = "invalid declaration"
+        else:
+            label = "declared:" + session["session_id"]
+            if "agent" in session:
+                label += "   agent " + session["agent"]
+            if "assignment_id" in session:
+                label += "   assignment " + session["assignment_id"]
+        labels.append(f"{job['job_id']}  {label}")
+    return "\n".join(["Declared sessions by job", *labels]) if labels else ""
+
+
+def observe(args, state_dir):
+    previous = {}
+    for _ in _ticks(args):
+        data = snapshot(state_dir, previous)
+        if args.json:
+            print(json.dumps(data, allow_nan=False), flush=True)
+        else:
+            if args.action == "monitor" and sys.stdout.isatty():
+                print("\033[H\033[2J", end="")
+            if data["aggregate"]:
+                print(aggregate_line(data["aggregate"]))
+            # The table normally prefers receipt.outcome. Keep contradictory evidence in JSON
+            # while preventing an unverified success label from taking precedence in the table.
+            rows = [{**row, "receipt": None, "sample": None} if row.get("record_consistent") is False
+                    else row for row in data["jobs"]]
+            print(monitor.render_status(rows, data["host"]), flush=True)
+            if labels := _declared_labels(rows):
+                print(labels, flush=True)
+        previous = {row["job_id"]: row.get("sample") for row in data["jobs"] if not row.get("receipt")}
+        previous["aggregate"] = data["aggregate"]
+
+
+def report(state_dir, job_id):
+    record = records.RunRecord.open(state_dir, job_id)
+    job = runner.lookup(state_dir, job_id)
+    if job.get("record_consistent") is False:
+        raise ControlError("inconsistent record, inspect the original evidence and status --json")
+    if not job.get("receipt"):
+        raise ControlError(f"no completed report, last recorded lifecycle {job['lifecycle']}")
+    path = record.directory / "REPORT.md"
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_size > 2**20:
+            raise ControlError("invalid report file")
+        sys.stdout.write(stream.read(2**20).decode())
+
+
+def main(argv=None):
+    cli = parser()
+    args = cli.parse_args(argv)
+    try:
+        if args.action == "doctor":
+            data = doctor()
+            print(json.dumps(data, allow_nan=False) if args.json else render_doctor(data))
+            return 0 if data["preflight_ok"] else 1
+        state_dir = records.default_state_dir()
+        if args.action == "run":
+            if len(args.command) < 2 or args.command.pop(0) != "--":
+                cli.error("run requires -- COMMAND [ARG ...]")
+            if not args.name.strip() or not args.name.isprintable() or len(args.name) > 128:
+                cli.error("provide a printable name of 1 to 128 characters")
+            if args.task and len(args.task) > 4096:
+                cli.error("task description exceeds 4096 characters")
+            return runner.Job(args, state_dir).run()
+        if args.action == "dashboard":
+            from . import dashboard
+            dashboard.serve(state_dir, port=args.port, interval=args.interval, orca_cli=args.orca_cli)
+        elif args.action == "sessions":
+            sessions(args, state_dir)
+        elif args.action == "stop":
+            runner.stop(state_dir, args.job_id)
+            print(f"Stopped {args.job_id}")
+        elif args.action == "report":
+            report(state_dir, args.job_id)
+        else:
+            observe(args, state_dir)
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        return 1
+    except session_identity.IdentityError as error:
+        cli.error(str(error))
+    except (ControlError, ValueError, OSError) as error:
+        print(f"delta-resource: {error}", file=sys.stderr)
+        return 125

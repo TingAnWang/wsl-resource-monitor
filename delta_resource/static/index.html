@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Delta · WSL resource monitor</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="activity" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="flask" viewBox="0 0 24 24"><path d="M8 3h8M10 3v6L4 19q-1 2 2 2h12q3 0 2-2L14 9V3M7 14h10"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="3.5"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="m6 4 13 8-13 8Z" fill="currentColor"/></symbol>
+    <symbol id="restart" viewBox="0 0 24 24"><path d="M3 4v6h6M3.5 10a9 9 0 1 1 1 7"/></symbol>
+    <symbol id="cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3M19 9h3m-3 6h3M9 9h6v6H9z"/></symbol>
+    <symbol id="ram" viewBox="0 0 24 24"><path d="M2 6h20v11H2zM5 17v2m3-2v2m3-2v2m5-2v2m3-2v2M6 10v3m4-3v3m4-3v3m4-3v3"/></symbol>
+    <symbol id="swap" viewBox="0 0 24 24"><path d="M3 8h17l-4-4M21 16H4l4 4"/></symbol>
+    <symbol id="gpu" viewBox="0 0 24 24"><path d="M2 4v16M2 6h19v11H2m4 0v2h8v-2"/><circle cx="8" cy="11.5" r="2.5"/><circle cx="16" cy="11.5" r="2.5"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5Zm0 5 10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
+    <symbol id="job" viewBox="0 0 24 24"><path d="m3 7 9-5 9 5v10l-9 5-9-5Zm0 0 9 5 9-5m-9 5v10"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></symbol>
+    <symbol id="gap" viewBox="0 0 24 24"><path d="M3 17V9m6 8V5m6 12v-5m6 5V7M3 3l18 18"/></symbol>
+  </svg>
+
+  <header class="masthead">
+    <div class="wrap bar">
+      <div class="brand">
+        <svg width="34" height="32" viewBox="0 0 34 32" aria-hidden="true">
+          <path fill="#52dec0" d="M17 1 34 30H23L17 20l-3.5 6H6l11-19 8.8 15H23L17 12 6.5 30H0Z"/>
+          <path fill="white" d="M17 16 25 30H9z"/>
+        </svg>
+        Delta <span>Resource monitor</span>
+      </div>
+      <div class="modes" role="group" aria-label="Dashboard mode">
+        <button id="live" aria-pressed="true"><svg aria-hidden="true"><use href="#activity"/></svg>Live</button>
+        <button id="simulation" aria-pressed="false"><svg aria-hidden="true"><use href="#flask"/></svg>Simulation</button>
+      </div>
+      <div id="health">
+        <strong id="status" role="status">Live · Connecting</strong>
+        <span id="age">No sample yet</span>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>Enable JavaScript in this tab to view the monitor.</noscript>
+    <div class="toolbar">
+      <h1 id="heading">WSL overview</h1>
+      <div id="liveTools">
+        <span id="sampleTime"></span>
+        <button id="freeze" class="action" disabled><svg aria-hidden="true"><use href="#pause"/></svg>Pause view</button>
+      </div>
+      <strong id="illustration" hidden>Illustrative data only · No workloads run</strong>
+    </div>
+    <div id="notice" class="notice" hidden></div>
+    <div id="paused" class="notice" hidden>View paused. Sampling continues. Resume to see the latest readings.</div>
+    <section id="overview" aria-label="Linux host and controlled slice">
+      <div id="host" class="cards"></div>
+      <div class="panel slice">
+        <h2><svg aria-hidden="true"><use href="#layers"/></svg>Shared controlled slice</h2>
+        <div id="aggregate"></div>
+      </div>
+    </section>
+
+    <section id="gpuPanel" class="panel" aria-labelledby="gpuTitle">
+      <div class="gpuHeader">
+        <h2 id="gpuTitle"><svg aria-hidden="true"><use href="#gpu"/></svg>Shared GPU</h2>
+        <span id="gpuName"></span>
+        <label id="gpuChoice" hidden>Device
+          <select id="gpuSelect" aria-label="Select GPU device"></select>
+        </label>
+        <span id="gpuTime"></span>
+        <button id="gpuToggle" aria-expanded="true" aria-controls="gpuDetails">Hide details</button>
+      </div>
+      <div id="gpuDetails">
+        <p id="gpuNote" hidden></p>
+        <div id="gpuData" hidden>
+          <div id="gpuUtilChart" class="chart"></div>
+          <div id="gpuVramChart" class="chart memory"></div>
+          <dl id="gpuMetrics">
+            <div><dt>Memory interface busy</dt><dd id="gpuBusy"></dd></div>
+            <div><dt>Temperature</dt><dd id="gpuTemp"></dd></div>
+            <div><dt>Power draw</dt><dd id="gpuPower"></dd></div>
+            <div><dt>Driver power limit</dt><dd id="gpuPowerLimit"></dd></div>
+          </dl>
+        </div>
+        <div class="gpuFooter">
+          <p>Device readings may include work outside WSL. Delta cannot attribute them to agents or enforce GPU quotas.</p>
+          <div id="gpuInspect" hidden>
+            <label for="gpuHistory">Inspect</label>
+            <input type="range" min="0" max="0" id="gpuHistory" aria-label="Inspect GPU and workload sample">
+            <button id="gpuLatest" hidden>Resume</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="workspace">
+      <section id="workloads" class="panel">
+        <h2>Workloads</h2>
+        <div class="filters" role="group" aria-label="Filter workloads">
+          <button id="all" aria-pressed="true">All <span id="allCount"></span></button>
+          <button id="sessions" aria-pressed="false">Sessions <span id="sessionCount"></span></button>
+          <button id="jobs" aria-pressed="false">Jobs <span id="jobCount"></span></button>
+        </div>
+        <div class="scroller">
+          <table id="table" aria-label="Select a workload">
+            <thead><tr><th scope="col">Name / status</th><th scope="col">CPU / core</th><th scope="col">Memory</th></tr></thead>
+            <tbody id="rows"></tbody>
+          </table>
+          <div id="noRows" class="empty" hidden></div>
+        </div>
+        <p class="footnote">Session RSS can overlap. Jobs use cgroup charges. Keep these scopes separate.</p>
+      </section>
+
+      <section id="controls" class="panel" aria-label="Illustrative playback" hidden>
+        <h2>Scenario</h2>
+        <div id="scenarios" role="group" aria-label="Choose a simulation"></div>
+        <div class="playback">
+          <div class="playActions">
+            <button id="playback" class="action primary"><svg aria-hidden="true"><use href="#play"/></svg>Play</button>
+            <button id="reset" class="action"><svg aria-hidden="true"><use href="#restart"/></svg>Restart</button>
+            <output id="clockReadout" for="timeline"></output>
+          </div>
+          <input type="range" min="0" max="30" id="timeline" aria-label="Simulation time">
+          <p id="stage"></p>
+        </div>
+      </section>
+
+      <section class="panel focus" aria-label="Workload details">
+        <div id="noSelection" class="empty" hidden></div>
+        <div id="selection">
+          <div class="focusHead">
+            <h2 id="name"></h2>
+            <span class="badge" id="control"></span>
+          </div>
+          <div id="context"></div>
+          <div class="charts" id="charts">
+            <div class="chart" id="cpuChart"></div>
+            <div class="chart memory" id="memoryChart"></div>
+            <div class="chart" id="scenarioChart" hidden></div>
+          </div>
+        </div>
+        <div id="inspect">
+          <label for="history" id="inspectLabel">Inspect</label>
+          <button id="latest" hidden>Resume</button>
+          <input type="range" min="0" max="0" id="history" aria-label="Inspect a sample and pause the view">
+          <output id="window" for="history"></output>
+        </div>
+        <div id="readings">
+          <dl id="metrics"></dl>
+          <div id="coverage"></div>
+          <details id="identity"><summary>Workload identity</summary><div id="ids"></div></details>
+        </div>
+      </section>
+    </div>
+
+    <div class="lower">
+      <section class="panel events">
+        <div class="eventHead"><h2 id="eventTitle">Controller events</h2><span id="eventNote"></span></div>
+        <ol id="events" aria-label="Most recent events first"></ol>
+        <p class="empty" id="noEvents" hidden></p>
+        <p class="footnote">Counters show totals. The first reading is a baseline. Only changes appear as new events.</p>
+      </section>
+      <section class="panel guide">
+        <h2>How limits work</h2>
+        <details>
+          <summary>CPU throttling</summary>
+          <p>100% equals one busy logical CPU. A job that uses its quota waits until the next scheduling period. Short bursts may exceed the line. The shared slice can also throttle a job.</p>
+        </details>
+        <details>
+          <summary>Memory limit and OOM</summary>
+          <p>Linux tries to reclaim memory near the limit. If that fails, an out-of-memory (OOM) kill can occur. Check the recorded outcome to confirm why a job ended.</p>
+        </details>
+        <details>
+          <summary>Task limit</summary>
+          <p>Tasks include threads. At the limit, Linux can reject attempts to create new processes or threads. Existing tasks can continue.</p>
+        </details>
+        <details>
+          <summary>Wall timeout</summary>
+          <p>Systemd stops a job when its runtime expires. Waiting or throttled time still counts toward this limit. Check the recorded outcome for a timeout.</p>
+        </details>
+      </section>
+    </div>
+    <footer>
+      <span>WSL · Read-only monitor</span>
+      <span>Up to 180 sampled frames per live view. Gaps and dashes indicate unavailable data.</span>
+    </footer>
+  </main>
+</body>
+</html>
