@@ -1,10 +1,12 @@
-# Reading a Delta resource run
+# Reading a WSL Resource Monitor run
 
-Use `bin/delta-resource report JOB_ID` for a completed run. For a live or interrupted run, use `bin/delta-resource status --json` and inspect `lifecycle`, `record_consistent`, `record_issues`, `sample` and `receipt`. The [monitoring guide](MONITOR.md) explains which controls and observations apply on WSL.
+Use `bin/wsl-resource report JOB_ID` for a completed run. For a live or interrupted run, use `bin/wsl-resource status --json` and inspect `lifecycle`, `record_consistent`, `record_issues`, `sample` and `receipt`. The [monitoring guide](MONITOR.md) explains which controls and observations apply on WSL.
 
 ## Where evidence lives
 
-The state root is `$DELTA_RESOURCE_STATE_DIR` when supplied, then `$XDG_STATE_HOME/delta-resource`, otherwise `~/.local/state/delta-resource`. Use a dedicated directory in the Linux filesystem with owner-only permissions. The resolver returns a path. The first creation makes missing directories with mode `0700`. An absent store lists as empty. Existing shared or foreign-owned state directories are refused without changing their permissions.
+Choose the state root with `$WSL_RESOURCE_STATE_DIR`. The legacy `$DELTA_RESOURCE_STATE_DIR` is also accepted; differing nonempty settings are refused. Without an explicit setting, the base is `$XDG_STATE_HOME` or `~/.local/state`. A fresh store uses `wsl-resource` beneath that base. A sole legacy `delta-resource` store continues in place; if both defaults exist, select one explicitly. Nothing is moved or merged. Existing schema and ownership identifiers remain unchanged for compatibility.
+
+Use a dedicated directory in the Linux filesystem with owner-only permissions. The resolver returns a path. The first creation makes missing directories with mode `0700`. An absent store lists as empty. Existing shared or foreign-owned state directories are refused without changing their permissions.
 
 | File below the state root | Content and use |
 |---|---|

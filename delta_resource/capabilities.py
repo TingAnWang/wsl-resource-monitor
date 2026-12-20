@@ -9,7 +9,7 @@ import sys
 
 from . import backend, monitor, records
 
-_STATE_STEP = "Set DELTA_RESOURCE_STATE_DIR to a writable owner-only Linux path without symlinks."
+_STATE_STEP = "Set WSL_RESOURCE_STATE_DIR to a writable owner-only Linux path without symlinks."
 
 
 def _file(path, mode):
@@ -96,9 +96,34 @@ def _orca():
         found = False
     return {
         "status": "cli_found" if found else "unavailable",
-        "next_steps": ["Use sessions status to test discovery."] if found else [
-            "For existing Orca sessions, set ORCA_CLI_COMMAND to the Orca IDE CLI path."],
+        "next_steps": ["Use wsl-resource sessions status to test Orca discovery."] if found else [
+            "Generic process discovery works without Orca. For Orca sessions, set ORCA_CLI_COMMAND to its IDE CLI."],
     }
+
+
+def _processes(platform):
+    """Check procfs prerequisites without scanning processes or inspecting arguments."""
+    proc = monitor._PROC
+    try:
+        accessible = proc.is_dir() and os.access(proc, os.R_OK | os.X_OK)
+    except (OSError, ValueError):
+        accessible = False
+    checks = {
+        "proc_accessible": accessible,
+        "self_stat_readable": _file(proc / "self/stat", os.R_OK),
+        "boot_id_readable": _file(proc / "sys/kernel/random/boot_id", os.R_OK),
+    }
+    supported = platform["linux"] and platform["python_supported"]
+    ready = supported and all(checks.values())
+    steps = []
+    if not supported:
+        steps.append("Run process monitoring under Linux with Python 3.12 or newer.")
+    if not all(checks.values()):
+        steps.append("Check read access to /proc, /proc/self/stat and /proc/sys/kernel/random/boot_id.")
+    if ready:
+        steps.append("Use wsl-resource processes status to sample processes; permissions vary per process.")
+    return {"status": "ready" if ready else "unavailable", **checks, "requires_orca": False,
+            "default_scope": "user", "next_steps": steps}
 
 
 def _nvidia(host):
@@ -214,11 +239,12 @@ def doctor():
         **preflight, "host": host, "platform": platform, "state_directory": state,
         "capabilities": {
             "dashboard": _dashboard(host, platform, state), "controlled_jobs": jobs,
-            "orca": _orca(), "nvidia": _nvidia(host),
+            "processes": _processes(platform), "orca": _orca(), "nvidia": _nvidia(host),
         },
         "limitations": [
             "Read-only preflight. Every launch checks actual job and aggregate kernel limits.",
-            "Only wrapped Linux jobs and ordinary descendants are covered.",
+            "Resource limits apply only to wrapped Linux jobs and their ordinary descendants.",
+            "Process discovery is read-only. Recognition labels do not establish agent identity.",
             "GPU hiding is cooperative. Shared GPU readings cannot establish a per-job quota.",
         ],
     }
@@ -247,7 +273,8 @@ def render_doctor(data):
         f"state {state}   launcher {monitor._label(data['launcher_cgroup'], 180)}",
         monitor.render_status([], host).removesuffix("\nNo jobs."),
         f"Dashboard {features['dashboard']['status']}   controlled jobs {jobs['status']}   "
-        f"Orca (optional) {orca}   NVIDIA (optional) {features['nvidia']['status']}",
+        f"processes {features['processes']['status']}   Orca (optional) {orca}   "
+        f"NVIDIA (optional) {features['nvidia']['status']}",
         "Control preflight " + ("passed" if data["preflight_ok"] else "failed"),
         *data["errors"],
     ]

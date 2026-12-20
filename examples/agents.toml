@@ -1,0 +1,18 @@
+# WSL Resource Monitor reads this file only when given --agent-rules.
+# Keep this file owned by you or root and remove group/other write access.
+version = 1
+include_builtin = true
+
+[[agents]]
+id = "local-assistant"
+label = "Local assistant"
+comm = ["my-assistant", "assistant-cli"]
+exe = ["my-assistant"]
+
+# Optional. Uncomment the whole block to check argument basenames for
+# your own processes whose executable basename is exactly node or nodejs.
+# [[agents]]
+# id = "node-assistant"
+# label = "Node assistant"
+# exe = ["node", "nodejs"]
+# argv_basename = ["assistant-cli.js"]

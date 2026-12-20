@@ -1,10 +1,12 @@
 # Observing existing Orca agents on WSL
 
-From the tool directory, take a snapshot or compare successive samples.
+The Orca adapter maps local agents to process trees. For individual Linux processes without Orca, use [process discovery](PROCESSES.md). The two views can overlap. An exact-name label alone cannot establish Orca session identity.
+
+From the extracted release directory, take a snapshot or compare successive samples. An installed copy can use the executable path printed by the installer.
 
 ```sh
-bin/delta-resource sessions status
-bin/delta-resource sessions monitor --interval 2 --duration 10 --json
+bin/wsl-resource sessions status
+bin/wsl-resource sessions monitor --interval 2 --duration 10 --json
 ```
 
 The first sample establishes a baseline. Later rows can show CPU usage. A question mark or JSON `null` means unknown. The table shows the full session key and the first eight characters of the terminal handle after `term_`. Use the full JSON handle to distinguish similar prefixes. Match an agent or worker by its actual handle or Orca session ID. Names, titles and terminal order cannot establish the role.

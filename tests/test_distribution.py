@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -20,11 +21,12 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import install
+from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.2.0"
-NAME = f"delta-resource-{VERSION}"
+VERSION = "0.3.0"
+NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
 
 
@@ -32,12 +34,13 @@ class DistributionTests(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.prefix = self.base / "user's private tools"
-        self.tool = self.prefix / "bin/delta-resource"
-        self.state = self.prefix / "state/delta-resource"
+        self.tool = self.prefix / "bin/wsl-resource"
+        self.state = self.prefix / "state/wsl-resource"
         # Neither cwd nor PYTHONPATH can supply the installed package.
         (self.base / "delta_resource.py").write_text("raise AssertionError('wrong package')")
-        self.env = dict(os.environ, PYTHONPATH=str(self.base), DELTA_RESOURCE_STATE_DIR=str(self.state),
+        self.env = dict(os.environ, PYTHONPATH=str(self.base), WSL_RESOURCE_STATE_DIR=str(self.state),
                         ORCA_CLI_COMMAND=str(self.base / "absent"))
+        self.env.pop("DELTA_RESOURCE_STATE_DIR", None)
 
     def invoke(self, *cmd, codes=(0,)):
         result = subprocess.run(cmd, cwd=self.base, env=self.env, capture_output=True,
@@ -50,7 +53,7 @@ class DistributionTests(unittest.TestCase):
         return self.invoke(*PYTHON, source / "install.py", "--prefix", self.prefix, *args, codes=codes)
 
     def generation(self):
-        root, = (self.prefix / "lib").glob(f"delta-resource-{VERSION}-*")
+        root, = (self.prefix / "lib").glob(f"wsl-resource-{VERSION}-*")
         return root
 
     def extract(self):
@@ -69,6 +72,8 @@ class DistributionTests(unittest.TestCase):
         directory = source.parent
         project = tomllib.loads((source / "pyproject.toml").read_text())["project"]
         self.assertEqual((project["version"], install.VERSION), (VERSION, VERSION))
+        self.assertEqual(project["name"], "wsl-resource")
+        self.assertEqual(project["scripts"], {"wsl-resource": "delta_resource.cli:main"})
         self.assertEqual(project["readme"], "DISTRIBUTION_README.md")
         self.assertEqual(project["dependencies"], [])
         self.assertEqual((source / "README.md").read_bytes(),
@@ -77,10 +82,13 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual({name for name in files if "/" not in name}, {
             "README.md", "DISTRIBUTION_README.md", "install.py", "pyproject.toml", "MANIFEST.sha256"})
         self.assertEqual({name for name in files if name.startswith(("delta_resource/", "bin/"))},
-                         set(install.RUNTIME))
-        self.assertIn("docs/INSTALL_WSL.md", files)
-        self.assertIn("tests/test_capabilities.py", files)
-        for name in files.keys() - set(install.RUNTIME):
+                         set(install.RUNTIME) | {"bin/delta-resource"})
+        for name in ("docs/INSTALL_WSL.md", "docs/PROCESSES.md", "examples/agents.toml",
+                     "delta_resource/process_monitor.py", "tests/test_capabilities.py",
+                     "tests/test_process_monitor.py", "tests/test_process_cli.py",
+                     "tests/test_process_dashboard.py", "tests/test_process_capabilities.py"):
+            self.assertIn(name, files)
+        for name in files.keys() - set(install.RUNTIME) - {"bin/delta-resource", "examples/agents.toml"}:
             if "/" in name:
                 self.assertRegex(name, r"^(docs/[A-Z_]+\.md|tests/test_[a-z_]+\.(py|js)|scripts/build_release\.py)$")
 
@@ -93,6 +101,7 @@ class DistributionTests(unittest.TestCase):
                          "".join(line(f"{NAME}/{name}", files[name]) for name in sorted(files)))
         self.assertEqual(files["MANIFEST.sha256"].read_text(),
                          "".join(line(name, files[name]) for name in sorted(files) if name != "MANIFEST.sha256"))
+        self.assertEqual(self.invoke(source / "bin/wsl-resource", "--version").stdout.strip(), VERSION)
         self.assertEqual(self.invoke(source / "bin/delta-resource", "--version").stdout.strip(), VERSION)
         # Exercise the same allowlist after extraction, including lookalikes in public folders.
         for extra in ("README.md", "delta_resource/extra.py", "delta_resource/static/extra.js",
@@ -111,10 +120,17 @@ class DistributionTests(unittest.TestCase):
             self.assertIn(f"{shlex.quote(str(self.tool))} {cmd}", output.splitlines())
         source = source.rename(self.base / "source removed from original path")
         self.prefix = self.prefix.rename(self.base / "moved installation")
-        self.tool = self.prefix / "bin/delta-resource"
-        self.state = self.prefix / "state/delta-resource"
-        self.env["DELTA_RESOURCE_STATE_DIR"] = str(self.state)
+        self.tool = self.prefix / "bin/wsl-resource"
+        self.state = self.prefix / "state/wsl-resource"
+        self.env["WSL_RESOURCE_STATE_DIR"] = str(self.state)
         self.assertEqual(self.invoke(self.tool, "--version").stdout.strip(), VERSION)
+        self.assertFalse((self.prefix / "bin/delta-resource").exists())
+        self.assertIn("wsl-resource", self.invoke(self.tool, "--help").stdout)
+        snapshot = json.loads(self.invoke(self.tool, "processes", "status", "--json",
+                                          "--agent-rules", source / "examples/agents.toml").stdout)
+        self.assertEqual(snapshot["schema"], "resource-monitor/process-observation-v1")
+        self.assertEqual(snapshot["scope"], "user")
+        self.assertIn("sampled", snapshot["coverage"])
         result = self.invoke(self.tool, "doctor", "--json", codes=(0, 1))
         data = json.loads(result.stdout)
         self.assertEqual(result.returncode, 0 if data["preflight_ok"] else 1)
@@ -127,7 +143,7 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse(list((self.prefix / "lib").iterdir()))
 
     def check_dashboard(self, source):
-        proc = subprocess.Popen([self.tool, "dashboard", "--port", "0"], env=self.env,
+        proc = subprocess.Popen([self.tool, "dashboard", "--port", "0", "--discovery", "process"], env=self.env,
                                 cwd=self.base, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True)
         try:
@@ -153,6 +169,8 @@ class DistributionTests(unittest.TestCase):
             auth = {"Authorization": "Bearer " + url.fragment.removeprefix("token=")}
             frame = json.loads(request("/api/snapshot", headers=auth))
             self.assertEqual(frame["schema"], "delta-resource/dashboard-v1")
+            self.assertIn("processes", frame)
+            self.assertEqual(frame["process_discovery"]["mode"], "process")
         finally:
             proc.send_signal(signal.SIGINT)
             try:
@@ -164,6 +182,8 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 130, err)
 
     def test_replacement_and_uninstall_preserve_history_and_unrelated_files(self):
+        self.env.pop("WSL_RESOURCE_STATE_DIR")
+        self.env["XDG_STATE_HOME"] = str(self.state.parent)
         self.installer()
         old = self.generation()
         self.invoke(self.tool, "sessions", "monitor", "--interval", "0.1", "--duration", "0.1",
@@ -183,6 +203,109 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual([p.read_text() for p in extra], ["unrelated"] * len(extra))
         self.assertFalse(self.tool.exists())
         self.assertFalse((root / install.MARKER).exists())
+
+    def test_state_resolution_preserves_legacy_store_and_refuses_ambiguity(self):
+        home = self.base / "private state"
+        current, old = home / "wsl-resource", home / "delta-resource"
+        with patch.dict(os.environ, XDG_STATE_HOME=str(home)):
+            os.environ.pop("WSL_RESOURCE_STATE_DIR", None)
+            os.environ.pop("DELTA_RESOURCE_STATE_DIR", None)
+            self.assertEqual(records.default_state_dir(), current)
+            self.assertFalse(home.exists())
+            old.mkdir(mode=0o700, parents=True)
+            self.assertEqual(records.default_state_dir(), old)
+            current.mkdir(mode=0o700)
+            with self.assertRaisesRegex(ValueError, "WSL_RESOURCE_STATE_DIR"):
+                records.default_state_dir()
+            os.environ["DELTA_RESOURCE_STATE_DIR"] = str(old)
+            self.assertEqual(records.default_state_dir(), old)
+            os.environ["WSL_RESOURCE_STATE_DIR"] = str(old)
+            self.assertEqual(records.default_state_dir(), old)
+            os.environ["WSL_RESOURCE_STATE_DIR"] = str(current)
+            with self.assertRaisesRegex(ValueError, "WSL_RESOURCE_STATE_DIR.*DELTA_RESOURCE_STATE_DIR"):
+                records.default_state_dir()
+            del os.environ["DELTA_RESOURCE_STATE_DIR"]
+            self.assertEqual(records.default_state_dir(), current)
+            del os.environ["WSL_RESOURCE_STATE_DIR"]
+            old.rmdir()
+            self.assertEqual(records.default_state_dir(), current)
+            old.symlink_to(home / "missing")
+            with self.assertRaisesRegex(ValueError, "WSL_RESOURCE_STATE_DIR"):
+                records.default_state_dir()
+
+    def test_installed_state_conflict_and_unrelated_old_command(self):
+        other = self.prefix / "bin/delta-resource"
+        self.prefix.mkdir(mode=0o700)
+        other.parent.mkdir(mode=0o700)
+        other.write_bytes(b"unrelated")
+        self.installer()
+        self.env["DELTA_RESOURCE_STATE_DIR"] = str(self.base / "other")
+        result = self.invoke(self.tool, "sessions", "report", "--json", codes=(125,))
+        self.assertIn("WSL_RESOURCE_STATE_DIR", result.stderr)
+        self.assertIn("DELTA_RESOURCE_STATE_DIR", result.stderr)
+        # A process-only command has no dependency on the record store.
+        snapshot = json.loads(self.invoke(self.tool, "processes", "status", "--json").stdout)
+        self.assertEqual(snapshot["scope"], "user")
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.base / "other").exists())
+        self.installer("--uninstall")
+        self.assertEqual(other.read_bytes(), b"unrelated")
+
+    def test_migrate_with_matching_020_uninstaller(self):
+        # The old archive is deliberately not nested inside the new one.
+        filename = "delta-resource-0.2.0.tar.gz"
+        for directory in (ROOT / "dist", ROOT / "downloads/v0.2.0"):
+            archive = directory / filename
+            if archive.is_file():
+                break
+        else:
+            self.skipTest("Cross-version check needs the original 0.2.0 archive in dist/")
+        payload = archive.read_bytes()
+        self.assertEqual(hashlib.sha256(payload).hexdigest(),
+                         "7739ee6df08e82d006c6e7f0311697594b72cd5a3900ea66ceeabb5f5fe70bc7")
+        with tarfile.open(fileobj=io.BytesIO(payload)) as bundle:
+            bundle.extractall(self.base, filter="data")
+        previous = self.base / "delta-resource-0.2.0"
+        old_command = self.prefix / "bin/delta-resource"
+        old_store = self.state.parent / "delta-resource"
+        self.env.pop("WSL_RESOURCE_STATE_DIR")
+        self.env["XDG_STATE_HOME"] = str(self.state.parent)
+        self.installer(source=previous)
+        self.assertEqual(self.invoke(old_command, "--version").stdout.strip(), "0.2.0")
+        self.invoke(old_command, "sessions", "monitor", "--interval", "0.1", "--duration", "0.1",
+                    "--record", "--json")
+        # Use the original record writer to make an offline manifest, with no job launch.
+        self.invoke(*PYTHON, "-c", textwrap.dedent("""\
+            import sys
+            sys.path.insert(0, sys.argv[1])
+            from delta_resource import __version__, records
+            assert __version__ == "0.2.0"
+            records.RunRecord.create(records.default_state_dir(), {
+                "job_id": "legacy-fixture", "name": "offline", "tool_version": __version__,
+            })
+        """), previous)
+        history = {p: p.read_bytes() for p in old_store.rglob("*") if p.is_file()}
+        self.assertTrue(history)
+
+        # A mismatched uninstaller has no authority over the old command.
+        self.installer("--uninstall", codes=(2,))
+        self.assertEqual(self.invoke(old_command, "--version").stdout.strip(), "0.2.0")
+        self.installer("--uninstall", source=previous)
+        self.assertFalse(old_command.exists())
+        self.installer()
+        self.assertEqual(self.invoke(self.tool, "--version").stdout.strip(), VERSION)
+        self.assertFalse(old_command.exists())
+        for override in (None, "DELTA_RESOURCE_STATE_DIR", "WSL_RESOURCE_STATE_DIR"):
+            if override:
+                self.env[override] = str(old_store)
+            data = json.loads(self.invoke(self.tool, "sessions", "report", "--json").stdout)
+            self.assertTrue(data["coverage"]["observation_log"]["present"])
+            self.assertEqual([job["job_id"] for job in data["unassigned_jobs"]], ["legacy-fixture"])
+            if override:
+                del self.env[override]
+        self.installer("--uninstall")
+        self.assertFalse(self.state.exists())
+        self.assertEqual({p: p.read_bytes() for p in old_store.rglob("*") if p.is_file()}, history)
 
     def test_python_and_platform_rejected_before_writes(self):
         for action, message in (("sys.version_info=(3, 11, 9)", "Python 3.12"),
@@ -255,7 +378,7 @@ class DistributionTests(unittest.TestCase):
         self.installer()
         root = self.generation()
         # Even a name resembling installer staging does not establish ownership.
-        alias = self.tool.parent / ".delta-resource-unrelated"
+        alias = self.tool.parent / ".wsl-resource-unrelated"
         alias.hardlink_to(self.tool)
         self.installer(codes=(2,))
         self.installer("--uninstall", codes=(2,))
@@ -295,7 +418,7 @@ class DistributionTests(unittest.TestCase):
         unlink = os.unlink
 
         def fail_cleanup(path, *args, **kwargs):
-            if Path(path).name.startswith(".delta-resource-") and self.tool.exists():
+            if Path(path).name.startswith(".wsl-resource-") and self.tool.exists():
                 raise OSError(errno.EIO, "staging cleanup failed")
             return unlink(path, *args, **kwargs)
 

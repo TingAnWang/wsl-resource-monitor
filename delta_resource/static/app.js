@@ -18,6 +18,8 @@
   const elapsed = t => pad(Math.floor(t / 60)) + ":" + pad(t % 60);
   const MiB = 1024 ** 2;
   const capacity = 180;
+  const processCap = 512;
+  const pageSize = 25;
   const schema = "delta-resource/dashboard-v1";
 
   function bytes(value) {
@@ -30,6 +32,8 @@
     }
     return number(value) + " " + units[unit];
   }
+  const rate = value => known(value) ? bytes(value) + "/s" : dash;
+  const identifier = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : dash;
 
   function time(timestamp, date = false) {
     const d = new Date(timestamp);
@@ -83,6 +87,53 @@
     };
   }
 
+  // A PID locates a row within one sample. Pin selections and join history
+  // only with the stronger instance identity. Unkeyed readings stand alone.
+  function processSample(data) {
+    const info = data.process_discovery;
+    if (!info && !Array.isArray(data.processes)) return null;
+    const raw = list(data.processes);
+    const status = info?.status || (Array.isArray(data.processes) ? "ok" : "unavailable");
+    const rows = new Map();
+    const duplicates = new Set();
+    if (status === "ok" || status === "partial") {
+      for (const item of raw.slice(0, processCap)) {
+        const pid = item?.pid;
+        if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+        if (rows.has(pid)) {
+          duplicates.add(pid);
+          continue;
+        }
+        const instance = validText(item.instance_key) && item.instance_key.trim() ? item.instance_key : null;
+        const recognition = ["matched", "ambiguous", "none"].includes(item.recognition_status) ?
+          item.recognition_status : "unavailable";
+        const source = item.recognition_source === "builtin" ? "Built-in" :
+          item.recognition_source === "custom" ? "Custom" : "Unknown";
+        const label = recognition === "matched" && validText(item.agent_label) ? item.agent_label : null;
+        const m = item.metrics || {};
+        rows.set(pid, {
+          key: "process/" + pid + (instance ? "/id/" + instance : "/frame/" + data.sequence),
+          process: true, active: true, instance, pid, ppid: item.ppid, uid: item.uid,
+          name: validText(item.name) ? item.name : "Unnamed process",
+          recognition, source, label, coverage: list(item.coverage).filter(validText),
+          metrics: {
+            cpu_percent_one_core: m.cpu_percent_one_core, cpu_percent_machine: m.cpu_percent_machine,
+            memory_bytes: m.memory_bytes, tasks: m.tasks, read_bytes_per_second: m.read_bytes_per_second,
+            write_bytes_per_second: m.write_bytes_per_second
+          }
+        });
+      }
+    }
+    for (const pid of duplicates) rows.delete(pid);
+    const notes = list(info?.coverage).filter(validText);
+    if (duplicates.size) notes.push("Duplicate PIDs omitted.");
+    return {
+      rows, status, mode: info?.mode, scope: info?.scope, notes,
+      seen: info?.total_seen, sampled: info?.sampled, returned: info?.returned,
+      truncated: info?.truncated === true || raw.length > processCap
+    };
+  }
+
   // Device indexes can change. Give ambiguous or unkeyed rows a reference
   // valid for a single sample so they can never extend a trend.
   function gpuDevices(data) {
@@ -109,15 +160,17 @@
     rows.sort((a, b) => Number(b.active) - Number(a.active));
     return {
       sequence: data.sequence, timestamp: data.timestamp_utc, interval: data.interval_seconds,
+      gapAfter: data.sampling.status === "error",
       host: data.host || {}, devices: gpuDevices(data), aggregate: data.aggregate,
       events: list(data.events).filter(e => e?.message),
       warnings: list(data.sampling.warnings).filter(validText),
-      rows: new Map(rows.map(row => [row.key, row]))
+      rows: new Map(rows.map(row => [row.key, row])), discovery: processSample(data)
     };
   }
 
   const live = {
     frames: [], paused: null, sequences: [], filter: "all", selected: null,
+    process: { selected: null, page: 0, sort: "cpu_percent_one_core", descending: true, query: "", agentsOnly: false },
     gpuRef: null, gpuPinned: false,
     sequence: -1, interval: 2, state: "connecting", sampleAt: null, received: null,
     warnings: []
@@ -178,6 +231,8 @@
       live.frames = [];
       live.paused = null;
       live.selected = null;
+      live.process.selected = null;
+      live.process.page = 0;
       live.gpuRef = null;
       live.gpuPinned = false;
       live.sampleAt = null;
@@ -187,13 +242,18 @@
     if (known(data.interval_seconds) && data.interval_seconds > 0) live.interval = data.interval_seconds;
     live.warnings = list(data.sampling.warnings).filter(validText);
     if (changed) live.received = now;
+    // A failed probe republishes the last sample. Mark its outgoing edge
+    // once, even if healthy duplicate polls arrive before the next sequence.
+    const latest = live.frames.at(-1);
+    const duplicate = latest?.sequence === data.sequence;
+    if (duplicate && live.state === "error") latest.gapAfter = true;
     if (live.state === "waiting" || (live.state === "error" && !data.timestamp_utc)) {
       if (!simulating && !live.paused && !live.frames.length) renderLive();
       return;
     }
     if (changed || live.sampleAt === null) live.sampleAt = known(age) ? now - age * 1000 : null;
     else if (known(age)) live.sampleAt = Math.min(live.sampleAt, now - age * 1000);
-    if (live.frames.at(-1)?.sequence === data.sequence) return;
+    if (duplicate) return;
     live.frames.push(frameFor(data));
     // A paused sample occupies one of the same 180 slots. Only its sequence
     // numbers and cursor are retained for the slider, never a second history.
@@ -374,18 +434,65 @@
       "Capacity " + vram(gpu.memory_total_bytes), gpu.memory_total_bytes);
   }
 
+  function matchesProcess(row) {
+    const { query, agentsOnly } = live.process;
+    if (agentsOnly && row.recognition !== "matched") return false;
+    if (!query) return true;
+    if (/^[0-9]+$/.test(query)) return String(row.pid) === query;
+    return row.name.toLowerCase().includes(query) || row.label?.toLowerCase().includes(query);
+  }
+
+  function processPage(discovery) {
+    const state = live.process;
+    const scope = discovery.scope === "user" ? "Current Linux user" :
+      discovery.scope === "all-readable" ? "All readable Linux processes" : "Scope unknown";
+    $("processScope").textContent = scope + " · " + number(discovery.seen) + " seen · " +
+      number(discovery.sampled) + " sampled · " + number(discovery.returned) + " returned";
+    const notes = [];
+    if (discovery.status === "partial") notes.push("Partial coverage.");
+    if (discovery.status === "unavailable") notes.push("Process discovery unavailable.");
+    if (discovery.truncated) notes.push("Truncated list. Some processes are missing.");
+    notes.push(...discovery.notes.map(words));
+    $("processNotice").textContent = notes.join(" ");
+    $("processNotice").hidden = !notes.length;
+
+    const matches = Array.from(discovery.rows.values()).filter(matchesProcess);
+    matches.sort((a, b) => {
+      const left = a.metrics[state.sort], right = b.metrics[state.sort];
+      if (known(left) !== known(right)) return known(left) ? -1 : 1;
+      if (known(left) && left !== right) return state.descending ? right - left : left - right;
+      return a.pid - b.pid;
+    });
+    const count = matches.length;
+    state.page = Math.min(state.page, Math.max(0, Math.ceil(count / pageSize) - 1));
+    const start = state.page * pageSize;
+    const visible = matches.slice(start, start + pageSize);
+    const selected = state.selected ? matches.find(row => row.key === state.selected.key) : visible[0];
+    if (selected) state.selected = { key: selected.key, pid: selected.pid };
+    const summary = count ? (start + 1) + "–" + (start + visible.length) + " of " + count : "0 matches";
+    if ($("processResults").textContent !== summary) $("processResults").textContent = summary;
+    $("processPrev").disabled = start === 0;
+    $("processNext").disabled = start + pageSize >= count;
+    $("processPrev").hidden = $("processNext").hidden = count <= pageSize;
+    $("locateProcess").hidden = !selected || visible.includes(selected);
+    $("processPages").hidden = count <= pageSize && !state.query && !state.agentsOnly;
+    state.selectedPage = selected ? Math.floor(matches.indexOf(selected) / pageSize) : 0;
+    const empty = discovery.status === "unavailable" ? "Waiting for process readings." :
+      discovery.rows.size ? "No matches in this sample. Try a different name, PID or agent filter." :
+        "No processes returned for this scope.";
+    return { visible, selected, empty };
+  }
+
+  function processBadge(row) {
+    if (row.recognition === "matched") return "Rule · " + (row.label || "Unlabeled");
+    if (row.recognition === "ambiguous") return "Ambiguous match";
+    if (row.recognition === "unavailable") return "Match unknown";
+    return "";
+  }
+
   // Keep row buttons mounted across polls so keyboard focus survives live updates.
   const rowNodes = new Map();
-  function renderTable(frame) {
-    const rows = frame ? Array.from(frame.rows.values()) : [];
-    const jobs = rows.filter(r => r.job);
-    $("allCount").textContent = rows.length;
-    $("jobCount").textContent = jobs.length;
-    $("sessionCount").textContent = rows.length - jobs.length;
-    const visible = rows.filter(row => live.filter === "all" || row.job === (live.filter === "jobs"));
-    const selected = visible.find(row => row.key === live.selected) ||
-      (live.paused && live.selected ? null : visible[0]);
-    if (selected) live.selected = selected.key;
+  function renderRows(visible, selected, message) {
     const table = $("rows");
     const keys = new Set(visible.map(row => row.key));
     for (const [key, tr] of rowNodes) {
@@ -399,9 +506,10 @@
       if (!tr) {
         tr = node("tr");
         const button = node("button");
-        const key = row.key;
+        const { key, pid } = row;
         tr.addEventListener("click", () => {
-          live.selected = key;
+          if (pid) live.process.selected = { key, pid };
+          else live.selected = key;
           renderLive();
         });
         tr.append(node("td"), node("td"), node("td"));
@@ -411,26 +519,78 @@
       if (table.children[index] !== tr) table.insertBefore(tr, table.children[index] || null);
       const button = tr.cells[0].firstChild;
       const title = node("span");
-      const scope = row.archived ? "Job record" : row.job ? "Controlled" : "Observe only";
-      title.append(node("strong", "", row.name), node("small", "", scope + " · " + row.state));
-      button.replaceChildren(icon(row.job ? "job" : "terminal"), title);
-      button.title = row.id;
+      const scope = row.archived ? "Job record" : row.job ? "Controlled" : "Orca · Observe only";
+      const caption = row.process ? "PID " + row.pid : scope + " · " + row.state;
+      title.append(node("strong", "", row.name), node("small", "", caption));
+      if (row.process) {
+        const badge = processBadge(row);
+        if (badge) title.append(node("small", "ruleLabel", badge));
+        button.replaceChildren(title);
+        button.title = [row.name, caption, badge].filter(Boolean).join(" · ");
+      } else {
+        button.replaceChildren(icon(row.job ? "job" : "terminal"), title);
+        button.title = row.id;
+      }
       pressed(button, row === selected);
       tr.className = row === selected ? "selected" : "";
       // A final reading isn't comparable with current interval rates.
       tr.cells[1].textContent = row.archived ? "Past" : percent(row.metrics.cpu_percent_one_core);
       tr.cells[2].textContent = row.archived ? dash : bytes(row.metrics.memory_bytes);
+      if (row.process) {
+        tr.cells[1].append(node("small", "", "Read " + rate(row.metrics.read_bytes_per_second)));
+        tr.cells[2].append(node("small", "", "Write " + rate(row.metrics.write_bytes_per_second)));
+      }
     });
     $("table").hidden = !visible.length;
     const empty = $("noRows");
     empty.hidden = Boolean(visible.length);
-    if (!visible.length) {
-      empty.textContent = !frame ? "No live samples loaded yet." : live.filter === "jobs" ?
-        "No controlled jobs in this sample. Jobs launched under Delta appear here." : live.filter === "sessions" ?
-        "No Orca sessions in this sample. Check the CLI connection if you expected one." :
-        "No sessions or jobs in this sample. Workloads appear here when detected.";
-    }
+    if (!visible.length) empty.textContent = message;
     return selected;
+  }
+
+  const scopes = ["all", "processes", "sessions", "jobs"];
+  function renderTable(frame) {
+    const discovery = frame?.discovery;
+    const enabled = discovery && discovery.status !== "disabled";
+    // The legacy All view combines the two original lists. Keep process
+    // observations separate so they cannot be counted again as sessions.
+    if (enabled && live.filter === "all") live.filter = "processes";
+    if (!enabled && live.filter === "processes") live.filter = "all";
+    $("all").hidden = Boolean(enabled);
+    $("processes").hidden = !enabled;
+    for (const id of scopes) pressed($(id), id === live.filter);
+    const processes = live.filter === "processes";
+    $("processTools").hidden = !processes;
+    $("processPages").hidden = true;
+    $("nameColumn").textContent = processes ? "Name / PID" : "Name / status";
+    $("memoryColumn").textContent = processes ? "RSS" : "Memory";
+    $("table").className = processes ? "processTable" : "";
+    $("table").dataset.sort = processes ? live.process.sort : "";
+    const rows = frame ? Array.from(frame.rows.values()) : [];
+    const jobs = rows.filter(r => r.job);
+    $("allCount").textContent = rows.length;
+    $("jobCount").textContent = jobs.length;
+    $("sessionCount").textContent = rows.length - jobs.length;
+    $("processCount").textContent = discovery?.status === "unavailable" ? dash : discovery?.rows.size || 0;
+    if (processes) {
+      $("scopeNote").textContent = "Rule matches suggest agents without verifying identity. Shared RSS may overlap. " +
+        "Storage I/O rates can differ from physical disk activity. After a parent waits for a child, " +
+        "the parent’s counters may include I/O already shown in the child’s row.";
+      const page = processPage(discovery);
+      return renderRows(page.visible, page.selected, page.empty);
+    }
+    $("scopeNote").textContent = "Session RSS can overlap. Jobs use cgroup charges. Keep these scopes separate." +
+      (discovery?.status === "disabled" ? " Process discovery is off." : "");
+    const visible = rows.filter(row => live.filter === "all" || row.job === (live.filter === "jobs"));
+    const selected = visible.find(row => row.key === live.selected) ||
+      (live.paused && live.selected ? null : visible[0]);
+    if (selected) live.selected = selected.key;
+    const empty = !frame ? "No live samples loaded yet." : live.filter === "jobs" ?
+      "No controlled jobs in this sample. Jobs launched with wsl-resource run appear here." :
+      live.filter === "sessions" && discovery?.mode === "process" ? "Orca discovery is off in process mode." :
+      live.filter === "sessions" ? "No Orca sessions in this sample. Check the CLI connection if you expected one." :
+      "No sessions or jobs in this sample. Workloads appear here when detected.";
+    return renderRows(visible, selected, empty);
   }
 
   // Omit disconnected samples entirely from a path. A changed session instance,
@@ -438,13 +598,13 @@
   function gapBefore(frames, index) {
     const frame = frames[index];
     const prev = frames[index - 1];
-    return !prev || frame.sequence !== prev.sequence + 1 ||
+    return !prev || prev.gapAfter || frame.sequence !== prev.sequence + 1 ||
       Date.parse(frame.timestamp) - Date.parse(prev.timestamp) > frame.interval * 3000;
   }
 
   function trend(frames, current) {
     return frames.map((frame, i) => {
-      const row = frame.rows.get(current.key);
+      const row = current.process ? frame.discovery?.rows.get(current.pid) : frame.rows.get(current.key);
       const same = row && row.active && (row.job ||
         (row.instance && row.instance === current.instance) || row === current);
       return { row: same ? row : null, gap: gapBefore(frames, i), label: time(frame.timestamp) };
@@ -517,7 +677,12 @@
       add("Last CPU / core", percent(m.cpu_percent_one_core), percent(row.limits.cpu_percent_one_core));
       add("Last charge", bytes(m.memory_bytes), bytes(row.limits.memory_bytes));
     }
-    if (row.job) {
+    if (row.process) {
+      add("PID", identifier(row.pid));
+      add("Threads", number(m.tasks));
+      add("Parent PID", identifier(row.ppid));
+      add("User ID", identifier(row.uid));
+    } else if (row.job) {
       const prefix = row.archived ? "Last " : "";
       add(prefix + "Tasks", number(m.tasks), number(row.limits.tasks));
       add("Peak charge", bytes(m.memory_peak_bytes));
@@ -534,7 +699,19 @@
     $("metrics").replaceChildren(...fields);
   }
 
-  function details(row, points, index) {
+  function processMessage(frame) {
+    const selected = live.process.selected;
+    if (!selected) return ["No process selected", "Select a process to inspect its usage and coverage."];
+    const row = frame?.discovery?.rows.get(selected.pid);
+    const pid = "PID " + selected.pid;
+    if (!row) return [pid + " absent from this sample",
+      "The process may have exited or been missed. Inspect nearby samples or select another row."];
+    if (row.key !== selected.key) return [pid + " has a different or unverified identity",
+      "The previous selection stays separate. Select the current row to inspect this process."];
+    return [pid + " outside the current filters", "Change the filters or select another process."];
+  }
+
+  function details(row, points, index, frames = []) {
     $("selection").hidden = !row;
     $("readings").hidden = !row;
     $("noSelection").hidden = Boolean(row);
@@ -545,11 +722,16 @@
     }
     $("scenarioChart").hidden = true;
     $("scenarioChart").replaceChildren();
+    for (const id of ["readChart", "writeChart"]) {
+      $(id).hidden = !row?.process;
+      if (!row?.process) $(id).replaceChildren();
+    }
     if (!row) {
       for (const id of ["name", "control", "context", "metrics", "coverage", "ids"]) $(id).replaceChildren();
-      const empty = live.paused && live.selected ? "Workload absent from this sample" : "No workload selected";
-      $("noSelection").replaceChildren(icon("activity"), node("h2", "", empty),
-        node("p", "", "Select a session or job to inspect it here. Try Simulation to explore the limits with illustrative data."));
+      const [heading, hint] = live.filter === "processes" ? processMessage(frames[index]) :
+        [live.paused && live.selected ? "Workload absent from this sample" : "No workload selected",
+          "Select a session or job to inspect it here. Try Simulation to explore the limits with illustrative data."];
+      $("noSelection").replaceChildren(icon("activity"), node("h2", "", heading), node("p", "", hint));
       return;
     }
     $("name").textContent = row.name;
@@ -557,7 +739,13 @@
       row.inconsistent ? "Inconsistent" : row.job ? "Controlled job" : "Observe only";
     const context = [];
     if (simulating) context.push("Illustrative job", row.state, "8 logical CPUs");
-    else if (row.inconsistent) context.push("Conflicting records. Readings, outcome and limits withheld.");
+    else if (row.process) {
+      context.push("PID " + row.pid, "Individual Linux process");
+      if (row.recognition === "matched") context.push("Agent candidate · " + (row.label || "Unlabeled"),
+        row.source + " rule");
+      else if (row.recognition === "ambiguous") context.push("Ambiguous agent match");
+      else context.push(row.recognition === "none" ? "No agent rule matched" : "Agent recognition unavailable");
+    } else if (row.inconsistent) context.push("Conflicting records. Readings, outcome and limits withheld.");
     else if (row.job) {
       context.push((row.archived ? "Historical outcome · " : "Status · ") + row.state,
         row.source || "No verified limits");
@@ -571,19 +759,37 @@
         percent(row.metrics.cpu_percent_machine) + " of machine");
       chart($("memoryChart"), points, index, "memory_bytes", row.job ? "Memory charge" : "Sampled RSS", bytes,
         row.job ? "Cgroup, including cache" : "Shared pages may overlap");
+      if (row.process) {
+        chart($("readChart"), points, index, "read_bytes_per_second", "Storage read", rate, "");
+        chart($("writeChart"), points, index, "write_bytes_per_second", "Storage write", rate, "");
+      }
     }
     metrics(row);
-    $("coverage").textContent = row.coverage.map(words).join(" · ");
+    const notes = row.coverage.map(words);
+    if (row.process) {
+      if (!row.instance) notes.unshift("Unverified instance. Only this sample is shown.");
+      else if (frames.some(frame => {
+        const prior = frame.discovery?.rows.get(row.pid);
+        return prior?.instance && prior.instance !== row.instance;
+      })) notes.unshift("The recorded identity changed for this PID. Charts follow only the selected instance.");
+    }
+    $("coverage").textContent = notes.join(" · ");
     $("identity").hidden = simulating;
-    $("ids").textContent = simulating ? "" : (row.job ? "Job " : "Session ") + row.id +
-      (row.session ? " · Declared session " + row.session : "");
+    if (row.process) {
+      $("ids").textContent = "PID " + row.pid + " · Instance " + (row.instance || "unknown") +
+        ". CPU, RSS and thread count describe this process. The monitor does not sum child processes recursively. " +
+        "A recognition rule cannot verify ownership or grant control.";
+    } else {
+      $("ids").textContent = simulating ? "" : (row.job ? "Job " : "Session ") + row.id +
+        (row.session ? " · Declared session " + row.session : "");
+    }
   }
 
   function events(items) {
     const shown = items.slice(-50).reverse();
     $("eventTitle").textContent = simulating ? "Simulation events" : "Controller events";
     $("eventNote").textContent = simulating ? "Illustrative only" :
-      items.length > shown.length ? "Latest 50 · Local time" : "All scopes · Local time";
+      items.length > shown.length ? "Latest 50 · Local time" : "Orca and jobs · Local time";
     $("events").replaceChildren(...shown.map(e => {
       const item = node("li", ["warning", "error"].includes(e.severity) ? e.severity : "");
       const text = node("div");
@@ -622,7 +828,7 @@
       slider.setAttribute("aria-valuetext", time(frame?.timestamp, true));
     }
     $("window").textContent = time(frame?.timestamp) + " · " + frames.length + " / " + capacity;
-    details(row, row?.active ? trend(frames, row) : [], index);
+    details(row, row?.active ? trend(frames, row) : [], index, frames);
     events(frame?.events || []);
   }
 
@@ -749,14 +955,44 @@
     health();
   }
 
-  for (const filter of ["all", "sessions", "jobs"]) {
+  for (const filter of scopes) {
     $(filter).addEventListener("click", () => {
       if (live.filter !== filter) live.selected = null;
       live.filter = filter;
-      for (const id of ["all", "sessions", "jobs"]) pressed($(id), id === filter);
+      $("workloadScroll").scrollTop = 0;
       renderLive();
     });
   }
+  function showProcessPage(page) {
+    live.process.page = page;
+    $("workloadScroll").scrollTop = 0;
+    renderLive();
+  }
+  function filterProcesses() {
+    live.process.query = $("processSearch").value.trim().toLowerCase();
+    live.process.agentsOnly = $("agentsOnly").checked;
+    const selected = live.process.selected;
+    const row = (live.paused || live.frames.at(-1))?.discovery?.rows.get(selected?.pid);
+    if (!row || !matchesProcess(row)) live.process.selected = null;
+    showProcessPage(0);
+  }
+  $("processSearch").addEventListener("input", filterProcesses);
+  $("agentsOnly").addEventListener("change", filterProcesses);
+  $("processSort").addEventListener("change", event => {
+    live.process.sort = event.target.value;
+    showProcessPage(0);
+  });
+  $("processOrder").addEventListener("click", () => {
+    live.process.descending = !live.process.descending;
+    $("processOrder").textContent = live.process.descending ? "High first ↓" : "Low first ↑";
+    showProcessPage(0);
+  });
+  $("processPrev").addEventListener("click", () => showProcessPage(live.process.page - 1));
+  $("processNext").addEventListener("click", () => showProcessPage(live.process.page + 1));
+  $("locateProcess").addEventListener("click", () => {
+    showProcessPage(live.process.selectedPage);
+    rowNodes.get(live.process.selected?.key)?.scrollIntoView?.({ block: "nearest" });
+  });
   $("freeze").addEventListener("click", () => {
     live.paused = live.paused ? null : live.frames.at(-1);
     renderLive();

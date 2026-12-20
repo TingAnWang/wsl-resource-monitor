@@ -1,12 +1,12 @@
 # Session records and reporting
 
-Use `bin/delta-resource` from the tool directory. The first command below saves observations of existing local processes. The remaining commands read saved evidence without launching jobs or running discovery. Substitute a key from your own report.
+Use `bin/wsl-resource` from the tool directory. The first command below saves observations of existing local Orca sessions. The remaining commands read saved evidence without launching jobs or running discovery. Substitute a key from your own report. Generic `processes` observations are separate and are not saved in this history.
 
 ```sh
-bin/delta-resource sessions monitor --interval 2 --duration 10 --record
-bin/delta-resource sessions report
-bin/delta-resource sessions report declared:review-42 --json
-bin/delta-resource sessions report orca:ID --json
+bin/wsl-resource sessions monitor --interval 2 --duration 10 --record
+bin/wsl-resource sessions report
+bin/wsl-resource sessions report declared:review-42 --json
+bin/wsl-resource sessions report orca:ID --json
 ```
 
 **Read the two histories separately.** A controlled command may already be a descendant in one or more sampled trees. Adding those measurements would count the same CPU time twice. There is no grand total. JSON `null` and the text `unknown` mean a measurement could not be established. A measured zero remains zero.
@@ -58,7 +58,7 @@ For example, two jobs lasting four and six seconds with two seconds of overlap c
 
 ## Storage, retention and failure handling
 
-Only `sessions monitor --record` requests observation persistence. Ordinary jobs still create their existing manifests, events and receipts. The private Linux state root is `$DELTA_RESOURCE_STATE_DIR` when set, otherwise `$XDG_STATE_HOME/delta-resource` or `~/.local/state/delta-resource`.
+Only `sessions monitor --record` requests observation persistence. Ordinary jobs still create their existing manifests, events and receipts. Choose the private Linux state root with `$WSL_RESOURCE_STATE_DIR`; the legacy `$DELTA_RESOURCE_STATE_DIR` remains supported. Without either, a new store uses `$XDG_STATE_HOME/wsl-resource` or `~/.local/state/wsl-resource`. A sole legacy default continues in place. Conflicting explicit settings or two existing defaults require an explicit choice; nothing is moved or merged. See [state selection](INSTALL_WSL.md#choose-a-record-directory).
 
 The fixed relative path is `.session-observations/observations.jsonl`. New directories use mode `0700` and the log uses `0600`. The store checks ownership and private permissions, walks directories without following links, rejects nonregular or multiply linked files, and rechecks the path after locking. Separate writers serialize on the observation file. Readers copy a bounded view under a shared file lock and release it before parsing. Ordinary job reads and stops never acquire this lock. Each job is read under its own existing lock, so a report can span concurrent updates.
 

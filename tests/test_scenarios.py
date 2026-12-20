@@ -26,7 +26,7 @@ from delta_resource import backend, cli, config, monitor, records, runner
 
 
 LIVE = os.getenv("DELTA_RESOURCE_SCENARIO_TESTS") == "1"
-TOOL = ROOT / "bin/delta-resource"
+TOOL = ROOT / "bin/wsl-resource"
 MIB = 2**20
 GROUP = (60, 256, 24)
 # CPU percent of one logical CPU, memory MiB, tasks, service runtime seconds.
@@ -340,7 +340,7 @@ class Offline(Checks):
         path.chmod(0o600)
         path.write_text(json.dumps(data))
         with patch.object(monitor, "probe_host", return_value={}), redirect_stdout(io.StringIO()) as out, \
-                patch.dict(os.environ, DELTA_RESOURCE_STATE_DIR=str(self.state)):
+                patch.dict(os.environ, WSL_RESOURCE_STATE_DIR="", DELTA_RESOURCE_STATE_DIR=str(self.state)):
             row, = cli.snapshot(self.state, {})["jobs"]
             self.check("status", "inconsistent", row["status"])
             self.check("verified outcome", None, row["outcome"])
@@ -564,7 +564,7 @@ class _Service:
                                              wall_seconds=self.wall, released=False)
         self.proc = self.row = None
         self.fds = {}
-        self.env = {**os.environ, "DELTA_RESOURCE_STATE_DIR": str(self.state)}
+        self.env = {**os.environ, "WSL_RESOURCE_STATE_DIR": str(self.state), "DELTA_RESOURCE_STATE_DIR": str(self.state)}
 
     def start(self):
         with (self.state / "diagnostic").open("wb") as stderr:

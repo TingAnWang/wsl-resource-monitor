@@ -1,11 +1,23 @@
 # Reading WSL resource measurements
 
-Run from the package directory in WSL. These commands observe the host and jobs already recorded by the launcher. They neither attach to sessions nor change limits.
+Run from the extracted release directory in WSL, or substitute your installed executable path. Choose the scope first.
+
+| Scope | Commands | What gets measured |
+| --- | --- | --- |
+| Individual processes | `processes status`, `processes monitor` | Per-process CPU, sampled RSS, threads and storage read/write rates where available |
+| Orca sessions | `sessions status`, `sessions monitor` | Inclusive observations of mapped local agent trees |
+| Controlled jobs | `status`, `monitor` | Host resources and the job cgroups recorded by the launcher |
+
+For [individual processes](PROCESSES.md), repeated samples let you compare CPU and storage I/O rates. A first reading lacks the earlier counters needed for a rate. Read and write rates describe the process counters available in Linux. They cannot establish physical disk utilization. Per-process RSS can count shared pages more than once. An [Orca tree](SESSION_OBSERVATIONS.md) can overlap those processes and a job cgroup. Avoid adding the three views together.
+
+## Host and controlled-job snapshots
+
+The following commands inspect capabilities, the host and known jobs without changing limits.
 
 ```sh
-bin/delta-resource doctor --json
-bin/delta-resource status
-bin/delta-resource monitor --interval 2 --duration 10 --json
+bin/wsl-resource doctor --json
+bin/wsl-resource status
+bin/wsl-resource monitor --interval 2 --duration 10 --json
 ```
 
 Each JSON observation includes `host`, `jobs` and, when available, the shared `aggregate` slice. The monitor prints one JSON object per line. Check each job's `status` before interpreting its `sample`. For a completed run, the latest sample is historical. The receipt records the outcome and the launcher's verified limits.
@@ -62,7 +74,7 @@ The host probe looks for `nvidia-smi` in `/usr/lib/wsl/lib`, `/usr/bin` and `/us
 | `utilization_percent` | Fraction of the driver's sample window with GPU kernels executing, as a percentage. |
 | `memory_utilization_percent` | Percentage of that sample window with device memory reads or writes. A device can have allocated VRAM and zero memory-interface activity. |
 | `temperature_celsius` | Driver-reported GPU temperature in degrees Celsius. |
-| `power_draw_watts`, `power_limit_watts` | Driver-reported power draw and device power setting in watts. The readings can include decimals. They establish neither a job's energy cost nor a Delta power quota. |
+| `power_draw_watts`, `power_limit_watts` | Driver-reported power draw and device power setting in watts. The readings can include decimals. They do not establish a job's energy cost. WSL Resource Monitor does not enforce device power limits. |
 
 Each stage has a one-second budget, including any wait for cleanup. The device query requests the four extra sensors together with the six original fields. If it exits unsuccessfully, the monitor can retry just the original fields once with the time left. It never joins separate device queries by index. A device timeout or busy probe skips the process query. Driver initialization can outlast that deadline on WSL.
 

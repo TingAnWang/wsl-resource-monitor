@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import io
 import json
+import os
 import re
 import secrets
 import threading
@@ -18,6 +19,7 @@ SCHEMA = "delta-resource/dashboard-v1"
 MAX_JOBS = 64
 MAX_EVENTS = 96
 MAX_DEVICES = 16
+MAX_PROCESSES = 512
 _METRICS = (
     "cpu_percent_one_core", "cpu_percent_machine", "memory_bytes", "memory_peak_bytes",
     "swap_bytes", "tasks", "processes", "cpu_usage_seconds", "throttled_periods",
@@ -400,6 +402,94 @@ def _same_interval(before, after):
             and before["monotonic_ns"] < after["monotonic_ns"])
 
 
+def _process_discovery(mode, scope, status="disabled"):
+    return {"mode": mode, "scope": scope, "status": status, "total_seen": None,
+            "sampled": None, "returned": 0, "truncated": False, "coverage": []}
+
+
+def _processes(raw, mode, scope, warnings):
+    """Allowlist per-process observations; discovery cannot confer job controls."""
+    if (not isinstance(raw, dict) or raw.get("schema") != "resource-monitor/process-observation-v1"
+            or raw.get("scope") != scope or not isinstance(raw.get("processes"), list)
+            or len(raw["processes"]) > MAX_PROCESSES):
+        raise ValueError("invalid process observation")
+    flags = _mapping(raw.get("coverage"))
+    # An inaccessible procfs or missing/changed boot identity is returned as a
+    # structured failure by the backend. It cannot refresh a stale frame or
+    # establish the next rate baseline, even though the envelope is well formed.
+    reasons = flags.get("reasons")
+    if (not raw.get("boot_id") or isinstance(reasons, list) and any(
+            reason in ("proc_unavailable", "boot_unavailable", "boot_changed")
+            for reason in reasons)):
+        raise ValueError("process observation source unavailable")
+    discovery = _process_discovery(mode, scope, "ok")
+    discovery.update(total_seen=_uint(flags.get("total_seen")), sampled=_uint(flags.get("sampled")),
+                     truncated=flags.get("truncated") is True)
+    partial = flags.get("partial") is True or discovery["truncated"]
+    if flags.get("census_complete") is not True:
+        partial = True
+        discovery["coverage"].append("A complete process census was unavailable.")
+    if discovery["truncated"]:
+        discovery["coverage"].append("Process discovery reached its bounded sampling limit.")
+    rows = raw["processes"]
+    pids = Counter(_uint(_mapping(row).get("pid")) for row in rows)
+    identities = Counter(_mapping(row).get("process_key")
+                         for row in rows if isinstance(_mapping(row).get("process_key"), str))
+    output = []
+    for value in rows:
+        row = _mapping(value)
+        pid, ppid, uid = (_uint(row.get(name)) for name in ("pid", "ppid", "uid"))
+        identity = row.get("process_key")
+        if (not pid or ppid is None or uid is None or pids[pid] != 1
+                or not isinstance(identity, str) or not re.fullmatch("[0-9a-f]{64}", identity)
+                or identities[identity] != 1):
+            partial = True
+            continue
+        source = _mapping(row.get("metrics"))
+        metrics = dict.fromkeys(_METRICS)
+        metrics.update(cpu_percent_one_core=_percent(source.get("cpu_percent_one_core")),
+                       cpu_percent_machine=_percent(source.get("cpu_percent_machine")),
+                       memory_bytes=_uint(source.get("rss_bytes")),
+                       tasks=_uint(source.get("threads_count")), processes=1,
+                       read_bytes_per_second=_percent(source.get("read_bytes_per_second")),
+                       write_bytes_per_second=_percent(source.get("write_bytes_per_second")))
+        recognition = _mapping(row.get("recognition"))
+        status = recognition.get("status")
+        if status not in ("none", "matched", "ambiguous", "unavailable"):
+            status = "unavailable"
+        agent = _label(row.get("agent_label"), None) if status == "matched" else None
+        if status == "matched" and agent is None:
+            status = "unavailable"
+        recognition_source = recognition.get("source")
+        if recognition_source not in ("builtin", "custom") or status != "matched":
+            recognition_source = None
+        notes = []
+        if metrics["cpu_percent_one_core"] is None:
+            notes.append("CPU rate unavailable; two comparable process samples are needed.")
+        if None in (metrics["read_bytes_per_second"], metrics["write_bytes_per_second"]):
+            notes.append("Storage I/O rates need readable counters and two comparable samples.")
+        if _mapping(row.get("coverage")).get("partial"):
+            notes.append("Some process identity or counter readings were unavailable.")
+            partial = True
+        if status == "ambiguous":
+            notes.append("Several agent rules matched; no agent label was selected.")
+        elif status == "unavailable":
+            notes.append("Agent recognition was unavailable for this process.")
+        output.append({
+            "id": f"process:{pid}", "instance_key": identity, "pid": pid, "ppid": ppid, "uid": uid,
+            "name": _label(row.get("comm"), f"Process {pid}"), "agent_label": agent,
+            "recognition_status": status, "recognition_source": recognition_source,
+            "control_mode": "observe_only", "metrics": metrics, "coverage": notes,
+        })
+    discovery["returned"] = len(output)
+    if len(output) != len(rows):
+        discovery["coverage"].append("Ambiguous or invalid process identities were omitted.")
+    if partial:
+        discovery["status"] = "partial"
+        warnings.add("Generic process observations are incomplete.")
+    return output, discovery
+
+
 def _changes(old, new, before, after):
     """Report observations and deltas only between adjacent comparable frames."""
     if not old["sequence"] or old["sampling"]["status"] == "error":
@@ -443,10 +533,24 @@ def _changes(old, new, before, after):
 class Sampler:
     """A single writer publishes immutable frames. Readers never wait for probes."""
 
-    def __init__(self, state_dir, interval, orca_cli=None):
+    def __init__(self, state_dir, interval, orca_cli=None, *, discovery="orca",
+                 process_scope="user", agent_rules=None):
+        if discovery not in ("auto", "process", "orca") or process_scope not in ("user", "all-readable"):
+            raise ValueError("unsupported process discovery mode or scope")
         self.state_dir = state_dir
         self.interval = interval
         self.orca_cli = orca_cli
+        self.discovery = discovery
+        self.process_scope = process_scope
+        self._process_probe = None
+        self._process_rules = None
+        self._process_observed = None
+        if discovery != "orca":
+            from . import process_monitor
+            self._process_rules = process_monitor.load_rules(agent_rules)
+            self._process_probe = process_monitor.probe_processes
+        elif agent_rules is not None:
+            raise ValueError("--agent-rules requires auto or process discovery")
         self._lock = threading.Lock()
         self._created = time.monotonic()
         self._sampled = None
@@ -458,6 +562,8 @@ class Sampler:
             "schema": SCHEMA, "sequence": 0, "timestamp_utc": None, "interval_seconds": interval,
             "sampling": {"status": "waiting", "warnings": []}, "host": _host({}, set()),
             "jobs": [], "sessions": [], "aggregate": None, "events": [],
+            "processes": [], "process_discovery": _process_discovery(
+                discovery, process_scope, "disabled" if discovery == "orca" else "unavailable"),
         }
 
     def read(self):
@@ -482,17 +588,39 @@ class Sampler:
             # Probes can fail independently. Never expose their exception text.
             warnings.add("Host and controlled job probe failed.")
             host, aggregate, jobs, previous = _host({}, set()), None, [], None
-        try:
-            observation = session_monitor.probe_sessions(self._observed, orca_cli=self.orca_cli)
-            sessions, observed = _sessions(observation, warnings)
-        except Exception:
-            warnings.add("Orca session probe failed.")
-            sessions, observed = [], None
+        use_orca = self.discovery == "orca"
+        if self.discovery == "auto":
+            try:
+                use_orca = os.access(session_monitor._executable(self.orca_cli), os.X_OK)
+            except (OSError, RuntimeError, ValueError):
+                use_orca = False
+            if self.orca_cli is not None and not use_orca:
+                warnings.add("The configured Orca CLI is unavailable; generic process discovery continues.")
+        sessions, observed = [], None
+        if use_orca:
+            try:
+                observation = session_monitor.probe_sessions(self._observed, orca_cli=self.orca_cli)
+                sessions, observed = _sessions(observation, warnings)
+            except Exception:
+                warnings.add("Orca session probe failed.")
+        processes, process_observed = [], None
+        process_discovery = _process_discovery(self.discovery, self.process_scope)
+        if self._process_probe is not None:
+            try:
+                process_observed = self._process_probe(
+                    self._process_observed, rules=self._process_rules, scope=self.process_scope)
+                processes, process_discovery = _processes(
+                    process_observed, self.discovery, self.process_scope, warnings)
+            except Exception:
+                warnings.add("Generic process discovery failed.")
+                process_observed = None
+                process_discovery["status"] = "unavailable"
         if time.monotonic() - started > self.interval:
             warnings.add("Sampling exceeded the target interval.")
-        if previous is None and (observed is None or observed["coverage"].get("metadata_complete") is not True):
-            # Keep the last frame's age and sequence. Break both interval chains.
-            self._jobs, self._observed = {}, None
+        if (previous is None and process_observed is None
+                and (observed is None or observed["coverage"].get("metadata_complete") is not True)):
+            # Keep the last frame's age and sequence. Break every interval chain.
+            self._jobs, self._observed, self._process_observed = {}, None, None
             with self._lock:
                 self._frame = {**self._frame, "sampling": {"status": "error", "warnings": sorted(warnings)}}
             return
@@ -500,6 +628,7 @@ class Sampler:
             "schema": SCHEMA, "sequence": self._frame["sequence"] + 1,
             "timestamp_utc": stamp, "interval_seconds": self.interval,
             "host": host, "aggregate": aggregate, "jobs": jobs, "sessions": sessions,
+            "processes": processes, "process_discovery": process_discovery,
         }
         for scope, kind, message, severity in _changes(self._frame, frame, self._jobs, previous or {}):
             self._event_id += 1
@@ -513,6 +642,7 @@ class Sampler:
             warnings.add(f"Showing the latest {MAX_EVENTS} dashboard events.")
         frame["sampling"] = {"status": status, "warnings": sorted(warnings)}
         self._jobs, self._observed = previous or {}, observed
+        self._process_observed = process_observed
         with self._lock:
             self._frame, self._sampled = frame, started
 
@@ -659,9 +789,11 @@ class DashboardServer(ThreadingHTTPServer):
         pass
 
 
-def serve(state_dir, *, port=8765, interval=2.0, orca_cli=None):
+def serve(state_dir, *, port=8765, interval=2.0, orca_cli=None, discovery="auto",
+          process_scope="user", agent_rules=None):
     # Keep probes on the main thread so Ctrl-C interrupts a blocked sample too.
-    sampler = Sampler(state_dir, interval, orca_cli)
+    sampler = Sampler(state_dir, interval, orca_cli, discovery=discovery,
+                      process_scope=process_scope, agent_rules=agent_rules)
     stopped = threading.Event()
     with DashboardServer(sampler, port) as server:
         def serve_http():

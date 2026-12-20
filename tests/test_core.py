@@ -17,7 +17,7 @@ from unittest import mock
 
 from delta_resource import backend, cli, config, records, runner
 
-TOOL = str(Path(__file__).resolve().parents[1] / "bin/delta-resource")
+TOOL = str(Path(__file__).resolve().parents[1] / "bin/wsl-resource")
 JOB_ID = "0123456789abcdef" * 2
 SMALL = [
     "--cpu-percent", "50", "--memory-mib", "128", "--tasks", "16",
@@ -169,7 +169,7 @@ class LiveTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
-        self.env = {**os.environ, "DELTA_RESOURCE_STATE_DIR": self.tmp.name,
+        self.env = {**os.environ, "WSL_RESOURCE_STATE_DIR": self.tmp.name, "DELTA_RESOURCE_STATE_DIR": self.tmp.name,
                     "TEST_ENV_PRIVATE": "test-private-value", "OMP_NUM_THREADS": "7"}
 
     def command(self, name, *argv, wall=10, batch=True):

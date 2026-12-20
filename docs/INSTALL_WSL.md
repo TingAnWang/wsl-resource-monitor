@@ -1,8 +1,10 @@
-# Install Delta Resource on your WSL machine
+# Install WSL Resource Monitor on your WSL machine
 
 Use your own Linux account in the distribution that runs your work. All code, records and dashboard access stay local to that installation and account. You do not need an existing dashboard, Orca account or NVIDIA GPU.
 
-The tested baseline is **Ubuntu 24.04 on WSL 2**, with Python 3.12 and systemd 255. Missing capabilities were also tested with simulated inputs. Other distributions and a second physical machine have not been verified. The installer requires Linux and Python **3.12 or newer**. Controlled jobs have additional requirements below.
+The tested baseline is **Ubuntu 24.04 on WSL 2**, with Python 3.12 and systemd 255. Missing capabilities were also tested with simulated inputs. Other distributions and a second physical machine have not been verified. The installer requires Linux and Python **3.12 or newer**. Reading individual processes needs access to Linux procfs. Controlled jobs have additional requirements below.
+
+Already using Delta Resource 0.2.0? Follow the [upgrade procedure](#upgrade-from-020) before replacing anything.
 
 ## Install offline
 
@@ -12,25 +14,58 @@ The tested baseline is **Ubuntu 24.04 on WSL 2**, with Python 3.12 and systemd 2
 4. In that directory, run these commands as your normal user. Stop if any check fails.
 
 ```sh
-sha256sum -c delta-resource-0.2.0.tar.gz.sha256
-tar -xzf delta-resource-0.2.0.tar.gz
-cd delta-resource-0.2.0
+sha256sum -c wsl-resource-0.3.0.tar.gz.sha256
+tar -xzf wsl-resource-0.3.0.tar.gz
+cd wsl-resource-0.3.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
-"$HOME/.local/bin/delta-resource" --version
-"$HOME/.local/bin/delta-resource" doctor
+"$HOME/.local/bin/wsl-resource" --version
+"$HOME/.local/bin/wsl-resource" doctor
 ```
 
-The installer places a launcher under `~/.local/bin` and versioned program files under `~/.local/lib`. It needs no sudo, pip, Node, network access or shell profile changes. It leaves system Python packages alone, following the isolation advice in the [Python Packaging User Guide](https://packaging.python.org/en/latest/guides/installing-stand-alone-command-line-tools/). Keep the extracted release for its documentation and uninstaller.
+The installer places `wsl-resource` under `~/.local/bin` and versioned program files under `~/.local/lib`. First installation requires a writable Linux filesystem that supports execution, anonymous temporary files (`O_TMPFILE`) and linking the launcher through `/proc/self/fd`. Use a Linux home directory on the distribution's native filesystem. The installer needs no sudo, pip, Node, network access or shell profile changes. It leaves system Python packages alone, following the isolation advice in the [Python Packaging User Guide](https://packaging.python.org/en/latest/guides/installing-stand-alone-command-line-tools/). Keep the extracted release for its documentation and uninstaller.
 
 If the default location has an unrelated command, symlinks or unsafe permissions, leave it intact. Choose a fresh absolute Linux prefix you own. Spaces are supported. Avoid control characters, double quotes, percent signs, dollar signs and backslashes in the installation and interpreter paths.
 
 ```sh
-python3 install.py --prefix "$HOME/Delta Tools"
-"$HOME/Delta Tools/bin/delta-resource" doctor
+python3 install.py --prefix "$HOME/WSL Tools"
+"$HOME/WSL Tools/bin/wsl-resource" doctor
 ```
 
 For a custom prefix, use the executable path printed by the installer throughout this guide.
+
+## Upgrade from 0.2.0
+
+Each installer owns its own command. Version 0.3.0 installs `wsl-resource` and leaves any installed `delta-resource` alone. The extracted 0.3.0 source also has a compatibility launcher at `bin/delta-resource` for older source-tree scripts. Update shortcuts and scripts to use the new installed command.
+
+1. Wait for controlled jobs to finish and stop your old dashboard with Ctrl-C. Keep the same Linux user, state settings and any custom installation prefix. Back up important records before upgrading.
+2. Prepare both verified release directories side by side. If needed, get the original 0.2.0 archive and checksum again from your trusted source. Verify and extract each archive into a fresh directory as above. Stop before running the new installer.
+3. Run the matching old uninstaller, then install the new release. Run each command from the directory containing both extracted folders. Stop on any failure. For a custom installation add the same `--prefix "/absolute/path"` to both installer commands and adjust the executable paths.
+
+```sh
+python3 delta-resource-0.2.0/install.py --uninstall
+python3 wsl-resource-0.3.0/install.py
+"$HOME/.local/bin/wsl-resource" --version
+"$HOME/.local/bin/wsl-resource" sessions report
+```
+
+The expected version is `0.3.0`. Check that your earlier history is visible. An ownership error means the installer cannot verify the old command or program files. Leave them intact and inspect the conflict. Neither installer moves or deletes records. Existing record schemas and job ownership identifiers retain their original names.
+
+## Choose a record directory
+
+Use a private, owner-only Linux directory without symlinks. Use the same selection in each shell running a job, report or dashboard. A missing directory is normal on first use. A custom installation prefix does not change the record directory.
+
+- Set `WSL_RESOURCE_STATE_DIR` to specify a path. The old `DELTA_RESOURCE_STATE_DIR` still works. If both are nonempty, use the same path or unset one. State-dependent commands refuse conflicting choices.
+- With neither set, the base is `$XDG_STATE_HOME` when provided or `~/.local/state` otherwise. A fresh store uses `wsl-resource` under that base. If only the old `delta-resource` store exists, the program continues to use it in place.
+- If both default stores exist, select one explicitly. The program does not merge them. To read an older default store in the current shell, run the following commands.
+
+```sh
+unset DELTA_RESOURCE_STATE_DIR
+export WSL_RESOURCE_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/delta-resource"
+"$HOME/.local/bin/wsl-resource" sessions report
+```
+
+If the old installation used a custom directory, keep that path instead. A different selection changes the visible history without changing the files.
 
 ## Read the preflight
 
@@ -38,6 +73,7 @@ For a custom prefix, use the executable path printed by the installer throughout
 
 | Feature | What the result tells you |
 | --- | --- |
+| Processes | Checks process discovery independently of Orca and job controls. Read access to particular processes and I/O counters can still vary. |
 | Dashboard | Checks the static files, state access and a CPU/RAM sample. A partial sample can still provide useful readings. The WSL marker is a kernel-name hint. Check the actual WSL generation in PowerShell. |
 | Controlled jobs | Checks the local user manager, cgroup hierarchy, helper paths and runtime prerequisites. Every actual launch still verifies the service and kernel limits before releasing the command. |
 | Orca | `cli_found` means an eligible executable was found. Only `sessions status` or active observation can check connectivity and map sessions. |
@@ -46,8 +82,11 @@ For a custom prefix, use the executable path printed by the installer throughout
 To use the dashboard even when controlled jobs are blocked, run this in a WSL terminal.
 
 ```sh
-"$HOME/.local/bin/delta-resource" dashboard
+"$HOME/.local/bin/wsl-resource" processes monitor --interval 2 --duration 10
+"$HOME/.local/bin/wsl-resource" dashboard --discovery process
 ```
+
+The default dashboard mode, `auto`, combines individual processes with available Orca session trees. Use `--discovery process` to disable Orca queries or `--discovery orca` to omit individual processes. In the process view the default scope is your Linux user. See [process discovery and agent rules](PROCESSES.md) for broader scope and optional configuration.
 
 Open the complete loopback link printed in **your** terminal. Keep its access token private. If the port is busy, use `dashboard --port 0` for a free port. Ctrl-C in the server terminal stops that dashboard. It leaves running agents and jobs alone. See the [dashboard guide](DASHBOARD.md).
 
@@ -64,7 +103,7 @@ ls -ld "/run/user/$(id -u)"
 - **Boot and version.** Controlled jobs target systemd 255 or newer with systemd as PID 1. The Linux distribution needs executable `systemctl`, `systemd-run` and `busctl` under `/usr/bin`. An older systemd may require a newer distribution. Enabling systemd alone does not upgrade it.
 - **User manager.** Use a normal login as the intended user. The expected group is `/user.slice/user-UID.slice/user@UID.service` with your numeric UID in both places. The runtime directory `/run/user/UID` must belong to that user, be writable and searchable, and deny all group and other access. If it is missing or the bus is unreachable, check login setup with the administrator. Avoid substituting another user's bus or a shared runtime directory.
 - **Controllers.** The manager's cgroup v2 directory must list `cpu`, `memory` and `pids` in `cgroup.controllers` and expose `memory.swap.max` even for a zero swap limit. If a check fails, ask the administrator about kernel support and delegation to the user manager. See the [kernel cgroup v2 reference](https://docs.kernel.org/admin-guide/cgroup-v2.html). A global controller list alone cannot confirm delegation.
-- **Paths and records.** A missing state directory is normal on first use. The default is `$XDG_STATE_HOME/delta-resource` or `~/.local/state/delta-resource`. Select a new private Linux path with `export DELTA_RESOURCE_STATE_DIR="$HOME/.local/state/delta-private"` if necessary. Use the same setting in each participating shell. Existing state directories must be owner-only, with no symlinks in the path. Changing this variable changes the visible history and leaves old files in place. If the helper check fails, reinstall the complete release with supported paths.
+- **Paths and records.** Check the [selected record directory](#choose-a-record-directory) for conflicting settings, permissions or symlinks. If the helper check fails, reinstall the complete release with supported paths.
 
 ### Manual boot changes are optional and disruptive
 
@@ -79,4 +118,4 @@ If PID 1 is already systemd, skip this step. For WSL 2, [Microsoft's systemd set
 
 ## Remove the program
 
-Wait for your controlled jobs to finish and stop your dashboard before replacing or removing its files. From the extracted release run `python3 install.py --uninstall`. For a custom prefix use the same prefix again, for example `python3 install.py --prefix "$HOME/Delta Tools" --uninstall`. Removal preserves records and unrelated files. It does not change WSL configuration.
+Wait for your controlled jobs to finish and stop your dashboard before replacing or removing its files. From the extracted release run `python3 install.py --uninstall`. For a custom prefix use the same prefix again, for example `python3 install.py --prefix "$HOME/WSL Tools" --uninstall`. Removal preserves records and unrelated files. It does not change WSL configuration.

@@ -1,9 +1,9 @@
-"""Offline per-user installation of Delta Resource. Requires only Linux and Python 3.12+."""
+"""Offline per-user installation of WSL Resource Monitor. Requires only Linux and Python 3.12+."""
 
 import sys
 
 if sys.version_info < (3, 12):
-    raise SystemExit("Delta Resource requires Python 3.12 or newer.")
+    raise SystemExit("WSL Resource Monitor requires Python 3.12 or newer.")
 if sys.platform != "linux":
     raise SystemExit("Run the installer on Linux inside WSL 2.")
 
@@ -21,10 +21,10 @@ import stat
 import tempfile
 
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SOURCE = Path(__file__).absolute().parent
 RUNTIME = (
-    "bin/delta-resource",
+    "bin/wsl-resource",
     "delta_resource/__init__.py",
     "delta_resource/__main__.py",
     "delta_resource/_gate.py",
@@ -34,6 +34,7 @@ RUNTIME = (
     "delta_resource/config.py",
     "delta_resource/dashboard.py",
     "delta_resource/monitor.py",
+    "delta_resource/process_monitor.py",
     "delta_resource/records.py",
     "delta_resource/runner.py",
     "delta_resource/session_identity.py",
@@ -44,7 +45,7 @@ RUNTIME = (
     "delta_resource/static/style.css",
 )
 DIRECTORIES = ("bin", "delta_resource", "delta_resource/static")
-MARKER = ".delta-resource-install.json"
+MARKER = ".wsl-resource-install.json"
 
 
 def check_directory(path, *, owned=False, source=False):
@@ -94,7 +95,7 @@ def runtime(root, *, owned=False):
 
 def manifest(root, files, launcher):
     data = {
-        "format": "delta-resource-install-v1",
+        "format": "wsl-resource-install-v1",
         "directory": root.name,
         "version": VERSION,
         "launcher_sha256": hashlib.sha256(launcher).hexdigest(),
@@ -108,7 +109,7 @@ def existing_install(prefix, command):
         launcher = read_file(command, owned=True)
     except FileNotFoundError:
         return None
-    match = re.match(rb"#!/bin/sh\n# (delta-resource-[0-9.]+-[a-z0-9_]+)\n", launcher)
+    match = re.match(rb"#!/bin/sh\n# (wsl-resource-[0-9.]+-[a-z0-9_]+)\n", launcher)
     if not match:
         raise ValueError(f"Unrecognized command at {command}")
     root = prefix / "lib" / match[1].decode("ascii")
@@ -157,23 +158,23 @@ def publish(prefix, command, files, old):
         for directory in (prefix / "bin", prefix / "lib"):
             if not check_directory(directory, owned=True):
                 mkdir(directory, rollback)
-        root = Path(tempfile.mkdtemp(dir=prefix / "lib", prefix=f"delta-resource-{VERSION}-"))
+        root = Path(tempfile.mkdtemp(dir=prefix / "lib", prefix=f"wsl-resource-{VERSION}-"))
         rollback.callback(remove_empty, root)
         for name in DIRECTORIES:
             mkdir(root / name, rollback)
         launcher = (
             f"#!/bin/sh\n# {root.name}\n"
             f'exec {shlex.quote(sys.executable)} -I -S -B '
-            f'"${{0%/*}}/../lib/{root.name}/bin/delta-resource" "$@"\n'
+            f'"${{0%/*}}/../lib/{root.name}/bin/wsl-resource" "$@"\n'
         ).encode()
         for name, data in {**files, MARKER: manifest(root, files, launcher)}.items():
             path = root / name
             with path.open("xb") as stream:
                 rollback.callback(path.unlink)
-                os.fchmod(stream.fileno(), 0o700 if name == "bin/delta-resource" else 0o600)
+                os.fchmod(stream.fileno(), 0o700 if name == "bin/wsl-resource" else 0o600)
                 stream.write(data)
         if old:
-            fd, tmp = tempfile.mkstemp(dir=command.parent, prefix=".delta-resource-")
+            fd, tmp = tempfile.mkstemp(dir=command.parent, prefix=".wsl-resource-")
             rollback.callback(os.unlink, tmp)
         else:
             # Stage without a name. A failed unlink after linking a named file
@@ -227,7 +228,7 @@ def change(prefix, uninstall):
     if re.match(r"^/mnt/[a-zA-Z](/|$)", str(prefix)):
         raise ValueError("Use the Linux filesystem for the installation prefix")
     files = None if uninstall else runtime(SOURCE)
-    command = prefix / "bin/delta-resource"
+    command = prefix / "bin/wsl-resource"
     with ExitStack() as rollback, ExitStack() as lock:
         present = check_directory(prefix, owned=True)
         if not uninstall:
@@ -269,7 +270,7 @@ def main():
     try:
         command = change(args.prefix, args.uninstall)
     except KeyboardInterrupt:
-        parser.exit(130, f"Installer interrupted. Check {args.prefix / 'bin/delta-resource'} "
+        parser.exit(130, f"Installer interrupted. Check {args.prefix / 'bin/wsl-resource'} "
                          "before retrying.\n")
     except (OSError, ValueError) as error:
         parser.error(str(error))
@@ -277,7 +278,7 @@ def main():
         print(f"Removed {command}. Monitoring records preserved.")
     else:
         quoted = shlex.quote(str(command))
-        print(f"Installed Delta Resource {VERSION} at {command}")
+        print(f"Installed WSL Resource Monitor {VERSION} at {command}")
         print(f"{quoted} doctor")
         print(f"{quoted} dashboard")
 

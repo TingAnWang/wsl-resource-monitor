@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Delta · WSL resource monitor</title>
+  <title>WSL Resource Monitor</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -29,11 +29,12 @@
   <header class="masthead">
     <div class="wrap bar">
       <div class="brand">
-        <svg width="34" height="32" viewBox="0 0 34 32" aria-hidden="true">
-          <path fill="#52dec0" d="M17 1 34 30H23L17 20l-3.5 6H6l11-19 8.8 15H23L17 12 6.5 30H0Z"/>
-          <path fill="white" d="M17 16 25 30H9z"/>
+        <svg width="34" height="32" viewBox="0 0 34 32" fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="3" width="30" height="23" rx="5" stroke="#52dec0"/>
+          <path d="M7 15h5l3-7 4 13 3-6h5" stroke="white"/>
+          <path d="M12 30h10" stroke="#52dec0"/>
         </svg>
-        Delta <span>Resource monitor</span>
+        WSL <span>Resource Monitor</span>
       </div>
       <div class="modes" role="group" aria-label="Dashboard mode">
         <button id="live" aria-pressed="true"><svg aria-hidden="true"><use href="#activity"/></svg>Live</button>
@@ -88,7 +89,7 @@
           </dl>
         </div>
         <div class="gpuFooter">
-          <p>Device readings may include work outside WSL. Delta cannot attribute them to agents or enforce GPU quotas.</p>
+          <p>Device readings may include work outside WSL. This monitor cannot attribute them to agents or enforce GPU quotas.</p>
           <div id="gpuInspect" hidden>
             <label for="gpuHistory">Inspect</label>
             <input type="range" min="0" max="0" id="gpuHistory" aria-label="Inspect GPU and workload sample">
@@ -103,17 +104,42 @@
         <h2>Workloads</h2>
         <div class="filters" role="group" aria-label="Filter workloads">
           <button id="all" aria-pressed="true">All <span id="allCount"></span></button>
-          <button id="sessions" aria-pressed="false">Sessions <span id="sessionCount"></span></button>
+          <button id="processes" aria-pressed="false" hidden>Processes <span id="processCount"></span></button>
+          <button id="sessions" aria-pressed="false" title="Orca sessions">Orca <span id="sessionCount"></span></button>
           <button id="jobs" aria-pressed="false">Jobs <span id="jobCount"></span></button>
         </div>
-        <div class="scroller">
+        <div id="processTools" hidden>
+          <div class="processFilters">
+            <input type="search" id="processSearch" placeholder="Name, label or PID" aria-label="Search processes by name, candidate label or PID" autocomplete="off" spellcheck="false" maxlength="128">
+            <label class="agentFilter"><input type="checkbox" id="agentsOnly">Agents only</label>
+          </div>
+          <div class="processFilters">
+            <label for="processSort">Sort by</label>
+            <select id="processSort">
+              <option value="cpu_percent_one_core">CPU / core</option>
+              <option value="memory_bytes">RSS</option>
+              <option value="read_bytes_per_second">Read rate</option>
+              <option value="write_bytes_per_second">Write rate</option>
+            </select>
+            <button type="button" id="processOrder" class="action">High first ↓</button>
+          </div>
+          <div id="processScope"></div>
+          <div id="processNotice" hidden></div>
+        </div>
+        <div class="scroller" id="workloadScroll">
           <table id="table" aria-label="Select a workload">
-            <thead><tr><th scope="col">Name / status</th><th scope="col">CPU / core</th><th scope="col">Memory</th></tr></thead>
+            <thead><tr><th scope="col" id="nameColumn">Name / status</th><th scope="col">CPU / core</th><th scope="col" id="memoryColumn">Memory</th></tr></thead>
             <tbody id="rows"></tbody>
           </table>
           <div id="noRows" class="empty" hidden></div>
         </div>
-        <p class="footnote">Session RSS can overlap. Jobs use cgroup charges. Keep these scopes separate.</p>
+        <div id="processPages" hidden>
+          <span id="processResults" role="status"></span>
+          <button id="locateProcess" hidden>Show selected</button>
+          <button id="processPrev" aria-label="Previous process page">Prev</button>
+          <button id="processNext" aria-label="Next process page">Next</button>
+        </div>
+        <p class="footnote" id="scopeNote">Session RSS can overlap. Jobs use cgroup charges. Keep these scopes separate.</p>
       </section>
 
       <section id="controls" class="panel" aria-label="Illustrative playback" hidden>
@@ -141,6 +167,8 @@
           <div class="charts" id="charts">
             <div class="chart" id="cpuChart"></div>
             <div class="chart memory" id="memoryChart"></div>
+            <div class="chart ioTrend" id="readChart" hidden></div>
+            <div class="chart ioTrend memory" id="writeChart" hidden></div>
             <div class="chart" id="scenarioChart" hidden></div>
           </div>
         </div>

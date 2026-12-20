@@ -3,15 +3,15 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "delta-resource"
-version = "0.2.0"
-description = "Run and observe bounded Linux jobs in transient systemd user services on WSL"
+name = "wsl-resource"
+version = "0.3.0"
+description = "WSL Resource Monitor for Linux processes, agent sessions and bounded jobs"
 readme = "DISTRIBUTION_README.md"
 requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
-delta-resource = "delta_resource.cli:main"
+wsl-resource = "delta_resource.cli:main"
 
 [tool.setuptools]
 packages = ["delta_resource"]

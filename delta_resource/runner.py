@@ -31,7 +31,7 @@ def lookup(state_dir, job_id):
 def _notice(text):
     # A broken stderr must not prevent a stop or subsequent cleanup attempts.
     try:
-        print(f"delta-resource: {text}", file=sys.stderr, flush=True)
+        print(f"wsl-resource: {text}", file=sys.stderr, flush=True)
     except (OSError, ValueError):
         pass
 
@@ -465,7 +465,7 @@ class Job:
         handlers = {sig: signal.signal(sig, self.signal)
                     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)}
         try:
-            print(f"delta-resource job {self.job_id}", file=sys.stderr, flush=True)
+            print(f"wsl-resource job {self.job_id}", file=sys.stderr, flush=True)
             try:
                 executable = config.executable(self.args.command[0])
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:

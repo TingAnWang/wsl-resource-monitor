@@ -32,7 +32,7 @@ class DoctorTests(unittest.TestCase):
         self.install = self.root / "space in prefix"
         self.install.mkdir()
         (self.install / "_gate.py").touch()
-        self.enterContext(mock.patch.dict(os.environ, DELTA_RESOURCE_STATE_DIR=str(self.state),
+        self.enterContext(mock.patch.dict(os.environ, WSL_RESOURCE_STATE_DIR="", DELTA_RESOURCE_STATE_DIR=str(self.state),
                                           ORCA_CLI_COMMAND=str(self.root / "missing-orca")))
         self.enterContext(mock.patch.multiple(
             backend, CGROUP=self.root / "cgroup", RUNTIME=self.runtime,
@@ -232,7 +232,7 @@ class DoctorTests(unittest.TestCase):
         self.state.symlink_to(self.root)
         self.assertEqual(self.command(1)["state_directory"], "inaccessible")
         with mock.patch.object(records, "default_state_dir", side_effect=RuntimeError("bad expansion")):
-            self.assertIn("DELTA_RESOURCE_STATE_DIR", self.command(1, human=True))
+            self.assertIn("WSL_RESOURCE_STATE_DIR", self.command(1, human=True))
 
     def test_read_only_history_can_still_be_monitored(self):
         self.state.mkdir(mode=0o700)

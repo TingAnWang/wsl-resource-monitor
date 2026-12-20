@@ -19,20 +19,23 @@ sys.path.insert(0, str(ROOT))
 import install
 
 
-NAME = f"delta-resource-{install.VERSION}"
+NAME = f"wsl-resource-{install.VERSION}"
 PUBLIC = (
     "DISTRIBUTION_README.md",
     "install.py",
     "pyproject.toml",
     "scripts/build_release.py",
+    "bin/delta-resource",
     "docs/DASHBOARD.md",
     "docs/DASHBOARD_API.md",
     "docs/INSTALL_WSL.md",
     "docs/MONITOR.md",
+    "docs/PROCESSES.md",
     "docs/RECORDS.md",
     "docs/SESSIONS.md",
     "docs/SESSION_OBSERVATIONS.md",
     "docs/SESSION_RECORDS.md",
+    "examples/agents.toml",
     "tests/test_capabilities.py",
     "tests/test_core.py",
     "tests/test_core_recovery.py",
@@ -42,6 +45,11 @@ PUBLIC = (
     "tests/test_dashboard_review.py",
     "tests/test_distribution.py",
     "tests/test_monitor.py",
+    "tests/test_process_capabilities.py",
+    "tests/test_process_cli.py",
+    "tests/test_process_dashboard.py",
+    "tests/test_process_monitor.py",
+    "tests/test_process_review.py",
     "tests/test_records.py",
     "tests/test_scenarios.py",
     "tests/test_session_cli.py",
@@ -59,8 +67,10 @@ def collect():
         files[name] = install.read_file(path)
     project = tomllib.loads(files["pyproject.toml"].decode())["project"]
     if (project["name"], project["version"], project["readme"]) != (
-            "delta-resource", install.VERSION, "DISTRIBUTION_README.md"):
+            "wsl-resource", install.VERSION, "DISTRIBUTION_README.md"):
         raise ValueError("Public package metadata disagrees with the installer")
+    if project.get("scripts") != {"wsl-resource": "delta_resource.cli:main"}:
+        raise ValueError("The public command must invoke delta_resource.cli:main")
     files["README.md"] = files["DISTRIBUTION_README.md"]
     for name, data in files.items():
         if name.endswith(".md"):
@@ -85,7 +95,7 @@ def archive(files):
             for name, data in sorted(files.items()):
                 info = tarfile.TarInfo(f"{NAME}/{name}")
                 info.size = len(data)
-                info.mode = 0o755 if name == "bin/delta-resource" else 0o644
+                info.mode = 0o755 if name in ("bin/wsl-resource", "bin/delta-resource") else 0o644
                 tar.addfile(info, io.BytesIO(data))
     return buffer.getvalue()
 

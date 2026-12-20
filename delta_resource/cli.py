@@ -58,8 +58,36 @@ def _session_commands(commands):
                                  help="save each observation in the private state directory")
 
 
+def _process_limit(value):
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 512:
+        raise argparse.ArgumentTypeError("limit must be in [1, 512]")
+    return int(value)
+
+
+def _process_commands(commands):
+    process = commands.add_parser("processes", allow_abbrev=False,
+                                  help="observe local Linux processes without Orca")
+    actions = process.add_subparsers(dest="process_action", required=True)
+    for name in ("status", "monitor"):
+        command = actions.add_parser(name, allow_abbrev=False,
+                                     help="sample processes once" if name == "status"
+                                     else "repeat read-only process observations")
+        command.add_argument("--json", action="store_true", help="complete bounded snapshot per line")
+        command.add_argument("--scope", choices=("user", "all-readable"), default="user",
+                             help="current Linux user (default) or other readable processes too")
+        command.add_argument("--agent-rules", metavar="PATH", help="exact-match agent rules in TOML")
+        command.add_argument("--sort", choices=("cpu", "memory", "read", "write", "pid"),
+                             default="cpu", help="text table ordering, default cpu")
+        command.add_argument("--limit", type=_process_limit, default=50,
+                             help="text table rows, default 50; JSON retains the full bounded snapshot")
+        command.add_argument("--agents-only", action="store_true",
+                             help="show only rule-matched candidates in the text table")
+        if name == "monitor":
+            _timing_options(command)
+
+
 def parser():
-    root = argparse.ArgumentParser(prog="delta-resource", allow_abbrev=False)
+    root = argparse.ArgumentParser(prog="wsl-resource", allow_abbrev=False)
     root.add_argument("--version", action="version", version=__version__)
     commands = root.add_subparsers(dest="action", required=True)
     launch = commands.add_parser("run", allow_abbrev=False, help="launch a bounded Linux job")
@@ -83,6 +111,7 @@ def parser():
         if name == "monitor":
             _timing_options(sub)
     _session_commands(commands)
+    _process_commands(commands)
     dashboard = commands.add_parser("dashboard", allow_abbrev=False,
                                     help="serve a read-only resource dashboard on 127.0.0.1")
     dashboard.add_argument("--port", type=_dashboard_port, default=8765,
@@ -91,6 +120,11 @@ def parser():
                            help="target seconds between samples, default 2")
     dashboard.add_argument("--orca-cli", type=_orca_path, metavar="PATH",
                            help="path to the Orca IDE CLI")
+    dashboard.add_argument("--discovery", choices=("auto", "process", "orca"), default="auto",
+                           help="auto: processes plus available Orca sessions; process: no Orca calls")
+    dashboard.add_argument("--process-scope", choices=("user", "all-readable"), default="user",
+                           help="scope of generic process observations, default current user")
+    dashboard.add_argument("--agent-rules", metavar="PATH", help="exact-match agent rules in TOML")
     commands.add_parser("stop", help="stop a verified owned service").add_argument("job_id")
     commands.add_parser("report", help="read the completed Markdown report").add_argument("job_id")
     return root
@@ -180,13 +214,78 @@ def sessions(args, state_dir):
             except (OSError, ValueError) as error:
                 raise ControlError(f"could not record session observation: {error}") from error
             if previous is None:
-                print(f"delta-resource recording observations in {path}", file=sys.stderr)
+                print(f"wsl-resource recording observations in {path}", file=sys.stderr)
         if args.json:
             print(json.dumps(current, allow_nan=False), flush=True)
         else:
             if args.session_action == "monitor" and sys.stdout.isatty():
                 print("\033[H\033[2J", end="")
             print(session_monitor.render_status(current), flush=True)
+        previous = current
+
+
+def _render_processes(data, args):
+    """Each row is one process. Names and rules never imply control ownership."""
+    fields = {"cpu": "cpu_percent_one_core", "memory": "rss_bytes",
+              "read": "read_bytes_per_second", "write": "write_bytes_per_second"}
+    rows = list(data.get("processes", []))
+    if args.agents_only:
+        rows = [row for row in rows if row.get("recognition", {}).get("status") == "matched"]
+
+    def number(value):
+        return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+
+    def order(row):
+        if args.sort == "pid":
+            return (False, row.get("pid", 0))
+        value = number(row.get("metrics", {}).get(fields[args.sort]))
+        return (value is None, -value if value is not None else 0, row.get("pid", 0))
+
+    def show(value, scale=1):
+        value = number(value)
+        if value is None:
+            return "?"
+        scaled = value / scale
+        return "<0.1" if 0 < scaled < 0.1 else f"{scaled:.1f}"
+
+    def label(value, fallback="?"):
+        if not isinstance(value, str) or not value.isprintable():
+            return fallback
+        return monitor._label(value, 48) or fallback
+
+    rows.sort(key=order)
+    coverage = data.get("coverage", {})
+    lines = [f"Linux processes   scope {args.scope}   observe only   ? = unknown",
+             "PID      PPID     NAME                     AGENT                    CPU/core%   RSS MiB   THREADS   READ KiB/s   WRITE KiB/s"]
+    for row in rows[:args.limit]:
+        metrics = row.get("metrics", {})
+        agent = label(row.get("agent_label"), "—")
+        lines.append(f"{row['pid']:<8} {row.get('ppid', '?')!s:<8} {label(row.get('comm')):<24} "
+                     f"{agent:<24} {show(metrics.get('cpu_percent_one_core')):>9} "
+                     f"{show(metrics.get('rss_bytes'), config.MIB):>9} "
+                     f"{show(metrics.get('threads_count')):>9} "
+                     f"{show(metrics.get('read_bytes_per_second'), 1024):>12} "
+                     f"{show(metrics.get('write_bytes_per_second'), 1024):>13}")
+    lines.append(f"Showing {min(len(rows), args.limit)} of {len(rows)} matching sampled processes; "
+                 f"sampled {coverage.get('sampled', '?')}, seen {coverage.get('total_seen', '?')}.")
+    if coverage.get("partial") or coverage.get("truncated"):
+        lines.append("Process discovery is incomplete; unavailable or capped processes may be absent.")
+    lines.append("Agent names are rule matches. RSS can include shared pages; rates need two samples.")
+    return "\n".join(lines)
+
+
+def processes(args):
+    from . import process_monitor
+    rules = process_monitor.load_rules(args.agent_rules)
+    previous = None
+    for _ in _ticks(args):
+        current = process_monitor.probe_processes(previous, rules=rules, scope=args.scope)
+        if args.json:
+            print(json.dumps(current, allow_nan=False), flush=True)
+        else:
+            if args.process_action == "monitor" and sys.stdout.isatty():
+                print("\033[H\033[2J", end="")
+            print(_render_processes(current, args), flush=True)
         previous = current
 
 
@@ -255,6 +354,9 @@ def main(argv=None):
             data = doctor()
             print(json.dumps(data, allow_nan=False) if args.json else render_doctor(data))
             return 0 if data["preflight_ok"] else 1
+        if args.action == "processes":
+            processes(args)
+            return 0
         state_dir = records.default_state_dir()
         if args.action == "run":
             if len(args.command) < 2 or args.command.pop(0) != "--":
@@ -266,7 +368,9 @@ def main(argv=None):
             return runner.Job(args, state_dir).run()
         if args.action == "dashboard":
             from . import dashboard
-            dashboard.serve(state_dir, port=args.port, interval=args.interval, orca_cli=args.orca_cli)
+            dashboard.serve(state_dir, port=args.port, interval=args.interval, orca_cli=args.orca_cli,
+                            discovery=args.discovery, process_scope=args.process_scope,
+                            agent_rules=args.agent_rules)
         elif args.action == "sessions":
             sessions(args, state_dir)
         elif args.action == "stop":
@@ -284,5 +388,5 @@ def main(argv=None):
     except session_identity.IdentityError as error:
         cli.error(str(error))
     except (ControlError, ValueError, OSError) as error:
-        print(f"delta-resource: {error}", file=sys.stderr)
+        print(f"wsl-resource: {error}", file=sys.stderr)
         return 125

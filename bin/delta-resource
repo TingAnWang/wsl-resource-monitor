@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""Source-tree entry point. Resolve the package relative to this script."""
+"""Source-only compatibility entry point for scripts using the 0.2.0 name."""
 from pathlib import Path
 import sys
 

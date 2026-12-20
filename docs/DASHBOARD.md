@@ -1,46 +1,82 @@
-# Interactive resource monitor
+# WSL Resource Monitor dashboard
 
-After [installing Delta Resource](INSTALL_WSL.md), start the dashboard in a WSL terminal. For a custom prefix, use the executable path printed by the installer.
+After [installing WSL Resource Monitor](INSTALL_WSL.md), start the dashboard in a WSL terminal. For a custom prefix, use the executable path printed by the installer.
 
 ```sh
-"$HOME/.local/bin/delta-resource" dashboard
+"$HOME/.local/bin/wsl-resource" dashboard
 ```
 
 Open the complete link printed in that terminal. The dashboard uses port 8765 by default. Choose another with `--port 8766` or a free port with `--port 0`. It serves only on your machine's loopback address. Keep the printed link private because its fragment supplies the browser's access token. Each server restart prints a new link.
 
 The monitor runs until you press Ctrl-C in its terminal. Closing a browser tab does not stop it. Stopping the dashboard leaves agents and controlled jobs running. It installs no startup service and does not save observations automatically. For saved session history, use the existing `sessions monitor --record` command separately.
 
-## Live view
+## Find a busy process
 
-Host cards show Linux-visible CPU, RAM, swap and available shared GPU readings. The shared controlled slice shows the aggregate budget for wrapped jobs when its measurements are available. The workload table separates existing agent sessions from controlled jobs. Select a workload to inspect its CPU and memory charts, limits, counts, identity and coverage.
+The default **Live** view can inspect individual Linux processes without Orca. It starts with your Linux user. The dashboard is read-only. It cannot stop existing processes, change their priorities or put them under new limits.
 
-- **Sessions** show observed process-tree CPU and sampled RSS memory. Their existing controls are unchanged. RSS can count shared pages more than once, and nested trees can overlap.
-- **Jobs** show cgroup usage and kernel limits for commands started with `delta-resource run`. Completed jobs show historical outcomes and totals, with no invented current usage. A tighter parent limit can also affect a job.
+1. Under **Workloads**, choose **Processes**. Wait for two comparable samples before interpreting CPU or storage rates. A dash indicates an unavailable measurement. A measured zero appears as zero.
+2. Sort by **CPU / core**, **RSS**, **Read rate** or **Write rate**. Select **High first** or **Low first** to reverse the order. Missing values sort last in both directions.
+3. Search by part of a task name or candidate label, ignoring case, or enter an exact numeric PID. **Agents only** keeps processes with a single matching agent rule. Multiple matches are ambiguous. A label suggests a candidate and cannot verify provider identity, model, ownership or permission to manage it.
+4. Select a row to inspect CPU, resident memory, storage reads and writes, thread count, parent PID and Linux user ID.
+5. Use **Prev** and **Next** to browse 25 rows at a time. Sorting and search cover the entire returned sample. If the selected process moves to another page, **Show selected** locates it.
+
+CPU, RSS and thread count describe the selected process. The monitor does not recursively sum its children. Storage rates come from Linux `/proc/PID/io` byte counters and can differ from physical disk activity. After a parent waits for a child, Linux can include the child’s I/O in the parent’s counters. Adding the parent’s readings to earlier readings from the child’s row can count the same bytes twice.
+
+The scope line reports how many processes the probe saw, sampled and returned. The probe inspects at most 4,096 candidates and returns at most 512 rows. Check coverage notes for unreadable counters, a partial census or truncation. An absent process may have exited or fallen outside a sample.
+
+If the recorded identity changes for a PID, the inspector keeps the histories separate. Linux may have reused the PID, or the monitor’s access to namespace information may have changed. Select the current row to inspect its readings.
+
+### Choose what to discover
+
+| Dashboard option | Effect |
+| --- | --- |
+| `--discovery auto` | Default. Include individual processes and available Orca observations. |
+| `--discovery process` | Observe individual processes without calling Orca. |
+| `--discovery orca` | Skip generic process discovery. **All** lists Orca sessions and controlled jobs. |
+| `--process-scope all-readable` | Include readable Linux processes belonging to other users. The default is `user`. |
+| `--agent-rules PATH` | Load agent recognition rules from a TOML file when the dashboard starts. |
+
+For example, to inspect readable Linux processes without Orca, start the dashboard with the following options.
+
+```sh
+"$HOME/.local/bin/wsl-resource" dashboard --discovery process --process-scope all-readable
+```
+
+The [process guide](PROCESSES.md) covers exact matching, built-in names, optional interpreter rules and terminal commands. The default matching rules do not read command lines. A custom `argv_basename` rule opts into a bounded read for current-user candidates. The dashboard receives normalized names and recognition results. It does not show command lines or environment contents.
+
+## Other live measurements
+
+Host cards show Linux-visible CPU, RAM, swap and available shared GPU readings. The shared controlled slice shows the aggregate budget for wrapped jobs when its measurements are available. Host, GPU and job observations remain available in every discovery mode.
+
+- **Orca** shows observed session process trees and sampled RSS memory. Their existing controls are unchanged. RSS can count shared pages more than once, and nested trees can overlap.
+- **Jobs** show cgroup usage and verified limits for commands started with `wsl-resource run`. Completed jobs show historical outcomes and totals. A tighter parent limit can also affect a job.
 - **CPU / core** uses 100% for one fully occupied logical CPU. This differs from the host card's percentage across all logical CPUs. Short samples can exceed a quota line.
-- **Events** describe observed status changes and increases in throttling or OOM counters. The first reading establishes a baseline; it is not a new event. Absence from a later sample does not prove a process exited.
+- **Controller events** describe Orca and controlled-job status changes and increases in throttling or OOM counters. The first reading establishes a baseline. Generic process discovery does not generate start or exit events.
 
-Do not add session memory, job memory and shared-slice memory together: their scopes overlap. GPU cards describe the shared device; they do not establish an agent's GPU ownership or a hard VRAM limit. Task counts and limits are available, but live task-limit hit counts are currently unavailable.
+Keep process RSS, session RSS, cgroup memory and shared-slice memory separate. The same activity may appear in multiple views. Task counts and limits are available for verified jobs, but live task-limit hit counts are currently unavailable.
 
-Use **Pause view** or the sample slider to inspect earlier readings. Sampling continues while the display is paused. Resume to return to the latest frame. The live view retains up to 180 frames in browser memory, not a complete lifetime history. Coverage notes, gaps and dashes mean missing or uncertain data, not zero usage. The health indicator and sample age identify stale readings.
+Use **Pause view** or the sample slider to inspect earlier readings. Sampling continues while the display is paused. Resume to return to the latest frame. The live view retains up to 180 frames in browser memory, including a paused sample. Older samples can expire. The health indicator and sample age identify stale readings.
 
-There are no launch, stop or limit-changing controls in this interface. To observe a new bounded command, launch it separately using the commands in the [session guide](SESSIONS.md); the dashboard reads the same state directory. To select another state directory, set `DELTA_RESOURCE_STATE_DIR` consistently for the launcher and dashboard.
+If the sampler reports an error, the last readings can stay on screen. The next fresh sample starts a new chart segment. Repeated polls of the same sample add no points to the timeline.
+
+To observe a new bounded command, launch it separately using the commands in the [session guide](SESSIONS.md). To select a state directory, set `WSL_RESOURCE_STATE_DIR` consistently for the launcher and dashboard.
 
 ## GPU history
 
 The **Shared GPU** panel shows device utilization and VRAM history, memory-interface activity, temperature, power draw and the driver-reported power limit when available. With multiple devices, use the device selector. Its selection is independent of the selected agent or job. **Hide details** collapses the panel.
 
-The GPU and workload inspectors share the same sampled frame. Pausing either one pins both to that timestamp; Resume returns to current readings. Device identity keeps a chart attached to the same physical GPU if its enumeration index changes. Missing devices, unsupported fields and unavailable samples produce gaps or dashes. An unidentified device can show current readings but cannot establish a history across samples.
+The GPU and workload inspectors share the same sampled frame. Pausing either one pins both to that timestamp. Resume returns to current readings. Device identity keeps a chart attached to the same physical GPU if its enumeration index changes. Missing devices, unsupported fields and unavailable samples produce gaps or dashes. An unidentified device can show current readings but cannot establish a history across samples.
 
-VRAM is displayed in MiB. Memory-interface busy means the percentage of the driver's sample window during which device memory was read or written; it is different from the fraction of VRAM allocated. The driver power limit is a device setting, not a Delta-enforced per-agent budget. These shared readings may include work outside WSL. This monitor cannot verify per-agent GPU ownership on the current WSL setup, and remote model inference is outside the laptop's GPU measurements. [NVIDIA's telemetry reference](https://docs.nvidia.com/deploy/nvidia-smi/index.html) and [WSL limitations](https://docs.nvidia.com/cuda/wsl-user-guide/index.html) describe these distinctions.
+VRAM is displayed in MiB. Memory-interface busy means the percentage of the driver's sample window during which device memory was read or written. The driver power limit is a device setting. These shared readings may include work outside WSL. The monitor cannot verify per-agent GPU ownership or enforce GPU quotas. Remote model inference is outside the laptop's GPU measurements. [NVIDIA's telemetry reference](https://docs.nvidia.com/deploy/nvidia-smi/index.html) and [WSL limitations](https://docs.nvidia.com/cuda/wsl-user-guide/index.html) describe these distinctions.
 
 ## Simulation view
 
 Switch to **Simulation** to explore normal usage, CPU throttling, memory-limit/OOM behavior, task limits, wall timeout and missing telemetry. Select a scenario, play or pause it, restart it, or scrub its timeline. Usage curves, limit lines and stage descriptions explain what the controller does.
 
-These scenarios use illustrative data inside the browser. They do not launch workloads, alter limits or establish new test results. Switching modes keeps the simulated timeline separate from real observations. A connection failure is reported as a failure; it does not replace live data with a simulation.
+These scenarios use illustrative data inside the browser. They do not launch workloads, alter limits or establish new test results. Switching modes keeps the simulated timeline separate from real observations. The dashboard displays connection failures in Live mode.
 
 ## Connection and sampling
 
-If the page reports an authentication error, reopen the complete link from the currently running server. A plain `http://127.0.0.1:8765/` link has no token for a new tab. If the port is occupied, use a different port. If readings are delayed, check sample age and coverage notes. The default interval is two seconds; change it with `--interval 5` if preferred. Multiple browser tabs share one server sampler.
+If the page reports an authentication error, reopen the complete link from the currently running server. A plain `http://127.0.0.1:8765/` link has no token for a new tab. If the port is occupied, use a different port. If readings are delayed, check sample age and coverage notes. The default interval is two seconds. Change it with `--interval 5` if preferred. Multiple browser tabs share one server sampler.
 
 The [API guide](DASHBOARD_API.md) documents access controls, bounded retention and measurement semantics. The [monitoring guide](MONITOR.md) and [session guide](SESSIONS.md) describe controller and session behavior.

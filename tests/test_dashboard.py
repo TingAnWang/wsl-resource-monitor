@@ -659,10 +659,12 @@ class DashboardCLI(unittest.TestCase):
         with mock.patch.object(dashboard, "serve") as serve, mock.patch.object(
                 cli.records, "default_state_dir", return_value=Path("unused")):
             self.assertEqual(cli.main(["dashboard"]), 0)
-            serve.assert_called_once_with(Path("unused"), port=8765, interval=2, orca_cli=None)
+            serve.assert_called_once_with(Path("unused"), port=8765, interval=2, orca_cli=None,
+                                          discovery="auto", process_scope="user", agent_rules=None)
             self.assertEqual(cli.main(["dashboard", "--port", "0", "--interval", "0.5",
                                        "--orca-cli", "./fixture"]), 0)
-            serve.assert_called_with(Path("unused"), port=0, interval=.5, orca_cli="./fixture")
+            serve.assert_called_with(Path("unused"), port=0, interval=.5, orca_cli="./fixture",
+                                     discovery="auto", process_scope="user", agent_rules=None)
             for option, value in (("--port", "-1"), ("--port", "65536"), ("--port", "1.2"),
                                   ("--interval", "0"), ("--interval", "NaN"), ("--interval", "inf"),
                                   ("--host", "0.0.0.0"), ("--orca-cli", "orca"), ("--record", "1")):
@@ -695,7 +697,8 @@ class DashboardCLI(unittest.TestCase):
               mock.patch.object(session_monitor, "probe_sessions", return_value=observation(1)) as obs,
               mock.patch.object(dashboard.session_records, "append_observation") as write,
               mock.patch.object(cli.runner, "stop") as stop):
-            self.assertEqual(cli.main(["dashboard", "--port", "0", "--interval", "0.1"]), 130)
+            self.assertEqual(cli.main(["dashboard", "--port", "0", "--interval", "0.1",
+                                       "--discovery", "orca"]), 130)
             self.assertEqual(jobs.call_count, 2)
             waiting, frame = seen
             self.assertEqual(waiting["sampling"]["status"], "waiting")

@@ -19,6 +19,8 @@ const MiB = 1024 ** 2;
 class Element {
   constructor(tag) {
     this.tag = tag;
+    this.value = "";
+    this.checked = false;
     this.children = [];
     this.listeners = {};
     this.attrs = {};
@@ -54,6 +56,11 @@ class Element {
   }
   choose(index) {
     this.value = this.children[index].value;
+    this.listeners.change({ target: this });
+  }
+  change(value) {
+    if (typeof value === "boolean") this.checked = value;
+    else this.value = value;
     this.listeners.change({ target: this });
   }
   descendants() {
@@ -526,4 +533,394 @@ test("an unkeyed selection only supplies its inspected sample, even after a devi
   assert.equal($("gpuData").hidden, true);
   assert.equal($("gpuVramChart").textContent, "");
   assert.equal($("gpuPowerLimit").textContent, "—");
+});
+
+function processRow(pid, name, metrics = {}, other = {}) {
+  return {
+    id: "process:" + pid, pid, ppid: 7, uid: 1000, name, control_mode: "observe_only",
+    instance_key: pid.toString(16).padStart(64, "0"),
+    recognition_status: "none", recognition_source: null, agent_label: null,
+    metrics: {
+      cpu_percent_one_core: null, cpu_percent_machine: null, memory_bytes: 32 * MiB, tasks: 3,
+      read_bytes_per_second: null, write_bytes_per_second: null, processes: 1, ...metrics
+    },
+    coverage: [], ...other
+  };
+}
+function processFrame(sequence, processes, discovery = {}, extra = {}) {
+  return frame(sequence, {
+    processes, process_discovery: {
+      mode: "process", scope: "user", status: "ok", total_seen: processes.length,
+      sampled: processes.length, returned: processes.length, truncated: false, coverage: [], ...discovery
+    }, ...extra
+  });
+}
+const ordinary = processRow(407, "sync worker", { cpu_percent_one_core: 180, cpu_percent_machine: 22.5,
+  memory_bytes: 12 * MiB, read_bytes_per_second: 0, write_bytes_per_second: 1.5 * MiB });
+const builtin = processRow(113, "codex", { cpu_percent_one_core: 20, memory_bytes: 64 * MiB,
+  read_bytes_per_second: 2048, write_bytes_per_second: 0 },
+{ recognition_status: "matched", recognition_source: "builtin", agent_label: "Codex" });
+const custom = processRow(88, "python3", { cpu_percent_one_core: 60, memory_bytes: 32 * MiB,
+  read_bytes_per_second: 8192, write_bytes_per_second: 512 },
+{ recognition_status: "matched", recognition_source: "custom", agent_label: "Notebook assistant" });
+const ambiguous = processRow(2, "wrapper", { memory_bytes: null },
+  { recognition_status: "ambiguous", agent_label: "Ignored", coverage: ["Several rules matched."] });
+const sampleProcesses = [ambiguous, custom, ordinary, builtin];
+const names = $ => $("rows").children.map(tr => tr.cells[0].firstChild.firstChild.firstChild.textContent);
+
+test("a repeated sampler error splits RSS across a short outage but a healthy duplicate does not", async () => {
+  const first = processFrame(1, [ordinary]);
+  const recovered = processRow(ordinary.pid, ordinary.name, { memory_bytes: 24 * MiB });
+  // Four seconds between consecutive sequences is below the three-interval time heuristic.
+  const second = processFrame(2, [recovered], {}, { timestamp_utc: frame(3).timestamp_utc });
+  for (const status of ["error", "ok"]) {
+    const { $, tick, next } = await dashboard(first);
+    tick(2000);
+    await next({ ...first, sampling: { status, age_seconds: 2 } });
+    assert.match($("status").textContent, status === "error" ? /Sampler error/ : /Connected/);
+    assert.equal($("history").max, "0");
+    assert.match($("memoryChart").textContent, /Sampled RSS12 MiB/);
+    tick(2000);
+    await next(second);
+    assert.equal($("history").max, "1");
+    assert.match($("status").textContent, /Connected/);
+    assert.match($("memoryChart").textContent, /Sampled RSS24 MiB/);
+    for (const id of ["cpuChart", "readChart", "writeChart"]) {
+      assert.equal(paths($(id), "point").length, 0, id);
+    }
+    const lines = paths($("memoryChart"), "usage");
+    if (status === "error") {
+      assert.equal(lines.length, 2, "RSS must break even though the process identity is unchanged");
+      for (const line of lines) assert.doesNotMatch(line.attrs.d, /L/);
+      assert.equal(paths($("memoryChart"), "area").length, 0);
+    } else {
+      assert.equal(lines.length, 1);
+      assert.match(lines[0].attrs.d, /L/);
+    }
+  }
+});
+
+test("opening on a retained error sample breaks only the first interval after it", async () => {
+  const first = processFrame(1, [ordinary, builtin]);
+  const { $, next } = await dashboard({ ...first, sampling: { status: "error", age_seconds: 2 } });
+  $("rows").children[1].cells[0].firstChild.click();
+  await next(processFrame(2, [builtin, ordinary]));
+  assert.equal($("name").textContent, builtin.name);
+  await next(processFrame(3, [builtin, ordinary]));
+  for (const id of ["memoryChart", "cpuChart", "readChart", "writeChart"]) {
+    const lines = paths($(id), "usage");
+    assert.equal(lines.length, 2, id);
+    assert.doesNotMatch(lines[0].attrs.d, /L/);
+    assert.match(lines[1].attrs.d, /L/);
+  }
+});
+
+test("one sampler outage survives pause and duplicate polls across GPU, job and session charts", async () => {
+  const sample = i => gpuFrame(i, [device, secondDevice], { sessions: [session(10 * i)], jobs: [job] });
+  const failed = i => ({ ...sample(i), sampling: { status: "error", age_seconds: 2 } });
+  const { $, next } = await dashboard(sample(1));
+  await next(sample(2));
+  $("gpuSelect").choose(1);
+  $("rows").children[1].cells[0].firstChild.click();
+  $("freeze").click();
+  const pinned = $("sampleTime").textContent;
+  await next(failed(2));
+  await next(failed(2));
+  await next(sample(2));
+  await next(sample(3));
+  await next(sample(4));
+  assert.equal($("sampleTime").textContent, pinned);
+  assert.equal($("history").max, "1");
+  assert.match(paths($("memoryChart"), "usage")[0].attrs.d, /L/);
+  $("latest").click();
+  assert.equal($("history").max, "3");
+  assert.equal($("name").textContent, job.name);
+  assert.match($("gpuUtilChart").textContent, /86%/);
+  function checkSplit(id, kind = "usage") {
+    const lines = paths($(id), kind);
+    assert.equal(lines.length, 2, id);
+    for (const line of lines) assert.equal(line.attrs.d.split("L").length, 2, id);
+  }
+  for (const id of ["gpuUtilChart", "gpuVramChart", "cpuChart", "memoryChart"]) checkSplit(id);
+  checkSplit("cpuChart", "limit");
+  $("sessions").click();
+  checkSplit("cpuChart");
+  checkSplit("memoryChart");
+  $("history").scrub(1);
+  assert.match($("cpuChart").textContent, /20%/);
+  checkSplit("cpuChart");
+  await next(failed(4));
+  await next(sample(1));
+  assert.equal($("history").max, "0");
+  assert.equal($("paused").hidden, true);
+  await next(sample(2));
+  assert.equal(paths($("cpuChart"), "usage").length, 1);
+  assert.match(paths($("cpuChart"), "usage")[0].attrs.d, /L/);
+});
+
+test("WSL Resource Monitor works without Orca and keeps individual processes read-only", async () => {
+  assert.match(html, /<title>WSL Resource Monitor<\/title>/);
+  assert.doesNotMatch(html, /Delta/);
+  const forged = { ...ordinary, limits_source: "live_kernel", control_mode: "controlled",
+    limits: { cpu_percent_one_core: 10, memory_bytes: MiB }, argv: "secret-argument", environment: "secret-value" };
+  const app = await dashboard(processFrame(1, [forged]));
+  const { $ } = app;
+  assert.equal($("processes").attrs["aria-pressed"], "true");
+  assert.equal($("all").hidden, true);
+  assert.match($("processScope").textContent, /Current Linux user.*1 seen.*1 sampled.*1 returned/);
+  assert.equal($("control").textContent, "Observe only");
+  assert.match($("context").textContent, /PID 407.*Individual Linux process.*No agent rule/);
+  assert.match($("metrics").textContent, /PID407Threads3Parent PID7User ID1000/);
+  assert.match($("cpuChart").textContent, /180%22.5% of machine/);
+  assert.match($("memoryChart").textContent, /Sampled RSS12 MiB/);
+  assert.match($("readChart").textContent, /Storage read0 B\/s/);
+  assert.match($("writeChart").textContent, /Storage write1.5 MiB\/s/);
+  for (const id of ["cpuChart", "memoryChart", "readChart", "writeChart"]) {
+    assert.equal(paths($(id), "limit").length, 0);
+  }
+  assert.doesNotMatch(app.text(), /secret-argument|secret-value/);
+  assert.match($("scopeNote").textContent, /Storage I\/O rates can differ/);
+  assert.match($("scopeNote").textContent, /parent waits for a child.*may include I\/O already shown in the child/);
+  assert.match($("ids").textContent, /CPU, RSS and thread count describe this process/);
+  assert.match($("ids").textContent, /does not sum child processes recursively/);
+  assert.doesNotMatch(app.text(), /measurements exclude children/i);
+  $("sessions").click();
+  assert.match($("noRows").textContent, /Orca discovery is off/);
+  assert.equal($("readChart").hidden, true);
+  assert.equal(app.requests.length, 1, "controls do not request another probe");
+});
+
+test("numeric sorting keeps nulls last in either direction and preserves the selected identity", async () => {
+  const { $ } = await dashboard(processFrame(1, sampleProcesses));
+  assert.deepEqual(names($), ["sync worker", "python3", "codex", "wrapper"]);
+  $("processSort").change("memory_bytes");
+  assert.deepEqual(names($), ["codex", "python3", "sync worker", "wrapper"]);
+  $("processSort").change("read_bytes_per_second");
+  assert.deepEqual(names($), ["python3", "codex", "sync worker", "wrapper"]);
+  $("processSort").change("write_bytes_per_second");
+  assert.deepEqual(names($), ["sync worker", "python3", "codex", "wrapper"]);
+  $("processOrder").click();
+  assert.deepEqual(names($), ["codex", "python3", "sync worker", "wrapper"]);
+  assert.equal($("rows").children[2].cells[0].firstChild.attrs["aria-pressed"], "true");
+  assert.equal($("name").textContent, "sync worker");
+  $("processSort").change("cpu_percent_one_core");
+  assert.deepEqual(names($), ["codex", "python3", "sync worker", "wrapper"]);
+});
+
+test("agent filter accepts built-in and custom matches only, with exact PID and plain substring search", async () => {
+  const unknown = processRow(88_001, "service", {}, { recognition_status: "unavailable", agent_label: "Ignored" });
+  const { $ } = await dashboard(processFrame(1, [...sampleProcesses, unknown]));
+  $("processSearch").scrub("88");
+  assert.deepEqual(names($), ["python3"]);
+  assert.match($("context").textContent, /Agent candidate · Notebook assistant.*Custom rule/);
+  $("processSearch").scrub("  ASSISTANT  ");
+  assert.deepEqual(names($), ["python3"]);
+  $("processSearch").scrub("SYNC");
+  assert.deepEqual(names($), ["sync worker"]);
+  $("processSearch").scrub("wrapper");
+  assert.match($("context").textContent, /Ambiguous/);
+  assert.match($("coverage").textContent, /Several rules matched/);
+  $("processSearch").scrub("");
+  $("agentsOnly").change(true);
+  assert.deepEqual(names($), ["python3", "codex"]);
+  $("rows").children[1].cells[0].firstChild.click();
+  assert.match($("context").textContent, /Built-in rule/);
+  $("agentsOnly").change(false);
+  assert.equal($("name").textContent, "codex", "keep the selected instance when it still matches");
+  $("processSearch").scrub(".*");
+  assert.deepEqual(names($), []);
+  assert.match($("noRows").textContent, /No matches/);
+  assert.equal($("selection").hidden, true);
+});
+
+test("a reused PID stays separate through disappearance, reordering, explicit reselection and scrubbing", async () => {
+  const app = await dashboard(processFrame(1, [ordinary, builtin]));
+  const { $ } = app;
+  $("rows").children[1].cells[0].firstChild.click();
+  const busy = { ...builtin, metrics: { ...builtin.metrics, cpu_percent_one_core: 210 } };
+  await app.next(processFrame(2, [busy, ordinary]));
+  assert.equal($("name").textContent, "codex");
+  assert.match(paths($("cpuChart"), "usage")[0].attrs.d, /L/);
+  await app.next(processFrame(3, [ordinary]));
+  assert.match($("noSelection").textContent, /PID 113 absent/);
+  assert.equal($("metrics").textContent, "");
+  await app.next(processFrame(4, [builtin, ordinary]));
+  assert.equal(paths($("cpuChart"), "usage").length, 2);
+  const reused = processRow(113, "other", { cpu_percent_one_core: 42 }, { instance_key: "a".repeat(64) });
+  await app.next(processFrame(5, [reused]));
+  assert.match($("noSelection").textContent, /PID 113 has a different/);
+  assert.equal($("cpuChart").textContent, "");
+  $("rows").children[0].cells[0].firstChild.click();
+  assert.equal($("name").textContent, "other");
+  assert.match($("coverage").textContent, /identity changed for this PID/);
+  const pathsAfter = paths($("cpuChart"), "usage");
+  assert.equal(pathsAfter.length, 1);
+  assert.doesNotMatch(pathsAfter[0].attrs.d, /L/);
+  $("history").scrub(1);
+  assert.equal($("selection").hidden, true);
+  assert.match($("noSelection").textContent, /different/);
+  $("rows").children[0].cells[0].firstChild.click();
+  assert.equal($("name").textContent, "codex");
+  $("latest").click();
+  assert.equal($("selection").hidden, true);
+});
+
+test("an identity key change alone does not prove PID reuse", async () => {
+  const { $, next } = await dashboard(processFrame(1, [ordinary]));
+  await next(processFrame(2, [{ ...ordinary, instance_key: "b".repeat(64) }]));
+  assert.match($("noSelection").textContent, /different or unverified identity/);
+  $("rows").children[0].cells[0].firstChild.click();
+  assert.match($("coverage").textContent, /identity changed for this PID/);
+  assert.doesNotMatch($("coverage").textContent, /PID (?:was )?reused/i);
+  assert.doesNotMatch(paths($("readChart"), "usage")[0].attrs.d, /L/);
+});
+
+test("baseline, reset, skipped and unkeyed readings leave holes instead of zero-valued rates", async () => {
+  const unavailable = processRow(407, ordinary.name, {}, { coverage: ["No comparable counters."] });
+  const app = await dashboard(processFrame(1, [unavailable]));
+  const { $ } = app;
+  assert.match($("readChart").textContent, /Storage read—/);
+  assert.match($("cpuChart").textContent, /No readings/);
+  assert.match($("coverage").textContent, /No comparable counters/);
+  for (const [i, row] of [[2, ordinary], [3, unavailable], [4, ordinary], [6, ordinary]]) {
+    await app.next(processFrame(i, [row]));
+  }
+  for (const id of ["cpuChart", "readChart", "writeChart"]) {
+    const series = paths($(id), "usage");
+    assert.equal(series.length, 3);
+    for (const line of series) assert.doesNotMatch(line.attrs.d, /NaN|Infinity|L/);
+  }
+  await app.next(processFrame(7, [{ ...ordinary, instance_key: null }]));
+  assert.equal($("selection").hidden, true);
+  $("rows").children[0].cells[0].firstChild.click();
+  assert.match($("coverage").textContent, /Unverified instance/);
+  assert.equal(paths($("cpuChart"), "usage").length, 1);
+});
+
+test("process coverage, pagination and search span only the bounded snapshot", async () => {
+  const rows = Array.from({ length: 520 }, (_, i) =>
+    processRow(i + 1, "task-" + (i + 1), { cpu_percent_one_core: i }));
+  const coverage = { scope: "all-readable", status: "partial", total_seen: 4300, sampled: 4096,
+    truncated: true, returned: 512, coverage: ["Complete census unavailable."] };
+  const { $ } = await dashboard(processFrame(1, rows, coverage));
+  assert.match($("processScope").textContent, /All readable Linux processes.*4,300 seen.*4,096 sampled.*512 returned/);
+  assert.match($("processNotice").textContent, /Partial coverage.*Truncated.*Complete census unavailable/);
+  assert.equal($("processCount").textContent, "512");
+  assert.match($("processResults").textContent, /1–25 of 512/);
+  assert.equal(names($).length, 25);
+  assert.equal(names($)[0], "task-512");
+  assert.equal($("processPrev").disabled, true);
+  $("processNext").click();
+  assert.equal(names($)[0], "task-487");
+  assert.equal($("name").textContent, "task-512");
+  assert.equal($("locateProcess").hidden, false);
+  $("locateProcess").click();
+  assert.equal(names($)[0], "task-512");
+  for (let i = 0; i < 20; i++) $("processNext").click();
+  assert.equal(names($).length, 12);
+  assert.equal($("processNext").disabled, true);
+  $("processPrev").click();
+  assert.equal(names($).length, 25);
+  $("processSearch").scrub("1");
+  assert.deepEqual(names($), ["task-1"]);
+  $("processSearch").scrub("520");
+  assert.deepEqual(names($), []);
+});
+
+test("unavailable, empty, disabled and duplicate process observations cannot imply a complete list", async () => {
+  const app = await dashboard(processFrame(1, [], { status: "unavailable", sampled: null, total_seen: null }));
+  const { $ } = app;
+  assert.match($("processNotice").textContent, /unavailable/);
+  assert.match($("processScope").textContent, /— seen.*— sampled/);
+  assert.equal($("processCount").textContent, "—");
+  await app.next(processFrame(2, []));
+  assert.match($("noRows").textContent, /No processes returned/);
+  await app.next(processFrame(3, [ordinary, ordinary]));
+  assert.match($("processNotice").textContent, /Duplicate PIDs omitted/);
+  assert.equal($("rows").children.length, 0);
+  await app.next(processFrame(4, [], { status: "disabled", mode: "orca" },
+    { sessions: [session(10)], jobs: [job] }));
+  assert.equal($("processes").hidden, true);
+  assert.equal($("all").hidden, false);
+  assert.equal($("rows").children.length, 2);
+  assert.equal($("name").textContent, "codex 1234");
+  assert.match($("scopeNote").textContent, /Process discovery is off/);
+});
+
+test("process fields are plain text and injected metadata never becomes a control or metric", async () => {
+  const name = "<script>alert('x')</script>";
+  const label = "<a href='/stop'>Stop</a>";
+  const note = "<img src=x onerror=alert(1)>";
+  const unexpected = { ...builtin, name, agent_label: label, coverage: [note],
+    cmdline: "private-args", cwd: "/private-cwd", environment: "private-token", exe: "private-exe",
+    metrics: { ...builtin.metrics, gpu_memory_bytes: 99 * MiB, oom_kills: 5, cpu_usage_seconds: 9876543 } };
+  const app = await dashboard(processFrame(1, [unexpected], { coverage: [note] }));
+  const { $ } = app;
+  assert.equal($("name").textContent, name);
+  assert.ok($("rows").textContent.includes(label));
+  assert.ok($("context").textContent.includes(label));
+  assert.equal($("coverage").textContent, note);
+  assert.equal($("processNotice").textContent, note);
+  assert.doesNotMatch(app.text(), /private-|9,876,543|99 MiB|OOM kills/);
+  for (const id of ["name", "rows", "context", "coverage", "processNotice"]) {
+    assert.ok($(id).descendants().every(node => !["a", "img", "script"].includes(node.tag)));
+  }
+});
+
+test("process scope and its pinned sample survive Orca, job, GPU and simulation interactions", async () => {
+  const combined = (sequence, watts, read) => processFrame(sequence, [
+    ordinary, { ...builtin, metrics: { ...builtin.metrics, read_bytes_per_second: read } }
+  ], { mode: "auto" }, {
+    sessions: [session(12)], jobs: [job], host: { gpu: { devices: [{ ...device, power_draw_watts: watts }] } }
+  });
+  const app = await dashboard(combined(1, 10, 7));
+  const { $ } = app;
+  assert.equal($("rows").children.length, 2, "no Orca or job rows added to process results");
+  $("agentsOnly").change(true);
+  $("sessions").click();
+  assert.equal($("processTools").hidden, true);
+  assert.equal($("name").textContent, "codex 1234");
+  assert.equal($("readChart").textContent, "");
+  $("jobs").click();
+  assert.equal($("name").textContent, job.name);
+  assert.equal(paths($("cpuChart"), "limit").length, 1);
+  $("processes").click();
+  assert.equal($("name").textContent, "codex");
+  assert.equal(paths($("cpuChart"), "limit").length, 0);
+  await app.next(combined(2, 12, 15));
+  $("gpuHistory").scrub(0);
+  assert.match($("readChart").textContent, /Storage read7 B\/s/);
+  assert.equal($("gpuPower").textContent, "10.00 W");
+  $("simulation").click();
+  assert.equal($("workloads").hidden, true);
+  assert.equal($("readChart").hidden, true);
+  await app.next(combined(3, 13, 22));
+  $("live").click();
+  assert.equal($("name").textContent, "codex");
+  assert.equal($("gpuTime").textContent, $("sampleTime").textContent);
+  assert.match($("readChart").textContent, /Storage read7 B\/s/);
+  $("latest").click();
+  assert.match($("readChart").textContent, /Storage read22 B\/s/);
+  assert.equal($("gpuPower").textContent, "13.00 W");
+  assert.equal(app.requests.length, 3);
+  assert.ok(app.requests.every(r => r.url === "/api/snapshot" && (r.options.method || "GET") === "GET"));
+});
+
+test("generic process history uses the same 180 slots and discards old identities on server reset", async () => {
+  const sample = i => processFrame(i, [processRow(19, "worker", { read_bytes_per_second: i })]);
+  const { $, next } = await dashboard(sample(1));
+  $("freeze").click();
+  for (let i = 2; i <= 185; i++) await next(sample(i));
+  assert.match($("readChart").textContent, /Storage read1 B/);
+  $("latest").click();
+  assert.equal($("history").max, "179");
+  assert.equal(paths($("readChart"), "usage").length, 2);
+  assert.match($("readChart").textContent, /Storage read185 B/);
+  $("history").scrub(1);
+  assert.match($("readChart").textContent, /Storage read7 B/);
+  await next(processFrame(1, [processRow(19, "new instance", {}, { instance_key: "c".repeat(64) })]));
+  assert.equal($("history").max, "0");
+  assert.equal($("name").textContent, "new instance");
+  assert.equal(paths($("readChart"), "usage").length, 0);
+  assert.doesNotMatch($("coverage").textContent, /identity changed|PID reused/i);
 });

@@ -1,0 +1,9 @@
+#!/usr/bin/env -S python3 -I
+"""Source-tree entry point. Resolve the package relative to this script."""
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from delta_resource.cli import main
+
+raise SystemExit(main())

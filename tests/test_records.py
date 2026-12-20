@@ -36,10 +36,10 @@ class RecordTests(unittest.TestCase):
         })
 
     def test_location_permissions_and_immutable_manifest(self):
-        with patch.dict(os.environ, {"HOME": str(self.base)}, clear=True):
-            self.assertEqual(default_state_dir(), self.base / ".local/state/delta-resource")
+        with patch.dict(os.environ, {}, clear=True), patch.object(Path, "home", return_value=self.base):
+            self.assertEqual(default_state_dir(), self.base / ".local/state/wsl-resource")
             os.environ["XDG_STATE_HOME"] = str(self.base)
-            self.assertEqual(default_state_dir(), self.base / "delta-resource")
+            self.assertEqual(default_state_dir(), self.base / "wsl-resource")
             os.environ["DELTA_RESOURCE_STATE_DIR"] = str(self.root)
             self.assertEqual(default_state_dir(), self.root)
         record = self.create(parent_id="parent")

@@ -1,58 +1,63 @@
-# Delta Resource for WSL
+# WSL Resource Monitor
 
-A local resource controller and interactive monitor for Linux commands and agent sessions in WSL 2. Wrapped jobs receive verified CPU, memory, swap, task and wall-time limits. The browser dashboard shows job/session measurements, shared GPU telemetry, history and illustrative controller scenarios.
+Find out which Linux processes are using CPU, memory and storage I/O in WSL 2. Open a local dashboard or compare samples in a terminal. You can also run new commands with verified resource limits and inspect their recorded outcomes.
 
-## Requirements
+**Version 0.3.0** adds process discovery without Orca, candidate agent labels and the `wsl-resource` command. If you used Delta Resource 0.2.0, follow the [upgrade steps](docs/INSTALL_WSL.md#upgrade-from-020) to keep your history available.
 
-Tested baseline: **Ubuntu 24.04 on WSL 2, Python 3.12+, systemd 255+**. Controlled jobs require a functioning systemd user manager and delegated cgroup-v2 cpu/memory/pids controllers. Host monitoring can still show available readings without control prerequisites. Other distributions are capability-checked, not all tested.
+## Install offline
 
-Orca IDE is optional for identifying existing Orca sessions. Wrapped jobs and declared session labels do not require it. NVIDIA GPU tooling is optional for GPU readings. The offline installer needs no Node, pip, downloaded Python packages or administrator privileges.
-
-## Install and open
-
-Extract the release on the WSL Linux filesystem, enter that directory, then run:
+Use Python 3.12 or newer in your WSL distribution. Copy the archive and checksum to a fresh directory on the Linux filesystem. Run the following commands there as your normal user, stopping if a check fails.
 
 ```sh
+sha256sum -c wsl-resource-0.3.0.tar.gz.sha256
+tar -xzf wsl-resource-0.3.0.tar.gz
+cd wsl-resource-0.3.0
+sha256sum -c MANIFEST.sha256
 python3 install.py
-~/.local/bin/delta-resource doctor
-~/.local/bin/delta-resource dashboard
+"$HOME/.local/bin/wsl-resource" --version
+"$HOME/.local/bin/wsl-resource" doctor
 ```
 
-Open the complete local link printed by the dashboard. It contains a per-launch access token. The server binds only to 127.0.0.1 and runs until Ctrl-C in its terminal. Closing the browser does not stop it. No startup service is installed; stopping the dashboard leaves agents and jobs running.
+The checksums detect changed files. Obtain the release from a trusted source. The installer needs no sudo, pip, network connection, Node or shell profile changes. The launcher uses the Python interpreter that ran the installer. Keep that interpreter and the extracted release for later use. For an alternate location, use `python3 install.py --prefix "$HOME/WSL Tools"` and the executable path printed by the installer.
 
-If ~/.local/bin is on your PATH, use `delta-resource` from any directory. The installer does not edit shell configuration. See `python3 install.py --help` for a custom prefix and removal, and [WSL setup](docs/INSTALL_WSL.md) for prerequisites. Read diagnostics before considering a WSL restart with unfinished work.
+The tested baseline is Ubuntu 24.04 on WSL 2 with Python 3.12 and systemd 255. `doctor` reports each feature separately. Its exit code reflects controlled-job readiness. A blocked control preflight can still leave process and host monitoring available. See [WSL setup](docs/INSTALL_WSL.md) for filesystem and systemd requirements.
 
-## Controlled work
+## Find busy processes
 
 ```sh
-~/.local/bin/delta-resource run --profile review --name example \
+"$HOME/.local/bin/wsl-resource" processes monitor --interval 2 --duration 10
+"$HOME/.local/bin/wsl-resource" dashboard
+```
+
+Open the complete loopback link printed by the server. Keep it private because it contains a per-launch token. If the port is busy, use `dashboard --port 0`. Stop the server with Ctrl-C in its terminal. Closing the browser leaves the server running. No startup service is installed.
+
+The default process view covers your Linux user. In the dashboard, filter by name or PID and sort by CPU, RSS or read/write rate. For a shorter terminal view, try `processes monitor --sort memory --limit 10` or add `--agents-only` for recognized candidates. Rate columns need two samples of the same process. Missing measurements appear as gaps. Check the coverage indicator before concluding that a process is absent. `--scope all-readable` explicitly broadens the CLI view to other readable processes. Use `--process-scope all-readable` on the dashboard.
+
+The dashboard's default `auto` mode includes available Orca IDE observations. Choose `dashboard --discovery process` for a process view that never invokes Orca, or `dashboard --discovery orca` for Orca session trees without the generic process list. Jobs, host monitoring and optional shared NVIDIA readings are separate from discovery mode.
+
+Candidate agent labels are hints from exact-name matching. They cannot establish a provider identity or grant control. From the extracted release, try the [example rules](examples/agents.toml).
+
+```sh
+"$HOME/.local/bin/wsl-resource" processes status --agent-rules examples/agents.toml --json
+```
+
+Rules using `argv_basename` opt into bounded command-line reads for your own processes. The output omits argument contents. See [process discovery](docs/PROCESSES.md) for rule syntax, privacy and sampling limits, and the [dashboard guide](docs/DASHBOARD.md) for charts and simulations.
+
+## Run a bounded job
+
+Controlled jobs need a working systemd user manager and delegated cgroup-v2 CPU, memory and task controllers. The launcher checks kernel limits before releasing the payload. Try a small command when the control preflight passes.
+
+```sh
+"$HOME/.local/bin/wsl-resource" run --profile review --name example \
   --session-id example-session -- /usr/bin/true
-~/.local/bin/delta-resource status
-~/.local/bin/delta-resource sessions report declared:example-session
+"$HOME/.local/bin/wsl-resource" status
+"$HOME/.local/bin/wsl-resource" sessions report declared:example-session
 ```
 
-The review profile allows 100% of one logical CPU, 1 GiB RAM, zero swap, 128 tasks/threads and a one-hour runtime per job. Jobs share an aggregate cap. Use `delta-resource run --help` for profiles and overrides. The launcher checks kernel limits before executing the payload and refuses unverified launches. Labels do not prove provider/model identity. Stop only a verified owned job with `delta-resource stop JOB_ID`.
+Use `run --help` for CPU, memory, swap, task and wall-time settings. Only a verified owned job can be stopped with `stop JOB_ID`. Existing Linux processes and mapped Orca agents remain observation-only. Their rows can overlap job and session measurements. Avoid summing these scopes. Shared GPU readings cannot identify per-agent usage or enforce GPU quotas. See [sessions](docs/SESSIONS.md) and [measurement details](docs/MONITOR.md).
 
-For existing local Orca sessions:
+## History and removal
 
-```sh
-~/.local/bin/delta-resource sessions status
-~/.local/bin/delta-resource sessions monitor --interval 2 --duration 10 --record
-~/.local/bin/delta-resource sessions report
-```
+Process discovery does not record history automatically. Controlled jobs save records, and `sessions monitor --record` explicitly saves Orca observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. Existing 0.2.0 history is discovered in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
 
-Existing sessions keep their controls. Names or arbitrary PIDs do not grant control authority.
-
-## Dashboard and scope
-
-Select jobs/sessions for CPU and memory trends and events. Pause or scrub sampled history. Shared GPU charts include utilization, VRAM, temperature and power when supported; both inspectors use the same sampled frame. Simulation uses illustrative data and launches no workloads.
-
-100% of one CPU differs from the host all-core percentage. Session RSS can overlap shared pages/nested trees; job memory is a cgroup charge. Do not sum overlapping scopes. Missing readings are gaps/dashes, not zero. Sampling is not complete lifetime accounting.
-
-GPU readings are device-wide and may include work outside WSL. Per-agent GPU ownership, hard GPU/VRAM quotas and remote provider model computation are not measured. Driver power settings are not Delta-enforced limits. Missing GPU support leaves CPU/RAM functionality available.
-
-## Records and removal
-
-Each Linux user has a separate installation and records. Records normally use ~/.local/state/delta-resource or the applicable XDG state directory. Set DELTA_RESOURCE_STATE_DIR for a different private Linux directory. The dashboard does not persist session observations implicitly; recording is explicit through the session monitor.
-
-The release contains software and tests, not private work history, credentials, transcripts or restored projects. Uninstall preserves records and unrelated files. It does not stop active jobs or erase their evidence.
+After your jobs finish and you stop the dashboard, run `python3 install.py --uninstall` from the extracted 0.3.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.

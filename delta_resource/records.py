@@ -37,11 +37,29 @@ _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 
 def default_state_dir() -> Path:
-    override = os.environ.get("DELTA_RESOURCE_STATE_DIR")
-    if override:
-        return Path(override).expanduser()
+    """Select one store without creating, merging or relocating any records."""
+    current = os.environ.get("WSL_RESOURCE_STATE_DIR")
+    previous = os.environ.get("DELTA_RESOURCE_STATE_DIR")
+    if current or previous:
+        try:
+            selected = Path(current or previous).expanduser()
+            if current and previous and selected.absolute() != Path(previous).expanduser().absolute():
+                raise ValueError("WSL_RESOURCE_STATE_DIR and DELTA_RESOURCE_STATE_DIR conflict. "
+                                 "Unset one or set both to the same directory.")
+        except RuntimeError as error:
+            raise ValueError("Cannot expand the configured state directory. "
+                             "Set WSL_RESOURCE_STATE_DIR to an absolute Linux path.") from error
+        return selected
     home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return home / "delta-resource"
+    preferred, legacy = home / "wsl-resource", home / "delta-resource"
+    # Count dangling links as occupied. The store's normal no-follow walk
+    # still validates the selected directory before any read or write.
+    if not legacy.exists(follow_symlinks=False):
+        return preferred
+    if preferred.exists(follow_symlinks=False):
+        raise ValueError("Both wsl-resource and delta-resource state directories exist. "
+                         "Set WSL_RESOURCE_STATE_DIR explicitly to choose one.")
+    return legacy
 
 
 def _now() -> str:
@@ -111,7 +129,7 @@ def _conflicts(manifest: dict, history: dict, receipt: dict) -> list[str]:
 def _private(fd: int) -> None:
     info = os.fstat(fd)
     if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise PermissionError("use an owner-only Delta state directory and files")
+        raise PermissionError("use an owner-only WSL Resource Monitor state directory and files")
 
 
 @contextmanager
@@ -311,7 +329,7 @@ def _history(directory: int, *, strict=False) -> dict:
 
 def _report(manifest: dict, receipt: dict, history: dict) -> bytes:
     # Indented code blocks keep labels, task descriptions and diagnostics literal.
-    lines = [f"# Delta resource run {manifest['job_id']}", ""]
+    lines = [f"# WSL Resource Monitor run {manifest['job_id']}", ""]
 
     def section(title, value):
         lines.extend([f"## {title}", ""])
