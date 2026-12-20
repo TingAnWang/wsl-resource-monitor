@@ -1,9 +1,11 @@
 """Dashboard retry tests using fake time, synthetic procfs and private temporary records."""
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 import json
 import subprocess
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -56,7 +58,7 @@ class Schedule(unittest.TestCase):
         self.assertEqual(skip.source, disabled)
 
 
-class DashboardBackoff(host_fixture.Fixture):
+class DashboardFixture(host_fixture.Fixture):
     """Run the real sampler, CLI snapshot, host hook, device projection and cache integration."""
 
     def setUp(self):
@@ -65,7 +67,7 @@ class DashboardBackoff(host_fixture.Fixture):
         self.clock = self.enterContext(patch.object(dashboard, "time"))
         self.clock.monotonic.return_value = 0
         self.enterContext(patch.object(monitor.time, "sleep"))
-        self.enterContext(patch.object(monitor, "_host_cpu_percent", return_value=25.0))
+        self.cpu = self.enterContext(patch.object(monitor, "_host_cpu_percent", return_value=25.0))
         self.enterContext(patch.object(records, "_boot_id", return_value="fixture"))
         self.listed = self.enterContext(patch.object(records, "list_runs", wraps=records.list_runs))
         self.host = self.enterContext(patch.object(monitor, "probe_host", wraps=monitor.probe_host))
@@ -74,7 +76,12 @@ class DashboardBackoff(host_fixture.Fixture):
         self.orca = self.enterContext(patch.object(session_monitor, "probe_sessions", return_value=observation(1)))
         self.processes = self.enterContext(patch.object(process_monitor, "probe_processes", return_value=process_frame()))
         self.enterContext(patch.object(process_monitor, "load_rules", return_value=()))
-        self.sampler = dashboard.Sampler(self.state, 2, discovery="auto")
+        self.sampler = self.new_sampler()
+
+    def new_sampler(self, mode="auto"):
+        sampler = dashboard.Sampler(self.state, 2, discovery=mode)
+        self.addCleanup(sampler.close)
+        return sampler
 
     def tick(self, now):
         self.clock.monotonic.return_value = now
@@ -82,6 +89,244 @@ class DashboardBackoff(host_fixture.Fixture):
         result = self.sampler.read()
         self.assertNotIn(PRIVATE, json.dumps(result, allow_nan=False))
         return result
+
+
+class AsyncDashboard(DashboardFixture):
+    """Drive a real single worker with explicitly gated fake subprocesses."""
+
+    def setUp(self):
+        super().setUp()
+        self.gpu.side_effect = self.real_gpu
+        self.which.return_value = "/fixture/nvidia-smi"
+        self.worker = self.sampler._gpu_probe
+
+    def blocked_child(self, output=host_fixture._DEVICE):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        child = Mock(returncode=0)
+
+        def communicate(*, timeout):
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("fixture barrier exceeded")
+            if output is None:
+                raise subprocess.TimeoutExpired(PRIVATE, timeout)
+            return output, None
+
+        child.communicate.side_effect = communicate
+        return child, entered, release
+
+    def finish_at(self, when, release):
+        self.clock.monotonic.return_value = when
+        release.set()
+        self.wait_for_gpu(self.sampler)
+
+    def test_late_result_keeps_its_own_time_and_rows_across_healthy_and_failed_base_ticks(self):
+        first, entered, release = self.blocked_child()
+        second, entered_again, release_again = self.blocked_child(host_fixture._DEVICE.replace(b"34\n", b"0\n"))
+        third = host_fixture.GpuTests.child(host_fixture._DEVICE.replace(b"34\n", b"72\n"))
+        self.popen.side_effect = [first, second, third]
+        dates = self.enterContext(patch.object(sampling, "datetime"))
+        dates.now.side_effect = lambda zone: datetime.fromtimestamp(1700000000 + self.clock.monotonic(), zone)
+        waiting = self.sampler.read()["gpu_sampling"]
+        self.assertFalse(waiting["in_flight"])
+        self.assertEqual(waiting["probe_timeout_seconds"], 5.0)
+        pending = self.tick(0)
+        self.assertTrue(entered.wait(1))
+        thread = self.worker._thread
+        self.assertTrue(thread.is_alive())
+        self.assertEqual(pending["gpu_sampling"], {**waiting, "in_flight": True})
+        self.assertEqual(pending["gpu_sampling"]["status"], "waiting")
+        self.assertIsNone(pending["gpu_sampling"]["timestamp_utc"])
+        self.assertIsNone(pending["gpu_sampling"]["age_seconds"])
+        self.assertEqual(pending["host"]["gpu"]["devices"], [])
+        self.assertGreater(first.communicate.call_args.kwargs["timeout"], 2.805)
+        during = self.tick(2)
+        self.assertEqual(during["gpu_sampling"], pending["gpu_sampling"])
+        self.assertEqual(during["sequence"], 2)
+        self.assertEqual(during["host"]["cpu_percent_all_cores"], 25)
+        self.assertEqual(len(during["processes"]), 1)
+        self.assertEqual((self.host.call_count, self.listed.call_count, self.processes.call_count), (2, 2, 2))
+        self.popen.assert_called_once()
+
+        self.finish_at(2.805, release)
+        # HTTP reads cannot drain the handoff slot, trigger retries or relabel old frames.
+        for _ in range(3):
+            self.assertEqual(self.sampler.read()["gpu_sampling"], pending["gpu_sampling"])
+        first_public = self.tick(4)
+        self.assertTrue(entered_again.wait(1))
+        source = first_public["gpu_sampling"]
+        self.assertEqual(source["sequence"], 1)
+        self.assertEqual(source["timestamp_utc"], datetime.fromtimestamp(1700000000, UTC).isoformat(timespec="milliseconds"))
+        self.assertEqual(source["age_seconds"], 4)
+        self.assertTrue(source["in_flight"])
+        self.assertEqual(first_public["host"]["gpu"]["devices"][0]["utilization_percent"], 34)
+        retained = self.tick(6)
+        self.assertEqual(retained["gpu_sampling"], {**source, "age_seconds": 6})
+        self.assertEqual(retained["host"]["gpu"], first_public["host"]["gpu"])
+        self.assertEqual(retained["session_sampling"]["sequence"], 2)
+        self.assertEqual(self.popen.call_count, 2)
+        self.listed.side_effect = self.processes.side_effect = OSError(PRIVATE)
+        held = self.tick(8)
+        self.assertEqual(held["sequence"], retained["sequence"])
+        self.assertEqual(held["sampling"]["status"], "error")
+        self.assertEqual(held["host"]["gpu"], first_public["host"]["gpu"])
+        self.finish_at(8.1, release_again)
+        # Force a third answer to arrive during the tick that publishes the second.
+        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
+        later = self.tick(10)
+        self.assertEqual(later["sequence"], held["sequence"] + 1)
+        self.assertEqual(later["gpu_sampling"]["sequence"], 2)
+        self.assertEqual(later["gpu_sampling"]["age_seconds"], 6)
+        self.assertEqual(later["host"]["gpu"]["devices"][0]["utilization_percent"], 0)
+        # No callback on this tick. A ready result must still be consumed.
+        self.host.side_effect = OSError(PRIVATE)
+        last = self.tick(12)
+        self.assertEqual(last["gpu_sampling"]["sequence"], 3)
+        self.assertEqual(last["gpu_sampling"]["age_seconds"], 2)
+        self.assertFalse(last["gpu_sampling"]["in_flight"])
+        self.assertEqual(last["host"]["gpu"]["devices"][0]["utilization_percent"], 72)
+        self.assertEqual(self.tick(14)["sequence"], last["sequence"])
+        self.assertEqual(self.popen.call_count, 3)
+        self.assertIs(thread, self.worker._thread)
+        self.assertEqual(first_public["host"]["gpu"]["devices"][0]["utilization_percent"], 34)
+
+    def test_late_timeout_keeps_previous_result_until_failure_then_reaps_during_cooldown(self):
+        expired, entered, release = self.blocked_child(output=None)
+        expired.wait.return_value = expired.poll.return_value = None
+        ready = host_fixture.GpuTests.child(host_fixture._DEVICE)
+        partial = host_fixture.GpuTests.child(host_fixture._DEVICE.replace(b"34\n", b"N/A\n"))
+        self.popen.side_effect = [ready, expired, partial]
+        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
+        prior = self.tick(0)
+        self.cpu.side_effect = None
+        pending = self.tick(2)
+        self.assertTrue(entered.wait(1))
+        self.assertEqual(pending["gpu_sampling"], {**prior["gpu_sampling"], "in_flight": True, "age_seconds": 2})
+        self.assertEqual(self.tick(4)["host"]["gpu"], prior["host"]["gpu"])
+        self.assertEqual(self.tick(6)["gpu_sampling"]["sequence"], 1)
+        self.finish_at(7, release)
+        expired.kill.assert_called_once_with()
+        expired.stdout.close.assert_called_once_with()
+        expired.wait.assert_called_once_with(timeout=0)
+        self.assertIsNone(monitor._GPU_PENDING.thread)
+        failed = self.tick(8)
+        self.assertEqual(failed["host"]["gpu"]["devices"], [])
+        self.assertEqual(failed["gpu_sampling"]["status"], "error")
+        self.assertEqual(failed["gpu_sampling"]["sequence"], 2)
+        self.assertEqual(failed["gpu_sampling"]["age_seconds"], 6)
+        self.assertEqual(failed["gpu_sampling"]["retry_after_seconds"], 1)
+        self.assertFalse(failed["gpu_sampling"]["in_flight"])
+        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
+        busy = self.tick(10)
+        self.assertEqual(busy["gpu_sampling"]["consecutive_failures"], 2)
+        self.assertIn("pending", busy["gpu_sampling"]["warnings"][0])
+        self.assertEqual(self.popen.call_count, 2)
+        expired.poll.return_value = -9
+        old_polls = expired.poll.call_count
+        self.sampler.read()
+        self.assertEqual(expired.poll.call_count, old_polls)
+        cooldown = self.tick(12)
+        self.assertIsNone(monitor._GPU_PENDING)
+        self.assertEqual(self.popen.call_count, 2)
+        self.assertEqual(cooldown["gpu_sampling"]["sequence"], busy["gpu_sampling"]["sequence"])
+        resumed = self.tick(14)
+        self.assertEqual(resumed["gpu_sampling"]["status"], "partial")
+        self.assertEqual(resumed["gpu_sampling"]["consecutive_failures"], 0)
+        self.assertIsNone(resumed["gpu_sampling"]["retry_after_seconds"])
+        self.assertIsNone(resumed["host"]["gpu"]["devices"][0]["utilization_percent"])
+        self.assertEqual(self.popen.call_count, 3)
+
+    def test_shutdown_cancels_only_owned_query_and_stops_worker_without_fallback(self):
+        child, entered, release = self.blocked_child()
+        self.popen.return_value = child
+
+        def kill():
+            child.returncode = -9
+            release.set()
+
+        child.kill.side_effect = kill
+        stopped = Mock()
+        stopped.is_set.side_effect = [False, True]
+        stopped.wait.side_effect = lambda _: self.assertTrue(entered.wait(1))
+        self.sampler.run(stopped)
+        child.kill.assert_called_once_with()
+        self.assertFalse(self.worker._thread.is_alive())
+        self.assertFalse(monitor._GPU_LOCK.locked())
+        self.sampler.close()
+        self.tick(8)
+        self.popen.assert_called_once()
+
+    def test_other_dashboard_cannot_launch_or_cancel_while_this_owner_is_busy(self):
+        child, entered, release = self.blocked_child()
+        self.popen.return_value = child
+        self.tick(0)
+        self.assertTrue(entered.wait(1))
+        other = self.new_sampler()
+        with patch.object(self, "sampler", other):
+            self.cpu.side_effect = lambda before: self.wait_for_gpu(other) or 25.0
+            busy = self.tick(2)
+        self.assertEqual(busy["gpu_sampling"]["status"], "error")
+        self.assertIn("pending", busy["gpu_sampling"]["warnings"][0])
+        other.close()
+        self.assertFalse(other._gpu_probe._thread.is_alive())
+        child.kill.assert_not_called()
+        self.popen.assert_called_once()
+        self.finish_at(3, release)
+        self.host.side_effect = OSError(PRIVATE)
+        recovered = self.tick(4)
+        self.assertEqual(recovered["gpu_sampling"]["status"], "ok")
+        self.assertEqual(recovered["gpu_sampling"]["sequence"], 1)
+        self.assertEqual(recovered["host"]["gpu"]["devices"][0]["utilization_percent"], 34)
+
+    def test_shutdown_is_bounded_during_process_creation_and_late_child_is_retired(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        child = Mock(returncode=None)
+        child.wait.return_value = -9
+
+        def starting(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            return child
+
+        self.popen.side_effect = starting
+        self.tick(0)
+        self.assertTrue(entered.wait(1))
+        before = time.monotonic()
+        self.sampler.close()
+        self.assertLess(time.monotonic() - before, 1.5)
+        release.set()
+        self.worker._thread.join(timeout=1)
+        self.assertFalse(self.worker._thread.is_alive())
+        self.assertFalse(monitor._GPU_LOCK.locked())
+        child.communicate.assert_not_called()
+        child.kill.assert_called_once_with()
+        child.stdout.close.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=0)
+        self.assertIsNone(monitor._GPU_PENDING)
+
+    def test_worker_start_failure_is_bounded_and_recoverable(self):
+        self.popen.return_value = host_fixture.GpuTests.child(host_fixture._DEVICE)
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError(PRIVATE)):
+            failed = self.tick(0)
+        self.popen.assert_not_called()
+        self.assertEqual(failed["gpu_sampling"]["status"], "error")
+        self.assertFalse(failed["gpu_sampling"]["in_flight"])
+        self.assertEqual(failed["gpu_sampling"]["retry_after_seconds"], 2)
+        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
+        recovered = self.tick(2)
+        self.assertEqual(recovered["gpu_sampling"]["status"], "ok")
+        self.assertEqual(recovered["gpu_sampling"]["consecutive_failures"], 0)
+        self.popen.assert_called_once()
+
+
+class DashboardBackoff(DashboardFixture):
+    def setUp(self):
+        super().setUp()
+        # Complete the fast mocked device query during the host CPU window
+        # to get deterministic virtual timing. Async tests below omit this.
+        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
 
     def test_repeated_outages_preserve_host_jobs_processes_and_log_bytes(self):
         record = records.RunRecord.create(self.state, {"job_id": "a" * 32})
@@ -113,7 +358,9 @@ class DashboardBackoff(host_fixture.Fixture):
         self.assertEqual(session_attempts, [0, 6, 18])
         self.assertEqual((self.host.call_count, self.listed.call_count, self.processes.call_count), (16, 16, 16))
         self.assertTrue(all(c.kwargs["cache"] is self.sampler._history_cache for c in self.listed.call_args_list))
-        self.assertTrue(all(c.kwargs == {"include_gpu_processes": False} for c in self.gpu.call_args_list))
+        self.assertTrue(all(c.kwargs == {"include_gpu_processes": False,
+                                         "dashboard": self.sampler._gpu_probe._driver}
+                            for c in self.gpu.call_args_list))
         self.assertEqual([file.read_bytes() for file in files], before)
 
     def test_missing_driver_and_optional_cli_age_without_phantom_attempts(self):
@@ -191,7 +438,7 @@ class DashboardBackoff(host_fixture.Fixture):
         self.assertEqual(recovered["host"]["gpu"]["devices"][0]["utilization_percent"], 0)
 
     def test_index_alone_neither_refreshes_empty_frame_nor_clears_cooldown(self):
-        self.sampler = dashboard.Sampler(self.state, 2, discovery="orca")
+        self.sampler = self.new_sampler("orca")
         self.orca.side_effect = self.listed.side_effect = OSError(PRIVATE)
         fields = monitor._DEVICE_FIELDS + monitor._EXTRA_FIELDS
         invalid = monitor._gpu_rows(b"0, ???, N/A, bad, bad, bad, bad, bad, bad, bad\n", fields)
@@ -258,7 +505,7 @@ class DashboardBackoff(host_fixture.Fixture):
         for outcome in ("timeout", "oom", "failed"):
             with self.subTest(outcome=outcome):
                 self.clock.monotonic.return_value = 0
-                self.sampler = dashboard.Sampler(self.state, 2, discovery="orca")
+                self.sampler = self.new_sampler("orca")
                 job = completed()
                 job["receipt"]["outcome"] = job["status"] = job["outcome"] = outcome
                 self.listed.side_effect = [[job], OSError(PRIVATE), [job], [], [job]]
@@ -286,14 +533,15 @@ class DashboardBackoff(host_fixture.Fixture):
         first = self.tick(0)
         self.assertEqual(first["gpu_sampling"]["status"], "error")
         self.assertIn("timed out", first["gpu_sampling"]["warnings"][0])
-        monitor._GPU_PENDING.thread.join(timeout=1)
-        self.assertFalse(monitor._GPU_PENDING.thread.is_alive())
+        self.assertIsNone(monitor._GPU_PENDING.thread)
+        child.wait.assert_called_once_with(timeout=0)
         busy = self.tick(2)
         self.assertIn("pending", busy["gpu_sampling"]["warnings"][0])
+        child.poll.return_value = -9
         self.assertEqual(self.tick(4)["gpu_sampling"]["sequence"], 2)
+        self.assertIsNone(monitor._GPU_PENDING)
         child.kill.assert_called_once_with()
         self.popen.assert_called_once()
-        child.poll.return_value = -9
         ready = Mock(returncode=0)
         ready.communicate.return_value = (host_fixture._DEVICE, None)
         self.popen.return_value = ready
@@ -341,9 +589,10 @@ class DashboardBackoff(host_fixture.Fixture):
         self.orca.side_effect = self.gpu.side_effect = OSError(PRIVATE)
         self.tick(0)
         prior = self.tick(2)
-        other = dashboard.Sampler(self.state, 2, discovery="process")
+        other = self.new_sampler("process")
         self.assertIsNot(other._history_cache, self.sampler._history_cache)
-        other.sample()
+        with patch.object(self, "sampler", other):
+            other.sample()
         self.assertEqual(other.read()["gpu_sampling"]["consecutive_failures"], 1)
         self.assertEqual(other.read()["session_sampling"]["status"], "disabled")
         self.assertIsNone(other.read()["session_sampling"]["retry_after_seconds"])

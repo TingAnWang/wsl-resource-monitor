@@ -209,6 +209,173 @@ const gpuSampling = (sequence, extra = {}) => ({
   status: "ok", age_seconds: 0, consecutive_failures: 0, retry_after_seconds: null, warnings: [], ...extra
 });
 
+const pendingGpu = { in_flight: true, probe_timeout_seconds: 5 };
+const firstProbe = gpuSampling(0, {
+  ...pendingGpu, timestamp_utc: null, age_seconds: null, status: "waiting"
+});
+
+test("a delayed GPU completion is fresh even with an older query start and another probe in progress", async () => {
+  const sample = (i, source, devices = []) => orcaFrame(i, 1, {}, {
+    gpu_sampling: source, host: { ...wslHost, cpu_percent_all_cores: i, gpu: { devices } }
+  });
+  const { $, next, plotCount, requests, limitRequests } = await dashboard(sample(1, firstProbe));
+  const started = $("sampleTime").textContent;
+  assert.match($("gpuSampling").textContent, /GPU · waiting · Probe in progress \(5 s budget\)/);
+  assert.doesNotMatch($("gpuSampling").textContent, /age|retry|failure|cached/);
+  assert.equal($("gpuTime").textContent, "");
+  assert.equal($("gpuData").hidden, true);
+  assert.match($("host").lastElementChild.textContent, /Waiting/);
+  await next(sample(2, firstProbe));
+  assert.match($("gpuNote").textContent, /Waiting for the first/);
+  assert.equal(paths($("gpuUtilChart"), "usage").length, 0);
+  const completed = gpuSampling(1, { ...pendingGpu, age_seconds: 4.25 });
+  const fresh = sample(3, completed, [device, secondDevice]);
+  await next(fresh);
+  assert.equal($("gpuTime").textContent, "Query started · " + started);
+  assert.notEqual($("sampleTime").textContent, started);
+  assert.match($("gpuSampling").textContent, /GPU · ok · age 4 s.*Next probe in progress \(5 s budget\)/);
+  assert.doesNotMatch($("gpuSampling").textContent, /cached|retry/);
+  assert.match($("sessionSampling").textContent, /Orca · ok · cached/);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization0%/);
+  assert.match($("gpuVramChart").textContent, /VRAM used0 MiB/);
+  assert.match($("host").textContent, /Shared GPU 00%/);
+  assert.equal($("gpuTemp").textContent, "44 °C");
+  assert.equal($("gpuPowerLimit").textContent, "—");
+  assert.equal(paths($("gpuUtilChart"), "axis")[0].children[1].textContent, started.slice(-8));
+  const count = plotCount();
+  await next(fresh);
+  assert.equal(plotCount(), count, "re-reading one publication does not redraw it");
+  assert.equal($("history").max, "2");
+  $("gpuSelect").choose(1);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization86%/);
+  await next(sample(4, { ...completed, age_seconds: 6.25 }, [device, secondDevice]));
+  assert.match($("gpuSampling").textContent, /cached.*age 6 s.*Next probe in progress/);
+  assert.match($("host").textContent, /Shared GPU 186%Cached/);
+  assert.match($("gpuNote").textContent, /last completed reading.*No new GPU point/);
+  assert.equal($("gpuSelect").value, "key/second");
+  assert.equal($("gpuPowerLimit").textContent, "115.25 W");
+  for (const id of ["gpuUtilChart", "gpuVramChart"]) {
+    assert.equal(paths($(id), "chartValue")[0].firstChild.textContent, "—");
+    assert.equal(paths($(id), "point").length, 0);
+    const lines = paths($(id), "usage");
+    assert.equal(lines.length, 1);
+    assert.doesNotMatch(lines[0].attrs.d, /L/);
+  }
+  assert.equal(overallValues($)[0], "4%");
+  assert.equal(paths($("overallCpuChart"), "usage")[0].attrs.d.split("L").length, 4);
+  $("gpuHistory").scrub(2);
+  const pinned = $("gpuSampling").textContent;
+  assert.match(pinned, /age at read 4 s.*Next probe in progress at read/);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization86%/);
+  assert.equal(overallValues($)[0], "3%");
+  const recent = gpuSampling(2, { ...pendingGpu, timestamp_utc: frame(3).timestamp_utc, age_seconds: 4.1 });
+  await next(sample(5, recent, [{ ...secondDevice, index: 0, utilization_percent: 7 }, device]));
+  assert.equal($("gpuSampling").textContent, pinned);
+  $("history").scrub(3);
+  assert.match($("gpuSampling").textContent, /cached.*age at read 6 s/);
+  assert.equal(paths($("gpuUtilChart"), "point").length, 0);
+  $("gpuLatest").click();
+  assert.equal($("gpuSelect").value, "key/second");
+  assert.match($("gpuUtilChart").textContent, /GPU utilization7%/);
+  assert.equal(paths($("gpuUtilChart"), "usage").length, 2, "no bridge over the cached frame");
+  assert.equal($("gpuHistory").max, "4");
+  assert.ok([...requests, ...limitRequests].every(r => !r.options.method));
+});
+
+test("a pending retry reports the last failure until a partial zero reading arrives on an overdue frame", async () => {
+  const failed = gpuSampling(2, { status: "error", age_seconds: 5.1, consecutive_failures: 1,
+    retry_after_seconds: 2, warnings: ["GPU query timed out."], in_flight: false, probe_timeout_seconds: 5 });
+  const { $, next, tick } = await dashboard(gpuFrame(2, [device], { gpu_sampling: gpuSampling(1) }));
+  await next(gpuFrame(5, [], { gpu_sampling: failed }));
+  assert.match($("gpuSampling").textContent, /1 failure · retry in 2 s/);
+  assert.doesNotMatch($("gpuSampling").textContent, /in progress/);
+  const retry = { ...failed, ...pendingGpu, age_seconds: 8, retry_after_seconds: 0 };
+  await next(gpuFrame(6, [secondDevice], { gpu_sampling: retry }));
+  tick(1000);
+  assert.match($("gpuSampling").textContent, /error.*age 9 s.*1 failure · Retry in progress \(5 s budget\).*timed out/);
+  assert.doesNotMatch($("gpuSampling").textContent, /retry due|retry in \d/);
+  assert.doesNotMatch($("host").textContent, /86%|Other GPU/);
+  assert.equal($("gpuTemp").textContent, "—");
+  assert.equal(paths($("gpuUtilChart"), "point").length, 0);
+  const source = gpuSampling(3, { ...pendingGpu, timestamp_utc: frame(6).timestamp_utc,
+    status: "partial", age_seconds: 7.5, warnings: ["Optional sensor unavailable."] });
+  const overdue = gpuFrame(7, [device], {
+    gpu_sampling: source, sampling: { status: "error", age_seconds: 5.5, warnings: ["Sampler overdue."] }
+  });
+  await next(overdue);
+  assert.match($("status").textContent, /Sampler error/);
+  assert.match($("gpuSampling").textContent, /GPU · partial.*stale.*age 7 s.*Next probe in progress/);
+  assert.doesNotMatch($("gpuSampling").textContent, /cached|retry|failure|timed out/i);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization0%/);
+  assert.equal(paths($("gpuUtilChart"), "usage").length, 2);
+  $("overallHistory").scrub(2);
+  assert.match($("gpuSampling").textContent, /age at read 8 s.*Retry in progress at read/);
+  assert.equal($("gpuPower").textContent, "—");
+  $("latest").click();
+  assert.equal($("gpuPower").textContent, "19.50 W");
+  assert.equal(paths($("gpuVramChart"), "usage").length, 2);
+});
+
+test("distinct delayed GPU results plot once each, preserving per-field gaps, source gaps and reset", async () => {
+  const sample = (n, seq, start, utilization = 0) => gpuFrame(n, [{ ...device, utilization_percent: utilization }], {
+    gpu_sampling: gpuSampling(seq, { timestamp_utc: frame(start).timestamp_utc, age_seconds: 2 * (n - start) })
+  });
+  const { $, next } = await dashboard(sample(10, 1, 8));
+  await next(sample(11, 2, 9, 50));
+  assert.doesNotMatch($("gpuSampling").textContent, /cached|progress|budget/);
+  const segments = id => paths($(id), "usage").map(item => item.attrs.d.split("L").length);
+  assert.deepEqual(segments("gpuUtilChart"), [2]);
+  await next(sample(12, 3, 10, null));
+  assert.equal(paths($("gpuUtilChart"), "point").length, 0);
+  await next(sample(13, 4, 11));
+  assert.deepEqual(segments("gpuUtilChart"), [2, 1]);
+  assert.deepEqual(segments("gpuVramChart"), [4]);
+  await next(sample(14, 6, 13));
+  assert.deepEqual(segments("gpuVramChart"), [4, 1]);
+  await next(sample(15, 6, 13));
+  assert.deepEqual(segments("gpuVramChart"), [4, 1]);
+  assert.equal(paths($("gpuVramChart"), "point").length, 0);
+  $("freeze").click();
+  await next(sample(2, 1, 1));
+  assert.equal($("paused").hidden, true);
+  assert.equal($("gpuHistory").max, "0");
+  assert.deepEqual(segments("gpuUtilChart"), [1]);
+  assert.match($("gpuUtilChart").textContent, /GPU utilization0%/);
+});
+
+test("hidden and collapsed GPU views keep a late completion and the pending state at each inspected frame", async () => {
+  const { $, next, plotCount, visibility } = await dashboard(gpuFrame(1, [], { gpu_sampling: firstProbe }));
+  $("gpuToggle").click();
+  visibility(true);
+  const before = plotCount();
+  const source = gpuSampling(1, { ...pendingGpu, age_seconds: 2.2 });
+  await next(gpuFrame(2, [device], { gpu_sampling: source }));
+  await next(gpuFrame(3, [device], { gpu_sampling: { ...source, age_seconds: 4.2 } }));
+  assert.equal(plotCount(), before);
+  visibility(false);
+  assert.equal(plotCount(), before + 3, "only the overall plots while GPU is collapsed");
+  assert.match($("gpuSampling").textContent, /cached.*Next probe in progress/);
+  assert.equal($("gpuHistory").max, "2");
+  $("gpuToggle").click();
+  assert.equal(paths($("gpuUtilChart"), "usage").length, 1);
+  assert.equal(paths($("gpuUtilChart"), "point").length, 0);
+  $("gpuHistory").scrub(1);
+  assert.equal(paths($("gpuUtilChart"), "point").length, 1);
+  assert.match($("gpuSampling").textContent, /age at read 2 s.*in progress at read/);
+  $("simulation").click();
+  await next(gpuFrame(4, [{ ...device, utilization_percent: 31 }], {
+    gpu_sampling: gpuSampling(2, { timestamp_utc: frame(2).timestamp_utc, age_seconds: 4.3,
+      in_flight: false, probe_timeout_seconds: 5 })
+  }));
+  $("live").click();
+  assert.match($("gpuUtilChart").textContent, /GPU utilization0%/);
+  assert.equal($("overallHistory").value, "1");
+  $("gpuLatest").click();
+  assert.match($("gpuUtilChart").textContent, /GPU utilization31%/);
+  assert.doesNotMatch($("gpuSampling").textContent, /progress|budget|cached/);
+  assert.equal(paths($("gpuUtilChart"), "usage").length, 2);
+});
+
 test("GPU cooldown keeps real attempt time and empty points while host readings advance", async () => {
   const sample = (sequence, source) => frame(sequence, {
     gpu_sampling: source, host: { ...wslHost, cpu_percent_all_cores: sequence,

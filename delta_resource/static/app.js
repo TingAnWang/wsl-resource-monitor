@@ -172,7 +172,8 @@
     const status = ["waiting", "disabled"].includes(info?.status) ||
       (attempted && ["ok", "partial", "unavailable", "error"].includes(info?.status)) ? info.status : "error";
     const usable = status === "ok" || status === "partial";
-    const same = attempted && previous?.sequence === sequence && previous.timestamp === timestamp;
+    const same = attempted && previous?.sequence === sequence &&
+      (name === "gpu" || previous.timestamp === timestamp);
     let sampleAt = known(age) ? now - age * 1000 : null;
     if (same && previous.sampleAt !== null) {
       sampleAt = sampleAt === null ? previous.sampleAt : Math.min(sampleAt, previous.sampleAt);
@@ -182,10 +183,10 @@
       info.consecutive_failures : 0;
     let retryAt = failures && known(info.retry_after_seconds) ? now + info.retry_after_seconds * 1000 : null;
     if (same && retryAt !== null && previous.retryAt !== null) retryAt = Math.min(retryAt, previous.retryAt);
-    // A GPU attempt may start late in an already overdue base cycle.
-    // Use its own timestamp and sequence even when the sampler reports an error.
-    const cached = attempted && (stamp < globalStamp ||
-      (name === "session" && usable && data.sampling.status === "error") ||
+    // A GPU result can start before or after the host frame that publishes
+    // it. Only a repeated GPU sequence can be a cached completion.
+    const cached = attempted && (
+      (name === "session" && (stamp < globalStamp || (usable && data.sampling.status === "error"))) ||
       (same && (previous.cached || data.sequence !== live.sequence)));
     const source = {
       sequence, timestamp, stamp, interval, status, usable, cached, sampleAt,
@@ -195,6 +196,10 @@
     };
     if (name === "session") {
       source.rows = !usable ? [] : same && previous.usable ? previous.rows : workloads(data.sessions, false);
+    } else {
+      source.inFlight = info?.in_flight === true;
+      source.timeout = info?.probe_timeout_seconds;
+      source.devices = !usable ? [] : same && previous.usable ? previous.devices : gpuDevices(data);
     }
     return source;
   }
@@ -206,7 +211,7 @@
       sequence: data.sequence, timestamp: data.timestamp_utc, stamp, interval: data.interval_seconds,
       gapAfter: data.sampling.status === "error", session, gpu,
       host: hostSample(data.host || {}), aggregate: data.aggregate,
-      devices: gpu && (!gpu.usable || gpu.cached) ? [] : gpuDevices(data),
+      devices: gpu ? gpu.devices : gpuDevices(data),
       events: list(data.events).filter(e => e?.message),
       warnings: list(data.sampling.warnings).filter(validText),
       rows: new Map(rows.map(row => [row.key, row])), discovery: processSample(data)
@@ -243,7 +248,7 @@
     note.hidden = !source;
     if (!source) return;
     if (name === "gpu") {
-      setText($("gpuTime"), source.timestamp ? (live.paused ? "Paused · " : "Last attempt · ") +
+      setText($("gpuTime"), source.timestamp ? (live.paused ? "Paused · " : "Query started · ") +
         sampleTime(source) : "");
     }
     const age = live.paused || source.sampleAt === null ? source.age : (performance.now() - source.sampleAt) / 1000;
@@ -259,11 +264,16 @@
     }
     if (source.failures) {
       parts.push(source.failures + (source.failures === 1 ? " failure" : " consecutive failures"));
-      if (source.retryAt !== null) {
+      if (!source.inFlight && source.retryAt !== null) {
         const remaining = live.paused ? source.retry : (source.retryAt - performance.now()) / 1000;
         parts.push((remaining > 0 ? "retry in " + Math.ceil(remaining) + " s" : "retry due") +
           (live.paused ? " at read" : ""));
       }
+    }
+    if (source.inFlight) {
+      const probe = source.failures ? "Retry" : source.usable ? "Next probe" : "Probe";
+      const budget = known(source.timeout) && source.timeout > 0 ? " (" + seconds(source.timeout) + " budget)" : "";
+      parts.push(probe + " in progress" + (live.paused ? " at read" : "") + budget);
     }
     note.dataset.warning = String(stale || ["partial", "error", "unavailable"].includes(source.status));
     setText(note, parts.concat(source.warnings).join(" · "));
@@ -473,9 +483,11 @@
   function gpuCard(device) {
     const gpu = device?.metrics || {};
     const util = gpu.utilization_percent;
+    const source = (live.paused || live).gpu;
+    const note = device ? (source?.cached ? "Cached · " : "") + "VRAM " + vram(gpu.memory_used_bytes) +
+      " / " + vram(gpu.memory_total_bytes) : source?.status === "waiting" ? "Waiting" : "Unavailable";
     return gauge("gpu", "Shared GPU" + (known(gpu.index) ? " " + gpu.index : ""),
-      percent(util), device ? "VRAM " + vram(gpu.memory_used_bytes) + " / " + vram(gpu.memory_total_bytes) : "Unavailable",
-      known(util) ? util / 100 : null, gpu.name || "Device use only · No GPU quota");
+      percent(util), note, known(util) ? util / 100 : null, gpu.name || "Device use only · No GPU quota");
   }
 
   function renderOverview(frame, device) {
@@ -561,7 +573,8 @@
     { minimumFractionDigits: 2, maximumFractionDigits: 3 }) + " W" : dash;
 
   function selectGpu(frame) {
-    const devices = !live.paused && live.gpu && !live.gpu.usable ? [] : frame?.devices || [];
+    const source = (live.paused || live).gpu;
+    const devices = source ? source.devices : frame?.devices || [];
     let selected = devices.find(device => device.ref === live.gpuRef);
     // Keep an explicitly selected device through a disappearance. The user
     // can still select another device in that sample, including while paused.
@@ -575,7 +588,7 @@
     const multiple = devices.length > 1 || (!selected && devices.length > 0);
     $("gpuChoice").hidden = !multiple;
     $("gpuName").hidden = multiple;
-    $("gpuName").textContent = multiple ? "" : selected?.label || "Unavailable";
+    $("gpuName").textContent = multiple ? "" : selected?.label || (source?.status === "waiting" ? "" : "Unavailable");
     const choices = multiple ? devices.slice() : [];
     if (multiple && !selected) choices.unshift({ ref: "", label: "Selected GPU unavailable" });
     // Avoid rebuilding an open native picker on every poll.
@@ -595,7 +608,8 @@
   function renderGpu(frames, index, device) {
     const frame = frames[index];
     const gpu = device?.metrics || {};
-    if (!(live.paused || live).gpu) {
+    const source = (live.paused || live).gpu;
+    if (!source) {
       $("gpuTime").textContent = frame ? (live.paused ? "Paused · " : "Sample · ") + sampleTime(frame) : "";
     }
     if ($("gpuDetails").hidden) return;
@@ -607,10 +621,12 @@
       i === index ? device : sample.devices.find(d => d.identified && d.ref === live.gpuRef), true);
     const hasHistory = points.some(point => point.row);
     let note = "";
-    if (!frame) note = "No live GPU sample yet.";
-    else if ((live.paused || live).gpu && !(live.paused || live).gpu.usable) note = "GPU activity is unknown.";
+    if (source?.status === "waiting") note = "Waiting for the first GPU result.";
+    else if (!frame) note = "No live GPU sample yet.";
+    else if (source && !source.usable) note = "GPU activity is unknown.";
     else if (!device) note = frame.devices.length ? "The selected GPU is absent from this sample." :
       "No GPU readings in this sample. Device activity is unknown.";
+    else if (source?.cached) note = "Showing the last completed reading. No new GPU point for this frame.";
     else if (!device.identified) note = "No unique device identity. Only the selected sample is shown.";
     $("gpuNote").hidden = !note;
     $("gpuNote").textContent = note;
@@ -819,9 +835,12 @@
         frame.stamp - prev.stamp > frame.interval * 3000;
       if (gpu && frame.gpu) {
         const source = frame.gpu;
-        gap ||= prev.gpuGapAfter || !prev.gpu?.usable || source.sequence !== prev.gpu.sequence + 1;
+        gap ||= prev.gpuGapAfter || !prev.gpu?.usable || source.sequence !== prev.gpu.sequence + 1 ||
+          source.stamp <= prev.gpu.stamp || source.stamp - prev.gpu.stamp > source.interval * 3000;
         source.label ??= source.cached ? dash : time(source.timestamp);
-        return { row: reading(frame, i), gap, label: source.label };
+        // The card and sensors can show a labeled cached result during the
+        // next query. The chart only gets the frame that first carried it.
+        return { row: source.cached ? null : reading(frame, i), gap, label: source.label };
       }
       frame.label ??= time(frame.timestamp);
       return { row: reading(frame, i), gap, label: frame.label };

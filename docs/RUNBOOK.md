@@ -1,6 +1,6 @@
 # WSL Resource Monitor: step-by-step runbook
 
-This guide covers **0.7.0** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
+This guide covers **0.7.1** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
 
 The monitor observes Linux processes visible inside the current WSL distribution. It can place **new commands** under CPU, memory, swap, task and time limits. Existing processes are observation-only. Windows applications, remote inference and automatic intervention against unknown software are outside its control. GPU readings are shared device telemetry; there is no per-agent GPU accounting or GPU/VRAM quota.
 
@@ -8,29 +8,29 @@ The monitor observes Linux processes visible inside the current WSL distribution
 
 Open the [repository](https://github.com/TingAnWang/wsl-resource-monitor) while signed in with an account that has access. If the repository is private, its owner must grant access or share the three release files directly. GitHub CLI is optional.
 
-Save these three files together in a fresh directory under your WSL Linux home. Once you have them, you can install offline.
+Save these three files together in a fresh directory under your WSL Linux home. The links point to the versioned repository location. If the files are unavailable there, obtain the matching set directly from the release owner. Once you have them, you can install offline.
 
-- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.0/wsl-resource-0.7.0.tar.gz?raw=true)
-- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.0/wsl-resource-0.7.0.tar.gz.sha256?raw=true)
-- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.0/wsl-resource-0.7.0.manifest.sha256?raw=true)
+- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.1/wsl-resource-0.7.1.tar.gz?raw=true)
+- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.1/wsl-resource-0.7.1.tar.gz.sha256?raw=true)
+- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.1/wsl-resource-0.7.1.manifest.sha256?raw=true)
 
 In Windows PowerShell, run `wsl.exe --list --verbose` and confirm your distribution uses version 2. In its Linux terminal, run `python3 --version`; installation requires Python 3.12 or newer. The tested baseline is Ubuntu 24.04, Python 3.12 and systemd 255 on WSL 2. Other machines still need their own preflight.
 
-**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.6.0](INSTALL_WSL.md#upgrade-from-060), [0.5.0](INSTALL_WSL.md#upgrade-from-050), [0.4.0](INSTALL_WSL.md#upgrade-from-040), [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.7.0, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
+**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.7.0](INSTALL_WSL.md#upgrade-from-070), [0.6.0](INSTALL_WSL.md#upgrade-from-060), [0.5.0](INSTALL_WSL.md#upgrade-from-050), [0.4.0](INSTALL_WSL.md#upgrade-from-040), [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.7.1, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
 
 For a fresh installation, run each command below in order from the directory containing the downloads. Stop if verification or installation fails.
 
 ```sh
-sha256sum -c wsl-resource-0.7.0.tar.gz.sha256
-tar -xzf wsl-resource-0.7.0.tar.gz
-sha256sum -c wsl-resource-0.7.0.manifest.sha256
-cd wsl-resource-0.7.0
+sha256sum -c wsl-resource-0.7.1.tar.gz.sha256
+tar -xzf wsl-resource-0.7.1.tar.gz
+sha256sum -c wsl-resource-0.7.1.manifest.sha256
+cd wsl-resource-0.7.1
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 ```
 
-Look for `OK` on each checksum check, the installed executable path and version `0.7.0`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
+Look for `OK` on each checksum check, the installed executable path and version `0.7.1`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
 
 ## 2. Check capabilities and the record directory
 
@@ -64,12 +64,12 @@ In a terminal you can leave running:
 "$HOME/.local/bin/wsl-resource" dashboard --discovery process --interval 2
 ```
 
-Open the **complete link printed by this server**, including its token. A plain address is insufficient in a new browser tab. Keep the link private because the token also authorizes real test actions. If the port is occupied, rerun with `--port 0` to select a free port.
+Open the **complete link printed by this server**, including its token. A plain address is insufficient in a new browser tab. Keep the link private because the token also authorizes real test actions. Avoid putting it in command-line arguments, screenshots or shared logs. If the port is occupied, rerun with `--port 0` to select a free port.
 
 1. In **Live**, look at [Overall WSL usage](DASHBOARD.md#overall-wsl-usage). CPU covers all logical CPUs. RAM used is total minus available. Swap used is total minus free. The charts use Linux host samples and fill in even with no controlled jobs or selected row.
 2. In **Processes**, search by name or PID and sort by CPU, RSS or storage I/O. Changing the filter or page leaves overall history intact.
 3. Select a process to inspect its history and coverage. Wait for two usable samples before interpreting rates. Compare its **CPU / core** reading with overall CPU, keeping the different denominators in mind.
-4. Move the **Inspect** slider next to the overall charts to pause overall, **Shared GPU** and workload charts at the same sample. GPU readings can include activity outside WSL and cannot identify which agent used the device.
+4. Move the **Inspect** slider next to the overall charts to pause the overall, **Shared GPU** and workload charts at the same frame. Check **Query started** for the time of the GPU reading. GPU readings can include activity outside WSL and cannot identify which agent used the device.
 5. Choose **Resume** to return all live charts to the latest sample. Sampling continues while paused. The browser retains up to 180 live samples in memory.
 6. In **Simulation**, use the illustrative scenario playback to explore throttling, memory and task limits, timeouts and unavailable data. Playing these examples starts no workloads. The separate **Real limit tests** panel can launch jobs. Leave its Run buttons alone for a monitoring-only check.
 
@@ -91,9 +91,12 @@ Read [Orca status and age](DASHBOARD.md#orca-sampling-and-freshness) before comp
 
 ### Check a missing GPU or Orca reading
 
-1. In **Live**, read the source status, age, failure count and retry countdown. If paused, choose **Resume** for the current countdown. The GPU status stays visible with its details collapsed. A disabled Orca source in process-only mode is expected.
-2. Wait for the [automatic retry](DASHBOARD.md#when-gpu-or-orca-readings-fail). Repeated failures increase the wait. Healthy sources continue on their own schedules. Reloading the page does not force a probe.
-3. Report gaps as unavailable observations. Do not assume the GPU was idle, an agent stopped or a job finished. Missing observations cannot be recovered by refreshing the dashboard. Use the job's receipt for its outcome.
+The dashboard can show a GPU reading even if `doctor` timed out. The CLI allows one second by default. The dashboard gives a single background GPU query five seconds. Publication and browser polling can add delay.
+
+1. In **Live**, check [Shared GPU](DASHBOARD.md#gpu-history). **Waiting** means the first result has yet to arrive. During the next query the card can retain the last completed reading. Its age counts from the start of that completed query. A **cached** value adds no new chart point.
+2. Read the source status, failure count and retry countdown. If paused, choose **Resume** for the current countdown. The GPU status stays visible with its details collapsed. A disabled Orca source in process-only mode is expected.
+3. Wait for the [automatic retry](DASHBOARD.md#when-gpu-or-orca-readings-fail). Repeated failures increase the wait. Healthy sources continue on their own schedules. Reloading the page does not force a probe.
+4. Report gaps as unavailable observations. An unsupported sensor stays `null` in the API and shows a dash on the dashboard. A measured zero is valid. Do not assume the GPU was idle, an agent stopped or a job finished. Missing observations cannot be recovered by refreshing the dashboard. Use the job's receipt for its outcome.
 
 ## Real limit tests for humans and AI operators
 
@@ -203,7 +206,7 @@ The default CLI candidate is `~/.orca/cli/bin/orca`. If necessary, pass its full
 | Launch reports an active shared-budget conflict | Inspect current jobs and coordinate their completion or use their agreed settings; do not alter a running sibling's limits. |
 | Stop or final status is unverified | Preserve diagnostics and records, inspect manager connectivity and identity; do not claim cleanup succeeded. |
 
-Resolve any real test cleanup and record the outcome before stopping the dashboard. Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop your other controlled jobs separately. To remove the program, use `python3 install.py --uninstall` from the matching release, repeating any custom `--prefix`. Removal preserves records. Coordinate WSL restart, boot configuration and system-wide changes separately. `wsl.exe --shutdown` stops all running distributions.
+Resolve any real test cleanup and record the outcome before stopping the dashboard. Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop your other controlled jobs separately. To remove 0.7.1, run `python3 install.py --uninstall` from the extracted `wsl-resource-0.7.1` directory, repeating any custom `--prefix`. For an older version, use its matching uninstaller. Removal preserves records. Coordinate WSL restart, boot configuration and system-wide changes separately. `wsl.exe --shutdown` stops all running distributions.
 
 ## Checklist for an AI operator
 
@@ -215,4 +218,4 @@ Resolve any real test cleanup and record the outcome before stopping the dashboa
 6. When a command fails, report the diagnostic and unknowns. Do not bypass preflight, silently raise budgets, select another record store, or substitute PID killing.
 7. At completion, check receipts and cleanup; report measured usage with its scope and gaps. Leave unrelated work alone and avoid rerunning accepted checks without a new reason.
 
-The 0.7.0 archive includes this runbook and the [validation guide](VALIDATION.md). The guide keeps earlier releases' chart and real limit-test results separate from the 0.7.0 checks.
+The 0.7.1 archive includes this runbook and the [validation guide](VALIDATION.md). It separates the read-only GPU and browser checks from the live limit tests run for 0.7.0.

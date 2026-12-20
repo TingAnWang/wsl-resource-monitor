@@ -1,7 +1,8 @@
-"""Dashboard-local retry schedules. No threads, probes on read, or persistent state."""
+"""Dashboard-local retry schedules and a single asynchronous GPU observer."""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import threading
 
 from . import monitor
 
@@ -50,27 +51,89 @@ class Source:
 
 
 class GpuProbe:
-    """One synchronous host callback. Keep only projected rows for publication."""
+    """One lazy dashboard worker, one outstanding request and no backlog.
+
+    Only the sampler changes the public source/rows pair. The worker uses the
+    condition for a single handoff slot, never while running the driver.
+    """
 
     def __init__(self, source, clock, project):
         self.source = source
         self.clock = clock
         self.project = project
-        self.devices = None  # The host may fail before calling us.
+        self.devices = None
+        self.in_flight = False
+        self._condition = threading.Condition()
+        self._thread = None
+        self._request = None
+        self._result = None
+        self._driver = monitor._DashboardQuery()
 
     def __call__(self, *, include_gpu_processes):
-        started = self.clock()
-        # Healthy GPU readings follow the base tick, even if the preceding
-        # Orca query varied in duration. Only failed attempts impose a delay.
-        if not self.source.due(started, every_tick=True):
+        # Host hook. The sampler takes the safe projection separately, after
+        # the other sources have had a chance to run.
+        if self.devices is None:
             self.devices = []
-            return {"scope": "driver", "devices": None, "reasons": {"devices": "GPU retry deferred"}}
+        if not self.in_flight and self.source.due(self.clock(), every_tick=True):
+            with self._condition:
+                if not self._driver.closed:
+                    self.in_flight = True
+                    try:
+                        self._submit()
+                    except RuntimeError:
+                        now = self.clock()
+                        stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
+                        self._result = (self.source.finish(now, stamp, now, "error",
+                                                           ["GPU worker unavailable."]), [])
+        return {"scope": "driver", "devices": None, "reasons": {"devices": "observed separately"}}
+
+    def _submit(self):
+        if self._thread is None:
+            thread = threading.Thread(target=self._run, name="dashboard-gpu", daemon=True)
+            thread.start()
+            self._thread = thread
+        self._request = self.source
+        self._condition.notify()
+
+    def _run(self):
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._driver.closed or self._request is not None)
+                if self._driver.closed:
+                    return
+                request = self._request
+            result = self._observe(request)
+            with self._condition:
+                self._request = None
+                self._result = result
+                self._condition.notify_all()
+
+    def collect(self):
+        """Consume a completion at most once. A pending request keeps the previous rows."""
+        with self._condition:
+            if self._result is not None:
+                self.source, self.devices = self._result
+                self._result = None
+                self.in_flight = False
+
+    def close(self):
+        with self._condition:
+            if self._driver.closed:
+                return
+            self._driver.close()
+            self._condition.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=0.5)
+        monitor._poll_pending_gpu()
+
+    def _observe(self, source):
+        started = self.clock()
         timestamp = datetime.now(UTC).isoformat(timespec="milliseconds")
         warnings = set()
         try:
-            raw = monitor._gpu(include_gpu_processes=include_gpu_processes)
-            self.devices = self.project(raw, warnings)
-            if self.devices:
+            raw = monitor._gpu(include_gpu_processes=False, dashboard=self._driver)
+            devices = self.project(raw, warnings)
+            if devices:
                 status = "partial" if warnings else "ok"
             else:
                 # Never forward driver output or arbitrary exception text.
@@ -86,8 +149,6 @@ class GpuProbe:
                 else:
                     status = "unavailable"
         except Exception:
-            self.devices = []
+            devices = []
             status, warnings = "error", {"GPU query failed."}
-            raw = {"scope": "driver", "devices": None, "reasons": {"devices": "GPU query failed"}}
-        self.source = self.source.finish(started, timestamp, self.clock(), status, warnings)
-        return raw
+        return source.finish(started, timestamp, self.clock(), status, warnings), devices

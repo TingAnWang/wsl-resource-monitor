@@ -25,6 +25,14 @@ def _write(directory, values):
 
 
 class Fixture(unittest.TestCase):
+    def wait_for_gpu(self, sampler):
+        # A fixture barrier for tests that need the worker's answer before the
+        # next frame. Production collection and HTTP reads never wait for it.
+        probe = sampler._gpu_probe
+        with probe._condition:
+            self.assertTrue(probe._condition.wait_for(
+                lambda: not probe.in_flight or probe._result is not None, timeout=2))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -260,11 +268,14 @@ class GpuTests(Fixture):
 
     def test_dashboard_only_skips_compute_query_and_preserves_extended_sensors(self):
         data = _DEVICE.rstrip() + b", 0, 51, 28.5, N/A\n"
-        self.popen.side_effect = [self.child(data), self.child(data), self.child(f"{_UUID}, 42, 23\n".encode())]
-        with (patch.object(cli.records, "list_runs", return_value=[]),
+        dashboard_child, default_child = self.child(data), self.child(data)
+        self.popen.side_effect = [dashboard_child, default_child, self.child(f"{_UUID}, 42, 23\n".encode())]
+        with (patch.object(cli.records, "list_runs", return_value=[]) as listing,
               patch.object(session_monitor, "probe_sessions", side_effect=OSError),
               patch.object(monitor.time, "sleep")):
             sampler = dashboard.Sampler(self.root, 2)
+            self.addCleanup(sampler.close)
+            listing.side_effect = lambda *a, **kw: self.wait_for_gpu(sampler) or []
             sampler.sample()
             gpu = sampler.read()["host"]["gpu"]
             self.assertEqual(self.popen.call_count, 1)
@@ -273,6 +284,9 @@ class GpuTests(Fixture):
             self.assertEqual((row["temperature_celsius"], row["memory_utilization_percent"],
                               row["power_draw_watts"], row["power_limit_watts"]), (51, 0, 28.5, None))
             default = cli.snapshot(self.root, {})["host"]["gpu"]
+        self.assertGreater(dashboard_child.communicate.call_args.kwargs["timeout"], 1.0)
+        self.assertLessEqual(dashboard_child.communicate.call_args.kwargs["timeout"], 5.0)
+        self.assertLessEqual(default_child.communicate.call_args.kwargs["timeout"], 1.0)
         self.assertEqual(default["processes"][0]["pid"], 42)
         self.assertEqual([c.args[0][1] for c in self.popen.call_args_list],
                          [monitor._HOST_DEVICE_QUERY, monitor._HOST_DEVICE_QUERY, monitor._PROCESS_QUERY])
@@ -289,6 +303,43 @@ class GpuTests(Fixture):
         self.assertNotIn("processes", gpu["reasons"])
         self.assertEqual(gpu["devices"][0]["utilization_percent"], 34)
         self.assertTrue(all(gpu["devices"][0][field] is None for field in monitor._EXTRA_FIELDS))
+
+    def test_dashboard_extended_and_fallback_share_five_seconds(self):
+        extended, fallback = self.child(b"", rc=1), self.child(_DEVICE)
+        self.popen.side_effect = [extended, fallback]
+        with patch.object(monitor.time, "monotonic", side_effect=[10, 10, 10, 10, 14, 14, 14.75]):
+            gpu = monitor._gpu(include_gpu_processes=False, dashboard=monitor._DashboardQuery())
+        extended.communicate.assert_called_once_with(timeout=5.0)
+        fallback.communicate.assert_called_once_with(timeout=0.25)
+        self.assertEqual(self.popen.call_count, 2)
+        self.assertIsNone(gpu["devices"][0]["temperature_celsius"])
+
+    def test_dashboard_late_launch_cannot_extend_budget_or_leave_a_pipe_unowned(self):
+        expired = self.child(_DEVICE, rc=None)
+        expired.stdout.close.side_effect = [OSError(), OSError(), None]
+        expired.wait.return_value = -9
+        self.popen.side_effect = [expired, self.child(_DEVICE)]
+        owner = monitor._DashboardQuery()
+        with patch.object(monitor.time, "monotonic", side_effect=[10, 10, 10, 15.1]):
+            result = monitor._gpu(include_gpu_processes=False, dashboard=owner)
+        self.assertIn("timed out", result["reasons"]["devices"])
+        expired.communicate.assert_not_called()
+        expired.kill.assert_called_once_with()
+        expired.wait.assert_called_once_with(timeout=0)
+        self.assertIs(monitor._GPU_PENDING.process, expired)
+        with patch.object(monitor, "_GPU_LOCK") as busy:
+            busy.acquire.return_value = False
+            monitor._poll_pending_gpu()
+            busy.acquire.assert_called_once_with(blocking=False)
+            busy.release.assert_not_called()
+        still_busy = monitor._gpu(include_gpu_processes=False, dashboard=owner)
+        self.assertIn("busy", still_busy["reasons"]["devices"])
+        self.popen.assert_called_once()
+        monitor._poll_pending_gpu()
+        self.assertIsNone(monitor._GPU_PENDING)
+        self.assertEqual(expired.stdout.close.call_count, 3)
+        fresh = monitor._gpu(include_gpu_processes=False, dashboard=owner)
+        self.assertEqual(fresh["devices"][0]["utilization_percent"], 34)
 
     def test_device_only_unavailable_timeout_and_pending_do_not_spawn_extra_children(self):
         self.which.return_value = None

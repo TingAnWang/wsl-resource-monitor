@@ -2,27 +2,27 @@
 
 Find out which Linux processes are using CPU, memory and storage I/O in WSL 2. Open a local dashboard or compare samples in a terminal. You can also run new commands with verified resource limits and inspect their recorded outcomes.
 
-**Version 0.7.0** shows when GPU or Orca readings fail and when each source can retry. Other sources keep sampling. Missing readings leave gaps even after recovery. The dashboard rechecks current event log bytes before reusing a completed job summary. Within one snapshot the dashboard and CLI can share systemd and ancestor limit reads while verifying each job separately. Saved logs, retention and job controls are unchanged.
+**Version 0.7.1** gives each dashboard GPU query a five-second budget. One query runs at a time in the background while the dashboard continues sampling the host and processes. Until the next result arrives, check **Query started** and the age of the last completed reading. The CLI keeps its one-second default.
 
-The [validation guide](docs/VALIDATION.md#070-release-status) covers the installed browser checks with simulated outages and a separate live run of all five limit cases.
+The [GPU chart](docs/DASHBOARD.md#gpu-history) adds each new reading once, even when the query started before the current host frame. Missing or repeated readings leave gaps. A measured zero stays zero. Unsupported sensors appear as dashes or `null`. Saved logs, retention and job controls are unchanged.
 
-For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.6.0](docs/INSTALL_WSL.md#upgrade-from-060), [0.5.0](docs/INSTALL_WSL.md#upgrade-from-050), [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.7.0. Keep your record directory settings.
+For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.7.0](docs/INSTALL_WSL.md#upgrade-from-070), [0.6.0](docs/INSTALL_WSL.md#upgrade-from-060), [0.5.0](docs/INSTALL_WSL.md#upgrade-from-050), [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.7.1. Keep your record directory settings.
 
 ## Install offline
 
 Use Python 3.12 or newer in your WSL distribution. Copy the archive and checksum to a fresh directory on the Linux filesystem. Run the following commands there as your normal user, stopping if a check fails.
 
 ```sh
-sha256sum -c wsl-resource-0.7.0.tar.gz.sha256
-tar -xzf wsl-resource-0.7.0.tar.gz
-cd wsl-resource-0.7.0
+sha256sum -c wsl-resource-0.7.1.tar.gz.sha256
+tar -xzf wsl-resource-0.7.1.tar.gz
+cd wsl-resource-0.7.1
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 "$HOME/.local/bin/wsl-resource" doctor
 ```
 
-The checksums detect changed files. Obtain the release from a trusted source. The installer needs no sudo, pip, network connection, Node or shell profile changes. The launcher uses the Python interpreter that ran the installer. Keep that interpreter and the extracted release for later use. For an alternate location, use `python3 install.py --prefix "$HOME/WSL Tools"` and the executable path printed by the installer.
+Check that the installed command prints `0.7.1`. The checksums detect changed files. Obtain the release from a trusted source. The installer needs no sudo, pip, network connection, Node or shell profile changes. The launcher uses the Python interpreter that ran the installer. Keep that interpreter and the extracted release for later use. For an alternate location, use `python3 install.py --prefix "$HOME/WSL Tools"` and the executable path printed by the installer.
 
 The tested baseline is Ubuntu 24.04 on WSL 2 with Python 3.12 and systemd 255. `doctor` reports each feature separately. Its exit code reflects controlled-job readiness. A blocked control preflight can still leave process and host monitoring available. See [WSL setup](docs/INSTALL_WSL.md) for filesystem and systemd requirements.
 
@@ -76,4 +76,4 @@ The browser keeps up to 180 live samples in memory. The separate [completed-job 
 
 Jobs started with `wsl-resource run` save records, and `sessions monitor --record` explicitly saves Orca observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. A sole legacy `delta-resource` store is reused in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
 
-After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.7.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.
+After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.7.1 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files.

@@ -22,7 +22,7 @@ In **Live**, start with **Overall WSL usage** to see how busy WSL is before sele
 
 These totals describe the WSL kernel's view. Windows application CPU and RAM usage fall outside it. Capacities describe the resources visible to Linux. For a job's enforced limits, inspect the job itself.
 
-To compare a spike with a workload, select the row and move the **Inspect** slider beside the overall charts. The overall, **Shared GPU** and workload inspectors pause together at the same dashboard frame. You can also use **Pause** or **Pause view**, then move any of the three sliders. Compare the sample times and readings, allowing for different measurement windows. An [Orca observation](#orca-sampling-and-freshness) may be older than the frame displaying it. **Resume** or **Resume view** returns all three to the newest frame.
+To compare a spike with a workload, select the row and move the **Inspect** slider beside the overall charts. The overall, **Shared GPU** and workload inspectors pause together at the same dashboard frame. You can also use **Pause** or **Pause view**, then move any of the three sliders. Compare the sample times and readings, allowing for different measurement windows. A [GPU query](#gpu-history) or [Orca observation](#orca-sampling-and-freshness) can start before the frame displaying its result. **Resume** or **Resume view** returns all three to the newest frame.
 
 Sampling continues while paused. The browser keeps up to 180 live samples, including the paused sample. Older readings can expire. A measured zero stays zero. Missing or invalid readings appear as gaps or dashes, and a capacity change breaks the affected line. If sampling fails, the last readings can stay visible. Check sample age and health. The next fresh sample starts a new segment. Repeated polls of the same sample add no points.
 
@@ -88,11 +88,11 @@ An unavailable source, a failed observation or an identity change breaks the ses
 
 ## When GPU or Orca readings fail
 
-**Check the source label as well as the frame age.** A fresh host sample can arrive while the GPU or Orca is unavailable. The GPU label remains visible when you collapse its details. Each label shows the status and age of the last attempt. On failure it also shows the consecutive failure count and when a retry is due. Pausing freezes both the age and countdown when the dashboard first read that frame. Resume for live values.
+**Check the source label as well as the frame age.** A fresh host sample can arrive while the GPU or Orca is unavailable. The GPU label remains visible when you collapse its details. Each label shows the status and age of the last completed attempt. On failure it also shows the consecutive failure count and when a retry is due. **Retry in progress** means a new GPU query is underway. The previous failure remains visible until a result arrives. Pausing freezes the status, age and countdown at the first read of the inspected frame. Resume for live values.
 
 The dashboard schedules retries independently for GPU and Orca. The first failure waits one normal source interval. Each subsequent failure doubles the delay up to the larger of 60 seconds and that source's interval. With the default settings the waits are 2, 4, 8, 16, 32 and then 60 seconds for GPU, and 6, 12, 24, 48 and then 60 seconds for Orca. A usable observation, even with partial coverage, resets that source's delay. Disabled Orca discovery makes no attempts.
 
-The wait normally starts when the attempt begins. If the failed probe already took that long, the wait starts when it finishes. **Retry due** means eligible at the next sampling opportunity. Serial probes and late cycles can delay the actual reading. There is no burst of catch-up probes. The other source, host, job and enabled process checks keep their normal schedules.
+The wait normally starts when the attempt begins. If the failed probe already took that long, the wait starts when it finishes. **Retry due** means eligible at the next sampling opportunity. A late sampling cycle or a previous GPU query still exiting can delay the next reading. There is no burst of catch-up probes. The other source, host, job and enabled process checks keep their normal schedules.
 
 During a wait the dashboard skips that source. A gap gives no evidence of zero usage. Missing observations stay missing, even after recovery. A measured zero remains zero. The dashboard cannot reconstruct short-lived activity during that gap. Retry delays apply only to live dashboard observations. They leave job logging, result writing and explicit [session recording](SESSIONS.md#observe-an-existing-orca-agent) unchanged.
 
@@ -112,6 +112,10 @@ To observe a new bounded command, launch it separately using the commands in the
 ## GPU history
 
 The **Shared GPU** panel shows device utilization and VRAM history, memory-interface activity, temperature, power draw and the driver-reported power limit when available. The dashboard requests device telemetry and skips the separate NVIDIA compute-process query. Individual Linux process discovery still works independently. With multiple devices, use the device selector. Its selection is independent of the selected agent or job.
+
+The dashboard runs one GPU query at a time in the background with a five-second query budget. Host sampling continues while it runs. **Waiting** means the first result has yet to arrive. Once a result arrives, **Query started** and **age** refer to the start of that completed query. **Next probe in progress** means another query is underway. The budget applies to the query itself. A result can take longer to appear because the sampler publishes it on a dashboard cycle and the browser polls for updates.
+
+For example, a query started at 12:00:00 can first appear in the 12:00:04 frame. That frame gets one GPU point even if another probe has started. If the 12:00:06 frame repeats the result, **cached** identifies the last reading on the card and beside the sensors. The chart shows a dash at that frame and keeps the original point. A failed query clears current readings. A successful 0% reading remains visible as zero.
 
 The GPU inspector shares the [overall and workload timeline](#overall-wsl-usage). Device identity keeps a chart attached to the same physical GPU if its enumeration index changes. Missing devices, unsupported fields and unavailable samples produce gaps or dashes. An unidentified device can show current readings but cannot establish a history across samples.
 

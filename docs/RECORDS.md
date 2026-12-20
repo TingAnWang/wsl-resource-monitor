@@ -20,7 +20,7 @@ The CLI generates a 32-character lowercase hexadecimal ID for the systemd unit. 
 
 ## Completed job history in the dashboard
 
-**Reading history does not delete logs.** Version 0.7.0 changes how the dashboard reads completed jobs. It leaves stored log bytes, retention limits, lifecycle and stop events, receipt and report writing, file synchronization and index updates unchanged. A [GPU or Orca retry delay](DASHBOARD.md#when-gpu-or-orca-readings-fail) can leave a gap in the live view. It does not pause job logging or change the separate [session observation log](SESSION_RECORDS.md).
+**Reading history does not delete logs.** The dashboard has used an in-memory cache for eligible completed jobs since 0.7.0. Version 0.7.1 keeps stored log bytes, retention limits, lifecycle and stop events, receipt and report writing, file synchronization and index updates unchanged. A [GPU or Orca retry delay](DASHBOARD.md#when-gpu-or-orca-readings-fail) can leave a gap in the live view. It does not pause job logging or change the separate [session observation log](SESSION_RECORDS.md).
 
 Each dashboard sampler can keep up to 128 summaries in its own process, with a 4 MiB budget for retained keys and summaries. Other process memory, including temporary read buffers, falls outside that budget. Evicting a summary or stopping the dashboard leaves the files in place. A log must contain at least 8 KiB of events and end in a `finished` event. The job must have a valid receipt, an accessible report and no recorded issues. Short, live or damaged logs take the ordinary reading path.
 

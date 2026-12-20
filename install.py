@@ -21,7 +21,7 @@ import stat
 import tempfile
 
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 SOURCE = Path(__file__).absolute().parent
 RUNTIME = (
     "bin/wsl-resource",

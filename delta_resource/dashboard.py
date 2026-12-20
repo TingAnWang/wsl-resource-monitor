@@ -585,6 +585,8 @@ class Sampler:
         self._sampled = None
         self._session_source = Source(self.session_interval, "disabled" if discovery == "process" else "waiting")
         self._gpu_source = Source(interval)
+        self._gpu_probe = GpuProbe(self._gpu_source, time.monotonic, _gpu_devices)
+        self._gpu_in_flight = False
         self._history_cache = records.HistoryCache()
         self._jobs = None
         self._observed = None
@@ -602,7 +604,7 @@ class Sampler:
     def read(self):
         with self._lock:
             frame, sampled = self._frame, self._sampled
-            session, gpu = self._session_source, self._gpu_source
+            session, gpu, in_flight = self._session_source, self._gpu_source, self._gpu_in_flight
         now = time.monotonic()
         age = None if sampled is None else max(0, now - sampled)
         sampling = {**frame["sampling"], "age_seconds": age}
@@ -611,7 +613,8 @@ class Sampler:
             sampling.update(status="error", warnings=[
                 "Sampler overdue. No fresh frame available.", *sampling["warnings"]])
         return {**frame, "sampling": sampling, "session_sampling": session.report(now),
-                "gpu_sampling": gpu.report(now)}
+                "gpu_sampling": {**gpu.report(now), "in_flight": in_flight,
+                                 "probe_timeout_seconds": monitor._DASHBOARD_GPU_TIMEOUT}}
 
     def _observe_sessions(self):
         warnings = set()
@@ -642,7 +645,9 @@ class Sampler:
         warnings = set(source.warnings)
         # An optional missing CLI leaves generic-only auto discovery healthy.
         warnings.discard(_OPTIONAL_ORCA_MISSING)
-        gpu = GpuProbe(self._gpu_source, time.monotonic, _gpu_devices)
+        monitor._poll_pending_gpu()
+        gpu = self._gpu_probe
+        gpu.collect()  # A result from a previous tick can free the worker for this one.
         try:
             snapshot = cli.snapshot(self.state_dir, self._jobs or {}, include_gpu_processes=False,
                                     history_cache=self._history_cache, gpu_probe=gpu)
@@ -651,7 +656,6 @@ class Sampler:
             # Probes can fail independently. Never expose their exception text.
             warnings.add("Host and controlled job probe failed.")
             host, aggregate, jobs, previous = _host({}, set(), gpu_devices=gpu.devices or []), None, [], None
-        warnings.update(gpu.source.warnings)
         processes, process_observed = [], None
         process_discovery = _process_discovery(self.discovery, self.process_scope)
         if self._process_probe is not None:
@@ -664,17 +668,26 @@ class Sampler:
                 warnings.add("Generic process discovery failed.")
                 process_observed = None
                 process_discovery["status"] = "unavailable"
+        # Publish at most one completion per frame. If the earlier collect
+        # already took one, leave even a fast second result for the next tick.
+        if gpu.source is self._gpu_source:
+            gpu.collect()
+        fresh_gpu = gpu.source is not self._gpu_source and bool(gpu.devices)
+        if gpu.devices is not None:
+            host["gpu"] = {"devices": gpu.devices}
+        warnings.update(gpu.source.warnings)
         if time.monotonic() - started > self.interval:
             warnings.add("Sampling exceeded the target interval.")
-        if previous is None and process_observed is None and not gpu.devices and not (due and observed is not None):
+        if previous is None and process_observed is None and not fresh_gpu and not (due and observed is not None):
             # Publish source failures even when the global sequence is held.
             # Never pair a failed GPU attempt with the previous device values.
             self._jobs, self._observed, self._process_observed = None, observed, None
             old_host = self._frame["host"]
             if gpu.devices is not None:
-                old_host = {**old_host, "gpu": {"devices": []}}
+                old_host = {**old_host, "gpu": host["gpu"]}
             with self._lock:
                 self._session_source, self._gpu_source = source, gpu.source
+                self._gpu_in_flight = gpu.in_flight
                 self._frame = {**self._frame, "host": old_host, "sessions": sessions,
                                "session_sampling": source.report(started),
                                "sampling": {"status": "error", "warnings": sorted(warnings)}}
@@ -701,14 +714,21 @@ class Sampler:
         self._process_observed = process_observed
         with self._lock:
             self._session_source, self._gpu_source = source, gpu.source
+            self._gpu_in_flight = gpu.in_flight
             self._frame, self._sampled = frame, started
 
+    def close(self):
+        self._gpu_probe.close()
+
     def run(self, stopped):
-        while not stopped.is_set():
-            start = time.monotonic()
-            self.sample()
-            # One probe at a time, without scheduling catch-up work on overruns.
-            stopped.wait(max(0, start + self.interval - time.monotonic()))
+        try:
+            while not stopped.is_set():
+                start = time.monotonic()
+                self.sample()
+                # Avoid scheduling catch-up work on overruns.
+                stopped.wait(max(0, start + self.interval - time.monotonic()))
+        finally:
+            self.close()
 
 
 _STATIC = {
@@ -914,7 +934,10 @@ class DashboardServer(ThreadingHTTPServer):
 
     def server_close(self):
         try:
-            self.limits.close()
+            try:
+                self.sampler.close()
+            finally:
+                self.limits.close()
         finally:
             super().server_close()
 
@@ -941,7 +964,7 @@ class DashboardServer(ThreadingHTTPServer):
 
 def serve(state_dir, *, port=8765, interval=2.0, session_interval=6.0, orca_cli=None, discovery="auto",
           process_scope="user", agent_rules=None):
-    # Keep probes on the main thread so Ctrl-C interrupts a blocked sample too.
+    # The main sampler handles Ctrl-C and closes its GPU worker on unwind.
     sampler = Sampler(state_dir, interval, orca_cli, session_interval=session_interval, discovery=discovery,
                       process_scope=process_scope, agent_rules=agent_rules)
     stopped = threading.Event()

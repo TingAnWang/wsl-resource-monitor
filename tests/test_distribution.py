@@ -26,7 +26,7 @@ from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
 
@@ -58,14 +58,23 @@ class DistributionTests(unittest.TestCase):
         return root
 
     def offline_probe_command(self, *args):
-        # Run the installed entry script in isolation. Mask external tools here
-        # because doctor and the sampler search for the driver outside PATH.
+        # Use an empty process census with a known boot ID. Doctor and the
+        # sampler also search for external tools outside PATH.
+        boot = self.base / "proc/sys/kernel/random/boot_id"
+        boot.parent.mkdir(parents=True, exist_ok=True)
+        boot.write_text("01234567-89ab-cdef-0123-456789abcdef")
         fixture = textwrap.dedent("""\
             import runpy, sys
+            from functools import partial
+            from pathlib import Path
             from unittest.mock import patch
             sys.argv.pop(0)
-            with patch("shutil.which", return_value=None), patch(
-                    "subprocess.Popen", side_effect=FileNotFoundError("offline fixture")):
+            sys.path.insert(0, str(Path(sys.argv[0]).resolve().parents[1]))
+            from delta_resource import process_monitor
+            probe = partial(process_monitor.probe_processes, proc_root="proc")
+            with (patch.object(process_monitor, "probe_processes", probe),
+                  patch("shutil.which", return_value=None),
+                  patch("subprocess.Popen", side_effect=FileNotFoundError("offline fixture"))):
                 runpy.run_path(sys.argv[0], run_name="__main__")
         """)
         return (*PYTHON, "-c", fixture, self.generation() / "bin/wsl-resource", *args)
@@ -152,11 +161,14 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual((root / module).read_bytes(), (source / module).read_bytes())
         self.assertIn("wsl-resource", self.invoke(self.tool, "--help").stdout)
         self.assertIn("--session-interval", self.invoke(self.tool, "dashboard", "--help").stdout)
-        snapshot = json.loads(self.invoke(self.tool, "processes", "status", "--json",
-                                          "--agent-rules", source / "examples/agents.toml").stdout)
+        command = self.offline_probe_command("processes", "status", "--json",
+                                             "--agent-rules", source / "examples/agents.toml")
+        snapshot = json.loads(self.invoke(*command).stdout)
         self.assertEqual(snapshot["schema"], "resource-monitor/process-observation-v1")
         self.assertEqual(snapshot["scope"], "user")
-        self.assertIn("sampled", snapshot["coverage"])
+        self.assertEqual(snapshot["boot_id"], "01234567-89ab-cdef-0123-456789abcdef")
+        self.assertEqual(snapshot["coverage"]["sampled"], 0)
+        self.assertTrue(snapshot["coverage"]["census_complete"])
         result = self.invoke(*self.offline_probe_command("doctor", "--json"), codes=(0, 1))
         data = json.loads(result.stdout)
         self.assertEqual(result.returncode, 0 if data["preflight_ok"] else 1)
@@ -213,6 +225,8 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(sessions["consecutive_failures"], 0)
             self.assertIsNone(sessions["retry_after_seconds"])
             gpu = frame["gpu_sampling"]
+            self.assertIsInstance(gpu["in_flight"], bool)
+            self.assertEqual(gpu["probe_timeout_seconds"], 5.0)
             self.assertEqual(gpu["status"], "unavailable")
             self.assertGreater(gpu["sequence"], 0)
             self.assertEqual(gpu["consecutive_failures"], gpu["sequence"])
@@ -302,7 +316,8 @@ class DistributionTests(unittest.TestCase):
         self.assertIn("WSL_RESOURCE_STATE_DIR", result.stderr)
         self.assertIn("DELTA_RESOURCE_STATE_DIR", result.stderr)
         # A process-only command has no dependency on the record store.
-        snapshot = json.loads(self.invoke(self.tool, "processes", "status", "--json").stdout)
+        command = self.offline_probe_command("processes", "status", "--json")
+        snapshot = json.loads(self.invoke(*command).stdout)
         self.assertEqual(snapshot["scope"], "user")
         self.assertFalse(self.state.exists())
         self.assertFalse((self.base / "other").exists())
@@ -327,9 +342,15 @@ class DistributionTests(unittest.TestCase):
 
     def test_migrate_with_matching_060_uninstaller(self):
         self.check_upgrade("wsl-resource", "0.6.0",
-                           "bb63f727f709bea7f66c23119e3dc2dcae62db71adc63e0ba5d6b3f74c08e939")
+                           "bb63f727f709bea7f66c23119e3dc2dcae62db71adc63e0ba5d6b3f74c08e939",
+                           completed=True)
 
-    def check_upgrade(self, command, version, digest):
+    def test_migrate_with_matching_070_uninstaller(self):
+        self.check_upgrade("wsl-resource", "0.7.0",
+                           "25309092ac5351592c1183ce7ff3335a15b93212a08d0671ebb0460fcf670ae1",
+                           completed=True)
+
+    def check_upgrade(self, command, version, digest, *, completed=False):
         def contents(directory):
             return {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
 
@@ -357,7 +378,7 @@ class DistributionTests(unittest.TestCase):
                     "--record", "--json")
         # The original writer produces offline evidence without launching a job.
         # The report command requires a launcher-style ID for the completed job.
-        job_id = "a" * 32 if version == "0.6.0" else "legacy-fixture"
+        job_id = "a" * 32 if completed else "legacy-fixture"
         self.invoke(*PYTHON, "-c", textwrap.dedent("""\
             import sys
             sys.path.insert(0, sys.argv[1])
@@ -366,14 +387,14 @@ class DistributionTests(unittest.TestCase):
             record = records.RunRecord.create(records.default_state_dir(), {
                 "job_id": sys.argv[3], "name": "offline", "tool_version": __version__,
             })
-            if __version__ == "0.6.0":
+            if sys.argv[4] == "finish":
                 record.event("warning", {"message": "x" * 9000})
                 record.event("finished", {"outcome": "failed"})
                 record.finish({"outcome": "failed"})
-        """), previous, version, job_id)
+        """), previous, version, job_id, "finish" if completed else "create")
         history = contents(old_store)
         self.assertTrue(history)
-        if version == "0.6.0":
+        if completed:
             job = old_store / job_id
             self.assertGreater(len(history[job / "events.jsonl"]), 8 * 1024)
             self.assertEqual(json.loads(history[job / "receipt.json"])["outcome"], "failed")
@@ -386,16 +407,21 @@ class DistributionTests(unittest.TestCase):
         if old_command == self.tool:
             result = self.installer(codes=(2,))
             self.assertIn("Package and installer versions disagree", result.stderr)
-        self.installer("--uninstall", codes=(2,))
+            self.assertEqual(contents(self.prefix), before)
+        result = self.installer("--uninstall", codes=(2,))
+        if old_command == self.tool:
+            self.assertIn("Package and installer versions disagree", result.stderr)
         self.assertEqual(contents(self.prefix), before)
         self.assertEqual(self.invoke(old_command, "--version").stdout.strip(), version)
         self.installer("--uninstall", source=previous)
         self.assertFalse(old_command.exists())
+        self.assertFalse(list((self.prefix / "lib").iterdir()))
         self.assertEqual(contents(old_store), history)
         self.installer()
         self.assertEqual(self.invoke(self.tool, "--version").stdout.strip(), VERSION)
         self.assertFalse((self.prefix / "bin/delta-resource").exists())
-        if version == "0.6.0":
+        self.assertEqual(contents(old_store), history)
+        if completed:
             saved = self.invoke(self.tool, "report", job_id).stdout
             self.assertEqual(saved.encode(), history[job / "REPORT.md"])
             self.assertEqual(contents(old_store), history)

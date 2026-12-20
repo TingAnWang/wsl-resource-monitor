@@ -303,6 +303,7 @@ def _sample_job(cgroup_path, previous, *, include_gpu=False, open_groups=None, i
 
 
 _GPU_TIMEOUT = 1.0
+_DASHBOARD_GPU_TIMEOUT = 5.0
 _GPU_LOCK = threading.Lock()
 _GPU_PENDING = None  # At most one probe child, retained until exit is confirmed.
 _DEVICE_QUERY = "--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu"
@@ -412,7 +413,7 @@ class _PendingProbe:
         except Exception:
             pass  # Timeout or wait failure leaves ownership with the sampler.
 
-    def stop(self):
+    def stop(self, *, start_reaper=True):
         # Only the probe child we launched. A failed cleanup step must neither
         # skip the others nor replace the original timeout or KeyboardInterrupt.
         try:
@@ -420,6 +421,10 @@ class _PendingProbe:
         except Exception:
             pass
         self._close_pipe()
+        if not start_reaper:
+            # The dashboard already has a worker and polls at every base tick.
+            self._reap(0)
+            return
         try:
             thread = threading.Thread(target=self._reap, args=(_GPU_TIMEOUT,), daemon=True)
             thread.start()
@@ -442,23 +447,72 @@ class _PendingProbe:
         return self.exited
 
 
-def _query(executable: str, query: str, *, deadline=None) -> bytes:
+def _poll_pending_gpu():
+    """Retire an exited driver child even when the next query is deferred."""
+    global _GPU_PENDING
+    if _GPU_PENDING is None or not _GPU_LOCK.acquire(blocking=False):
+        return
+    try:
+        if _GPU_PENDING is not None and _GPU_PENDING.finished(0) and not _GPU_PENDING.close_pending:
+            _GPU_PENDING = None
+    finally:
+        _GPU_LOCK.release()
+
+
+class _DashboardQuery:
+    """Cancel only this dashboard's own active Popen on shutdown."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._process = None
+        self.closed = False
+
+    def communicate(self, process, deadline):
+        with self._lock:
+            if self.closed:  # Shutdown during Popen. The caller owns cleanup.
+                raise InterruptedError
+            self._process = process
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(process.args, _DASHBOARD_GPU_TIMEOUT)
+            return process.communicate(timeout=remaining)
+        finally:
+            with self._lock:
+                self._process = None
+
+    def close(self):
+        with self._lock:
+            self.closed = True
+            process = self._process
+        if process is not None:
+            try:
+                process.kill()
+            except Exception:
+                pass  # The query still has its own deadline and cleanup path.
+
+
+def _query(executable: str, query: str, *, deadline=None, dashboard=None) -> bytes:
     # On WSL even a killed nvidia-smi can take seconds to return from the driver.
-    # A later poll can use part of its own deadline to wait for cleanup. This
-    # lets it read the newly awake device without piling up blocked children.
+    # CLI probes can use part of their own deadline to wait for cleanup.
+    # The dashboard only polls, including on ticks deferred by backoff.
     global _GPU_PENDING
     now = time.monotonic()
+    timeout = _GPU_TIMEOUT if dashboard is None else _DASHBOARD_GPU_TIMEOUT
     if deadline is None:
-        deadline = now + _GPU_TIMEOUT
+        deadline = now + timeout
     if now >= deadline:
-        raise subprocess.TimeoutExpired(query, _GPU_TIMEOUT)
-    if not _GPU_LOCK.acquire(timeout=deadline - now):
+        raise subprocess.TimeoutExpired(query, timeout)
+    if not _GPU_LOCK.acquire(timeout=deadline - now if dashboard is None else 0):
         raise BlockingIOError(errno.EBUSY, "another GPU probe is pending")
     try:
         if _GPU_PENDING is not None:
-            if not _GPU_PENDING.finished(deadline):
+            if not _GPU_PENDING.finished(deadline if dashboard is None else 0) or (
+                    dashboard is not None and _GPU_PENDING.close_pending):
                 raise BlockingIOError(errno.EBUSY, "another GPU probe is pending")
             _GPU_PENDING = None
+        if dashboard is not None and dashboard.closed:
+            raise InterruptedError
         if time.monotonic() >= deadline:
             raise BlockingIOError(errno.EBUSY, "GPU probe budget exhausted")
         process = subprocess.Popen(
@@ -467,10 +521,15 @@ def _query(executable: str, query: str, *, deadline=None) -> bytes:
             env={"LC_ALL": "C"},
         )
         try:
-            output, _ = process.communicate(timeout=max(0.0, deadline - time.monotonic()))
+            if dashboard is None:
+                output, _ = process.communicate(timeout=max(0.0, deadline - time.monotonic()))
+            else:
+                output, _ = dashboard.communicate(process, deadline)
         except BaseException:
             _GPU_PENDING = _PendingProbe(process)
-            _GPU_PENDING.stop()
+            _GPU_PENDING.stop(start_reaper=dashboard is None)
+            if dashboard is not None and _GPU_PENDING.exited and not _GPU_PENDING.close_pending:
+                _GPU_PENDING = None
             raise
     finally:
         _GPU_LOCK.release()
@@ -479,15 +538,15 @@ def _query(executable: str, query: str, *, deadline=None) -> bytes:
     return output
 
 
-def _host_devices(executable):
+def _host_devices(executable, dashboard=None):
     # Some older drivers reject the entire query for an unrecognized option.
     # A single compatibility retry shares the original deadline. Do not retry
     # timeouts, and never correlate two independent rows by index or driver PID.
-    deadline = time.monotonic() + _GPU_TIMEOUT
+    deadline = time.monotonic() + (_GPU_TIMEOUT if dashboard is None else _DASHBOARD_GPU_TIMEOUT)
     try:
-        output = _query(executable, _HOST_DEVICE_QUERY, deadline=deadline)
+        output = _query(executable, _HOST_DEVICE_QUERY, deadline=deadline, dashboard=dashboard)
     except subprocess.CalledProcessError:
-        output = _query(executable, _DEVICE_QUERY, deadline=deadline)
+        output = _query(executable, _DEVICE_QUERY, deadline=deadline, dashboard=dashboard)
         rows = _gpu_rows(output, _DEVICE_FIELDS)
         for row in rows:
             for field in _EXTRA_FIELDS:
@@ -497,7 +556,7 @@ def _host_devices(executable):
     return _gpu_rows(output, _DEVICE_FIELDS + _EXTRA_FIELDS)
 
 
-def _gpu(*, job=False, include_gpu_processes=True):
+def _gpu(*, job=False, include_gpu_processes=True, dashboard=None):
     # The Windows driver's PID namespace cannot be assumed to match Linux /proc.
     reasons = {}
     gpu = {"scope": "driver", "devices": None, "reasons": reasons}
@@ -519,7 +578,7 @@ def _gpu(*, job=False, include_gpu_processes=True):
             continue
         try:
             if key == "devices" and not job:
-                rows = _host_devices(executable)
+                rows = _host_devices(executable, dashboard)
             else:
                 rows = _gpu_rows(_query(executable, query), fields)
             if rows:
