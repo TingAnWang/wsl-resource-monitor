@@ -65,4 +65,6 @@ Each process contributes its own user plus system ticks from `/proc/PID/stat`. T
 | Tree and counters | `member_changed`, `member_limit`, `missing_counters`, `nested_overlap`, `gpu_unattributed` |
 | CPU comparison | `cpu_baseline`, `instance_changed`, `invalid_interval`, `cpu_reset`, `membership_changed`, `partial_baseline`, `cpu_count_unavailable` |
 
+Dashboard frames can also show `metadata_stale`: the dashboard's cached Orca metadata was fetched less than 10 seconds after the agent process became an agent root (it started, or a shell `exec`ed it), so Orca may not have registered its session yet. The row waits for a refresh when the 10 seconds end. Session commands and recordings always use fresh metadata and never produce it.
+
 `member_changed` signals an unavailable branch during a single observation. `membership_changed` signals different member identities across endpoints. An empty result accompanied by a warning cannot establish that agents were idle.

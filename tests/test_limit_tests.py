@@ -144,6 +144,7 @@ class Tests(unittest.TestCase):
         self.patch(records, "_boot_id", lambda: BOOT)
         self.patch(backend, "check_manager", Mock())
         self.patch(backend, "show", self.show)
+        self.patch(backend, "show_with_slice", self.show_with_slice)
         self.patch(backend, "_output", self.command)
         self.patch(os, "getpriority", lambda *_: 10)
         self.patch(os, "access", lambda *_: True)
@@ -179,7 +180,11 @@ class Tests(unittest.TestCase):
             return f"t {payload.PLANS[job.mode][3] * 1000000}"
         raise AssertionError("unexpected manager mutation")
 
-    def show(self, unit):
+    def show_with_slice(self, unit):
+        aggregate = self.show(backend.SLICE)
+        return self.show(unit), aggregate
+
+    def show(self, unit, timeout=4):
         if unit == backend.SLICE:
             if not self.active:
                 return {"ActiveState": "inactive", "ControlGroup": "", "RequiredBy": ""}

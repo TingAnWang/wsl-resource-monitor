@@ -13,7 +13,36 @@ import unittest
 from unittest import mock
 
 import delta_resource
-from delta_resource import backend, cli, records, runner, session_identity
+from delta_resource import backend, cli, records, runner, session_identity, session_monitor
+
+# A dashboard metadata bundle whose fetch postdates every fixture process.
+BUNDLE = session_monitor.Metadata(monotonic_ns=1, boot_ticks=2**62)
+
+
+def fake_metadata(test, bundle=BUNDLE):
+    """Dashboard fixtures never run an Orca CLI or create a real compile cache."""
+    return test.enterContext(mock.patch.object(session_monitor, "fetch_metadata", return_value=bundle))
+
+
+def settle(sampler):
+    """Fixture barrier: let a running metadata refresh finish. Production ticks never wait."""
+    cache = sampler._metadata
+    if cache is not None:
+        with cache._condition:
+            if not cache._condition.wait_for(lambda: not cache.in_flight or cache._result is not None, 2):
+                raise AssertionError("metadata worker did not finish")
+
+
+def primed(sampler, test=None):
+    """Finish one refresh before the first tick, like a dashboard that is already running.
+
+    Closing at cleanup joins the worker, so it cannot reach a later test's mocks."""
+    if test is not None:
+        test.addCleanup(sampler.close)
+    if sampler._metadata is not None:
+        sampler._metadata.poll(sampler._metadata.clock())
+        settle(sampler)
+    return sampler
 
 
 def observation(tick):

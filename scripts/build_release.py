@@ -39,6 +39,7 @@ PUBLIC = (
     "docs/VALIDATION.md",
     "examples/agents.toml",
     "tests/test_capabilities.py",
+    "tests/test_controller_locking.py",
     "tests/test_core.py",
     "tests/test_core_recovery.py",
     "tests/test_dashboard.py",
@@ -47,8 +48,12 @@ PUBLIC = (
     "tests/test_dashboard_limit_tests.py",
     "tests/test_dashboard_review.py",
     "tests/test_distribution.py",
+    "tests/test_gate.py",
+    "tests/test_gpu_stream.py",
     "tests/test_history_cache.py",
+    "tests/test_hotpath_equivalence.py",
     "tests/test_limit_tests.py",
+    "tests/test_manager_queries.py",
     "tests/test_monitor.py",
     "tests/test_observation_batch.py",
     "tests/test_process_capabilities.py",
@@ -59,10 +64,12 @@ PUBLIC = (
     "tests/test_records.py",
     "tests/test_sampling_backoff.py",
     "tests/test_scenarios.py",
+    "tests/test_session_cache.py",
     "tests/test_session_cli.py",
     "tests/test_session_monitor.py",
     "tests/test_session_records.py",
     "tests/test_session_review.py",
+    "tests/test_supervision.py",
 )
 
 

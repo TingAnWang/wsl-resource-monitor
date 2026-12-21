@@ -57,6 +57,8 @@ class GpuProbe:
     condition for a single handoff slot, never while running the driver.
     """
 
+    mode = "oneshot"
+
     def __init__(self, source, clock, project):
         self.source = source
         self.clock = clock

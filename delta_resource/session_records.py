@@ -28,7 +28,7 @@ _REASONS = frozenset("""
     identity_conflict census_incomplete no_local_root multiple_roots unreadable_identity
     boot_unavailable root_changed member_changed member_limit missing_counters cpu_baseline
     instance_changed invalid_interval cpu_reset membership_changed nested_overlap
-    cpu_count_unavailable pid_namespace_mismatch gpu_unattributed partial_baseline
+    cpu_count_unavailable pid_namespace_mismatch gpu_unattributed partial_baseline metadata_stale
 """.split())
 _ROW_FLAGS = ("partial", "truncated", "overlap", "inclusive", "cpu_reset", "membership_changed")
 _FLAGS = ("partial", "truncated", "metadata_complete", "census_complete", "overlap")

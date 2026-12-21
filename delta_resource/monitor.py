@@ -1,6 +1,5 @@
 """Read-only Linux cgroup v2 and WSL-visible host observations."""
 
-import csv
 import errno
 import os
 import re
@@ -306,6 +305,7 @@ _GPU_TIMEOUT = 1.0
 _DASHBOARD_GPU_TIMEOUT = 5.0
 _GPU_LOCK = threading.Lock()
 _GPU_PENDING = None  # At most one probe child, retained until exit is confirmed.
+_NVIDIA_SMI_PATH = "/usr/lib/wsl/lib:/usr/bin:/usr/local/bin"
 _DEVICE_QUERY = "--query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu"
 _HOST_DEVICE_QUERY = _DEVICE_QUERY + ",utilization.memory,temperature.gpu,power.draw,power.limit"
 _DEVICE_FIELDS = ("index", "gpu_uuid", "name", "memory_total_bytes", "memory_used_bytes", "utilization_percent")
@@ -362,6 +362,7 @@ def _gpu_value(field, text):
 
 
 def _gpu_rows(output: bytes, fields: tuple[str, ...]) -> list[dict]:
+    import csv  # GPU queries only; a supervisor never needs it.
     rows = []
     for row in csv.reader(output.decode("utf-8").splitlines(), skipinitialspace=True, strict=True):
         if not row:
@@ -547,16 +548,21 @@ def _host_devices(executable, dashboard=None):
         output = _query(executable, _HOST_DEVICE_QUERY, deadline=deadline, dashboard=dashboard)
     except subprocess.CalledProcessError:
         output = _query(executable, _DEVICE_QUERY, deadline=deadline, dashboard=dashboard)
-        rows = _gpu_rows(output, _DEVICE_FIELDS)
-        for row in rows:
-            for field in _EXTRA_FIELDS:
-                row[field] = None
-                row["reasons"][field] = "extended GPU query failed"
-        return rows
+        return _basic_rows(_gpu_rows(output, _DEVICE_FIELDS))
     return _gpu_rows(output, _DEVICE_FIELDS + _EXTRA_FIELDS)
 
 
+def _basic_rows(rows):
+    """Mark the sensors that a rejected extended query could not report."""
+    for row in rows:
+        for field in _EXTRA_FIELDS:
+            row[field] = None
+            row["reasons"][field] = "extended GPU query failed"
+    return rows
+
+
 def _gpu(*, job=False, include_gpu_processes=True, dashboard=None):
+    import csv  # For csv.Error below; GPU queries only.
     # The Windows driver's PID namespace cannot be assumed to match Linux /proc.
     reasons = {}
     gpu = {"scope": "driver", "devices": None, "reasons": reasons}
@@ -566,7 +572,7 @@ def _gpu(*, job=False, include_gpu_processes=True, dashboard=None):
         reasons["job_memory_used_bytes"] = "driver observations cannot establish job ownership"
     elif include_gpu_processes:
         queries.append(("processes", _PROCESS_QUERY, ("gpu_uuid", "pid", "memory_used_bytes")))
-    executable = shutil.which("nvidia-smi", path="/usr/lib/wsl/lib:/usr/bin:/usr/local/bin")
+    executable = shutil.which("nvidia-smi", path=_NVIDIA_SMI_PATH)
     skipped = None
     for key, query, fields in queries:
         gpu[key] = None
@@ -608,11 +614,30 @@ def _host_ticks():
     return tuple(map(_uint, parts[1:9]))
 
 
-def _host_cpu_percent(before):
-    delta = [b - a for a, b in zip(before, _host_ticks())]
+def _host_cpu_percent(before, after=None):
+    delta = [b - a for a, b in zip(before, _host_ticks() if after is None else after)]
     if min(delta) < 0 or not sum(delta):
         raise ValueError("unusable host CPU interval")
     return 100 * (sum(delta) - delta[3] - delta[4] - delta[7]) / sum(delta)
+
+
+_CPU_WINDOW_NS = 50_000_000
+
+
+class CpuWindow:
+    """The counters of one caller's previous host probe. Never share one between loops.
+
+    A repeating observer passes the same window to every probe_host call. Host CPU
+    is then the average since its previous probe, and the probe does not sleep.
+    """
+
+    __slots__ = ("ticks", "monotonic_ns", "boot_id")
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.ticks = self.monotonic_ns = self.boot_id = None
 
 
 def _memory_kib(meminfo, name):
@@ -629,7 +654,7 @@ def _host_tasks():
     return _uint(fields[3].split("/")[1])
 
 
-def probe_host(*, include_gpu_processes: bool = True, gpu_probe=None) -> dict:
+def probe_host(*, include_gpu_processes: bool = True, gpu_probe=None, cpu_window=None) -> dict:
     """Observe the Linux host visible to this process and the shared GPU driver."""
     reasons = {}
     before = _observe(reasons, "cpu_percent_all_cores", _host_ticks)
@@ -659,13 +684,30 @@ def probe_host(*, include_gpu_processes: bool = True, gpu_probe=None) -> dict:
     probe = _gpu if gpu_probe is None else gpu_probe
     host["gpu"] = probe(include_gpu_processes=include_gpu_processes)
     host["cpu_percent_all_cores"] = None
-    if before is not None:
-        # Reuse the time spent reading the other probes, with a minimum tick window.
-        remaining = 0.05 - (time.monotonic_ns() - start) / 1e9
-        if remaining > 0:
-            time.sleep(remaining)
-        host["cpu_percent_all_cores"] = _observe(reasons, "cpu_percent_all_cores", _host_cpu_percent, before)
-    host["cpu_interval_ns"] = time.monotonic_ns() - start
+    earlier = cpu_window
+    if (earlier is None or before is None or earlier.ticks is None or not host["boot_id"]
+            or earlier.boot_id != host["boot_id"] or start - earlier.monotonic_ns < _CPU_WINDOW_NS):
+        earlier = None
+    if earlier is not None:
+        # Both readings were taken at the start of a probe. The rate covers the
+        # whole interval between them and ends at this sample's own timestamp.
+        host["cpu_percent_all_cores"] = _observe(
+            reasons, "cpu_percent_all_cores", _host_cpu_percent, earlier.ticks, before)
+        host["cpu_interval_ns"] = start - earlier.monotonic_ns
+    else:
+        if before is not None:
+            # Reuse the time spent reading the other probes, with a minimum tick window.
+            remaining = (_CPU_WINDOW_NS - (time.monotonic_ns() - start)) / 1e9
+            if remaining > 0:
+                time.sleep(remaining)
+            host["cpu_percent_all_cores"] = _observe(reasons, "cpu_percent_all_cores", _host_cpu_percent, before)
+        host["cpu_interval_ns"] = time.monotonic_ns() - start
+    if cpu_window is not None:
+        # A failed or rebooted reading cannot start the next interval.
+        if before is None or not host["boot_id"]:
+            cpu_window.reset()
+        else:
+            cpu_window.ticks, cpu_window.monotonic_ns, cpu_window.boot_id = before, start, host["boot_id"]
     return host
 
 

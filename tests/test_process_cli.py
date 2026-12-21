@@ -45,7 +45,10 @@ class ProcessCLI(unittest.TestCase):
         self.rules = object()
         self.data = observation()
         self.probe = SimpleNamespace(load_rules=mock.Mock(return_value=self.rules),
-                                     probe_processes=mock.Mock(return_value=self.data))
+                                     probe_processes=mock.Mock(return_value=self.data),
+                                     Census=mock.Mock())
+        self.census = self.probe.Census.return_value
+        self.census.observe.return_value = self.data
         self.enterContext(mock.patch.object(delta_resource, "process_monitor", self.probe, create=True))
         self.enterContext(mock.patch.object(cli, "time", Clock()))
         self.state = self.enterContext(mock.patch.object(
@@ -71,16 +74,24 @@ class ProcessCLI(unittest.TestCase):
         self.assertEqual(err, "")
         self.probe.load_rules.assert_called_once_with(None)
         self.probe.probe_processes.assert_called_once_with(None, rules=self.rules, scope="user")
+        self.probe.Census.assert_not_called()  # one-shot status stays a fresh reference probe
         self.state.assert_not_called()
 
-    def test_monitor_passes_previous_snapshot_and_loads_rules_once(self):
+    def test_monitor_keeps_one_census_and_loads_rules_once(self):
         out, _ = self.command("processes", "monitor", "--json", "--interval", "1", "--duration", "2",
                               "--scope", "all-readable", "--agent-rules", "/fixture/agents.toml")
         self.assertEqual(len(out.splitlines()), 2)
         self.probe.load_rules.assert_called_once_with("/fixture/agents.toml")
-        self.assertEqual(self.probe.probe_processes.call_args_list,
-                         [mock.call(None, rules=self.rules, scope="all-readable"),
-                          mock.call(self.data, rules=self.rules, scope="all-readable")])
+        self.probe.Census.assert_called_once_with(rules=self.rules, scope="all-readable")
+        self.assertEqual(self.census.observe.call_count, 2)
+        self.census.close.assert_called_once_with()
+        self.probe.probe_processes.assert_not_called()
+
+    def test_monitor_releases_census_when_interrupted(self):
+        self.census.observe.side_effect = [self.data, KeyboardInterrupt]
+        out, _ = self.command("processes", "monitor", "--json", "--interval", "1", expected=130)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.census.close.assert_called_once_with()
 
     def test_sorting_known_zero_before_unknown_and_limit_do_not_change_json(self):
         out, _ = self.command("processes", "status", "--limit", "2")
@@ -117,6 +128,7 @@ class ProcessCLI(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertIn("wsl-resource: Invalid agent rule configuration", err)
         self.probe.probe_processes.assert_not_called()
+        self.probe.Census.assert_not_called()
 
     def test_invalid_options_do_not_probe(self):
         for option in (("--limit", "0"), ("--limit", "513"), ("--scope", "all"),
@@ -124,6 +136,7 @@ class ProcessCLI(unittest.TestCase):
             with self.subTest(option=option):
                 self.command("processes", "monitor", *option, expected=2)
         self.probe.probe_processes.assert_not_called()
+        self.probe.Census.assert_not_called()
 
     def test_dashboard_receives_discovery_options_and_new_command_name(self):
         self.state.side_effect = None
@@ -133,5 +146,5 @@ class ProcessCLI(unittest.TestCase):
                          "--agent-rules", "/fixture/agents.toml", "--port", "0")
         serve.assert_called_once_with(self.state.return_value, port=0, interval=2.0, session_interval=6.0,
                                       orca_cli=None, discovery="process", process_scope="all-readable",
-                                      agent_rules="/fixture/agents.toml")
+                                      agent_rules="/fixture/agents.toml", metadata_interval=30.0)
         self.assertEqual(cli.parser().prog, "wsl-resource")

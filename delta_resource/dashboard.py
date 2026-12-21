@@ -7,7 +7,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import io
 import json
+import os
 import re
+import resource
 import secrets
 import signal
 import threading
@@ -15,6 +17,8 @@ import time
 
 from . import backend, cli, limit_tests, monitor, records, session_identity, session_monitor, session_records
 from .sampling import GpuProbe, Source
+from . import session_cache
+from .gpu_stream import GpuStream
 
 SCHEMA = "delta-resource/dashboard-v1"
 MAX_JOBS = 64
@@ -47,6 +51,7 @@ _REASONS = {
     "unreadable_identity": "Process identity unreadable.",
     "terminal_inactive": "Terminal inactive.",
     "pid_namespace_mismatch": "Process namespace changed.",
+    "metadata_stale": "Waiting for current Orca metadata.",
 }
 
 
@@ -385,6 +390,9 @@ def _sessions(observation, warnings):
         agent = row["agent"] if row["agent"] in ("codex", "claude", "gemini", "opencode") else "unknown"
         coverage = row["coverage"]
         notes = [_REASONS[r] for r in coverage["reasons"] if r in _REASONS]
+        # The same reasons as codes, for clients that branch on them. Only
+        # codes from the fixed set, in its order: never free text.
+        reasons = [code for code in _REASONS if code in coverage["reasons"]]
         if coverage.get("partial") and not notes:
             notes.append("Partial process observation.")
         metrics = dict.fromkeys(_METRICS)
@@ -402,7 +410,7 @@ def _sessions(observation, warnings):
             "id": key, "instance_key": row["instance_key"] if status == "verified" else None,
             "agent": agent, "name": f"{agent} {key.partition(':')[2][:12]}",
             "mapping_status": status, "control_mode": "observe_only",
-            "metrics": metrics, "coverage": notes[:6],
+            "metrics": metrics, "coverage": notes[:6], "reasons": reasons,
         })
     return sessions, clean if available else None
 
@@ -417,7 +425,22 @@ def _same_interval(before, after):
 
 def _process_discovery(mode, scope, status="disabled"):
     return {"mode": mode, "scope": scope, "status": status, "total_seen": None,
-            "sampled": None, "returned": 0, "truncated": False, "coverage": []}
+            "sampled": None, "returned": 0, "truncated": False, "coverage": [],
+            "totals": None, "omitted": None}
+
+
+def _process_totals(raw):
+    """Allowlisted census sums over sampled (totals) or sampled-but-unlisted (omitted) processes."""
+    raw = _mapping(raw)
+    missing = _mapping(raw.get("missing"))
+    return {
+        "count": _uint(raw.get("count")),
+        "cpu_percent_one_core": _percent(raw.get("cpu_percent_one_core")),
+        "memory_bytes": _uint(raw.get("rss_bytes")), "tasks": _uint(raw.get("threads_count")),
+        "missing": {"cpu_percent_one_core": _uint(missing.get("cpu_percent_one_core")),
+                    "memory_bytes": _uint(missing.get("rss_bytes")),
+                    "tasks": _uint(missing.get("threads_count"))},
+    }
 
 
 def _processes(raw, mode, scope, warnings):
@@ -438,6 +461,9 @@ def _processes(raw, mode, scope, warnings):
     discovery = _process_discovery(mode, scope, "ok")
     discovery.update(total_seen=_uint(flags.get("total_seen")), sampled=_uint(flags.get("sampled")),
                      truncated=flags.get("truncated") is True)
+    for name in ("totals", "omitted"):
+        if isinstance(flags.get(name), dict):
+            discovery[name] = _process_totals(flags[name])
     partial = flags.get("partial") is True or discovery["truncated"]
     if flags.get("census_complete") is not True:
         partial = True
@@ -556,38 +582,68 @@ def _changes(old, new, before, after):
                 yield key, counter, f"+{delta} {label}{'s' if delta != 1 else ''} since the previous sample.", severity
 
 
+def _accounting(elapsed, live_children=0.0):
+    """What this server itself costs. Cumulative counters, so a reader can take differences."""
+    usage = {"tick_seconds": elapsed if type(elapsed) in (int, float) and 0 <= elapsed < 2**32 else None,
+             "cpu_seconds": None, "children_cpu_seconds": None, "rss_bytes": None}
+    try:
+        own = resource.getrusage(resource.RUSAGE_SELF)
+        usage["cpu_seconds"] = own.ru_utime + own.ru_stime
+        # Children already waited for, plus any long-lived child still running.
+        done = resource.getrusage(resource.RUSAGE_CHILDREN)
+        if type(live_children) not in (int, float) or not 0 <= live_children < 2**32:
+            live_children = 0.0
+        usage["children_cpu_seconds"] = done.ru_utime + done.ru_stime + live_children
+        with open("/proc/self/statm", "rb") as stream:
+            usage["rss_bytes"] = int(stream.read(256).split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        pass
+    return usage
+
+
 class Sampler:
     """A single writer publishes immutable frames. Readers never wait for probes."""
 
     def __init__(self, state_dir, interval, orca_cli=None, *, session_interval=6.0, discovery="orca",
-                 process_scope="user", agent_rules=None):
+                 process_scope="user", agent_rules=None, metadata_interval=30.0):
         if discovery not in ("auto", "process", "orca") or process_scope not in ("user", "all-readable"):
             raise ValueError("unsupported process discovery mode or scope")
         if not cli.valid_interval(interval) or not cli.valid_interval(session_interval):
             raise ValueError("invalid dashboard sampling interval")
+        if not cli.valid_interval(metadata_interval):
+            raise ValueError("invalid Orca metadata interval")
         self.state_dir = state_dir
         self.interval = interval
         self.session_interval = max(interval, session_interval)
         self.orca_cli = orca_cli
         self.discovery = discovery
         self.process_scope = process_scope
-        self._process_probe = None
+        self._process_census = None
         self._process_rules = None
         self._process_observed = None
         if discovery != "orca":
             from . import process_monitor
             self._process_rules = process_monitor.load_rules(agent_rules)
-            self._process_probe = process_monitor.probe_processes
+            # Keeps per-process descriptors and rate baselines between ticks.
+            self._process_census = process_monitor.Census(rules=self._process_rules, scope=process_scope)
         elif agent_rules is not None:
             raise ValueError("--agent-rules requires auto or process discovery")
         self._lock = threading.Lock()
         self._created = time.monotonic()
         self._sampled = None
         self._session_source = Source(self.session_interval, "disabled" if discovery == "process" else "waiting")
+        # Orca metadata refreshes in the background. Local trees are observed on the sampler thread.
+        self.metadata_interval = max(self.session_interval, metadata_interval)
+        self._metadata = None if discovery == "process" else session_cache.MetadataCache(
+            orca_cli, discovery == "auto", self.session_interval, self.metadata_interval, session_cache.clock)
+        self._metadata_status = session_cache.Status(
+            self.metadata_interval, "disabled" if discovery == "process" else "waiting")
         self._gpu_source = Source(interval)
-        self._gpu_probe = GpuProbe(self._gpu_source, time.monotonic, _gpu_devices)
+        self._gpu_probe = GpuStream(self._gpu_source, time.monotonic, _gpu_devices, interval)
         self._gpu_in_flight = False
+        self._gpu_mode = self._gpu_probe.mode
         self._history_cache = records.HistoryCache()
+        self._cpu_window = monitor.CpuWindow()
         self._jobs = None
         self._observed = None
         self._events = deque(maxlen=MAX_EVENTS)
@@ -599,12 +655,15 @@ class Sampler:
             "jobs": [], "sessions": [], "aggregate": None, "events": [],
             "processes": [], "process_discovery": _process_discovery(
                 discovery, process_scope, "disabled" if discovery == "orca" else "unavailable"),
+            "monitor": None,
         }
 
     def read(self):
         with self._lock:
             frame, sampled = self._frame, self._sampled
             session, gpu, in_flight = self._session_source, self._gpu_source, self._gpu_in_flight
+            metadata = self._metadata_status
+            mode = self._gpu_mode
         now = time.monotonic()
         age = None if sampled is None else max(0, now - sampled)
         sampling = {**frame["sampling"], "age_seconds": age}
@@ -612,22 +671,36 @@ class Sampler:
         if (now - self._created if age is None else age) > max(5, 2 * self.interval):
             sampling.update(status="error", warnings=[
                 "Sampler overdue. No fresh frame available.", *sampling["warnings"]])
-        return {**frame, "sampling": sampling, "session_sampling": session.report(now),
-                "gpu_sampling": {**gpu.report(now), "in_flight": in_flight,
-                                 "probe_timeout_seconds": monitor._DASHBOARD_GPU_TIMEOUT}}
+        # Metadata ages use the cache's clock, which includes suspended time.
+        cache_now = now if self._metadata is None else self._metadata.clock()
+        return {**frame, "sampling": sampling,
+                "session_sampling": {**session.report(now), **metadata.report(cache_now)},
+                "gpu_sampling": {**gpu.report(now), "in_flight": in_flight, "mode": mode,
+                                 "probe_timeout_seconds": self._gpu_probe.budget if mode == "stream"
+                                 else monitor._DASHBOARD_GPU_TIMEOUT}}
 
-    def _observe_sessions(self):
+    def _observe_sessions(self, now):
+        # now is on the metadata cache's clock. The tick never runs the Orca CLI. It observes current local trees
+        # against the cached metadata bundle, or reports why none is usable.
         warnings = set()
-        try:
-            raw = session_monitor.probe_sessions(
-                self._observed, orca_cli=self.orca_cli, optional=self.discovery == "auto")
-            if raw is None and self.discovery == "auto":
+        bundle, status = self._metadata.take(now)
+        if bundle is None:
+            if status == "waiting":
+                return None  # The first refresh is still running.
+            if status == "unavailable" and self.discovery == "auto":
                 message = (_OPTIONAL_ORCA_MISSING if self.orca_cli is None else
                            "The configured Orca CLI is unavailable. Generic process discovery continues.")
                 return [], None, "unavailable", [message]
+            if status == "expired":
+                return [], None, "unavailable", [session_cache.EXPIRED]
+            return [], None, "error", ["Orca session probe failed."]
+        try:
+            raw = session_monitor.probe_sessions(self._observed, metadata=bundle, roots=self._metadata.roots)
             sessions, observed = _sessions(raw, warnings)
+            self._metadata.observed(raw, sessions, now)
         except Exception:
             return [], None, "error", ["Orca session probe failed."]
+        warnings.update(self._metadata.warnings(now))
         if observed is None:
             return sessions, None, "unavailable", sorted(warnings)
         return sessions, observed, "partial" if warnings else "ok", sorted(warnings)
@@ -638,10 +711,19 @@ class Sampler:
         source, sessions, observed = self._session_source, self._frame["sessions"], self._observed
         # Start a due observation at the tick boundary. Variable host probe
         # duration must not push a six-second target into an extra base tick.
-        due = source.due(started)
-        if due:
-            sessions, observed, status, notes = self._observe_sessions()
+        # New Orca metadata, or metadata fetched for a local change, is observed at once.
+        cache_now = None
+        if self._metadata is not None:
+            cache_now = self._metadata.clock()
+            self._metadata.poll(cache_now)
+        due = source.due(started) or self._metadata is not None and self._metadata.urgent
+        result = self._observe_sessions(cache_now) if due else None
+        if result is None:
+            due = False
+        else:
+            sessions, observed, status, notes = result
             source = source.finish(started, stamp, time.monotonic(), status, notes)
+        metadata = self._metadata_status if self._metadata is None else self._metadata.status
         warnings = set(source.warnings)
         # An optional missing CLI leaves generic-only auto discovery healthy.
         warnings.discard(_OPTIONAL_ORCA_MISSING)
@@ -650,24 +732,27 @@ class Sampler:
         gpu.collect()  # A result from a previous tick can free the worker for this one.
         try:
             snapshot = cli.snapshot(self.state_dir, self._jobs or {}, include_gpu_processes=False,
-                                    history_cache=self._history_cache, gpu_probe=gpu)
+                                    history_cache=self._history_cache, gpu_probe=gpu,
+                                    cpu_window=self._cpu_window)
             host, aggregate, jobs, previous = _controlled(snapshot, warnings, gpu_devices=gpu.devices)
         except Exception:
             # Probes can fail independently. Never expose their exception text.
             warnings.add("Host and controlled job probe failed.")
+            self._cpu_window.reset()
             host, aggregate, jobs, previous = _host({}, set(), gpu_devices=gpu.devices or []), None, [], None
         processes, process_observed = [], None
         process_discovery = _process_discovery(self.discovery, self.process_scope)
-        if self._process_probe is not None:
+        if self._process_census is not None:
             try:
-                process_observed = self._process_probe(
-                    self._process_observed, rules=self._process_rules, scope=self.process_scope)
+                process_observed = self._process_census.observe()
                 processes, process_discovery = _processes(
                     process_observed, self.discovery, self.process_scope, warnings)
             except Exception:
                 warnings.add("Generic process discovery failed.")
                 process_observed = None
                 process_discovery["status"] = "unavailable"
+                # A failed observation drops every baseline: rates never bridge it.
+                self._process_census.reset()
         # Publish at most one completion per frame. If the earlier collect
         # already took one, leave even a fast second result for the next tick.
         if gpu.source is self._gpu_source:
@@ -676,7 +761,8 @@ class Sampler:
         if gpu.devices is not None:
             host["gpu"] = {"devices": gpu.devices}
         warnings.update(gpu.source.warnings)
-        if time.monotonic() - started > self.interval:
+        elapsed = time.monotonic() - started
+        if elapsed > self.interval:
             warnings.add("Sampling exceeded the target interval.")
         if previous is None and process_observed is None and not fresh_gpu and not (due and observed is not None):
             # Publish source failures even when the global sequence is held.
@@ -687,7 +773,9 @@ class Sampler:
                 old_host = {**old_host, "gpu": host["gpu"]}
             with self._lock:
                 self._session_source, self._gpu_source = source, gpu.source
+                self._metadata_status = metadata
                 self._gpu_in_flight = gpu.in_flight
+                self._gpu_mode = gpu.mode
                 self._frame = {**self._frame, "host": old_host, "sessions": sessions,
                                "session_sampling": source.report(started),
                                "sampling": {"status": "error", "warnings": sorted(warnings)}}
@@ -710,15 +798,32 @@ class Sampler:
         if self._event_id > MAX_EVENTS:
             warnings.add(f"Showing the latest {MAX_EVENTS} dashboard events.")
         frame["sampling"] = {"status": status, "warnings": sorted(warnings)}
+        live = getattr(gpu, "live_cpu_seconds", None)
+        frame["monitor"] = _accounting(elapsed, live() if live else 0.0)
         self._jobs, self._observed = previous, observed
         self._process_observed = process_observed
         with self._lock:
             self._session_source, self._gpu_source = source, gpu.source
+            self._metadata_status = metadata
             self._gpu_in_flight = gpu.in_flight
+            self._gpu_mode = gpu.mode
             self._frame, self._sampled = frame, started
 
+    def viewed(self):
+        # HTTP threads, after authentication. A store, never a lock or a probe.
+        if self._metadata is not None:
+            self._metadata.seen()
+
     def close(self):
-        self._gpu_probe.close()
+        try:
+            if self._metadata is not None:
+                self._metadata.close()  # bounded, kills only this cache's own CLI client
+        finally:
+            try:
+                self._gpu_probe.close()
+            finally:
+                if self._process_census is not None:
+                    self._process_census.close()
 
     def run(self, stopped):
         try:
@@ -846,6 +951,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._allowed():
             return
+        if self.path != _TESTS:  # Only an authenticated /api/snapshot keeps metadata refreshing.
+            self.server.sampler.viewed()
         try:
             source = self.server.limits if self.path == _TESTS else self.server.sampler
             body = json.dumps(source.read(), allow_nan=False, separators=(",", ":")).encode()
@@ -963,10 +1070,10 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 def serve(state_dir, *, port=8765, interval=2.0, session_interval=6.0, orca_cli=None, discovery="auto",
-          process_scope="user", agent_rules=None):
+          process_scope="user", agent_rules=None, metadata_interval=30.0):
     # The main sampler handles Ctrl-C and closes its GPU worker on unwind.
     sampler = Sampler(state_dir, interval, orca_cli, session_interval=session_interval, discovery=discovery,
-                      process_scope=process_scope, agent_rules=agent_rules)
+                      process_scope=process_scope, agent_rules=agent_rules, metadata_interval=metadata_interval)
     stopped = threading.Event()
     with DashboardServer(sampler, port) as server:
         def serve_http():

@@ -126,6 +126,9 @@ def parser():
                            help="target seconds between samples, default 2")
     dashboard.add_argument("--session-interval", type=seconds, default=6.0,
                            help="target seconds between Orca observations, default 6, at least --interval")
+    dashboard.add_argument("--session-metadata-interval", type=seconds, default=30.0,
+                           help="target seconds between Orca metadata refreshes while viewed, "
+                                "default 30, at least --session-interval")
     dashboard.add_argument("--orca-cli", type=_orca_path, metavar="PATH",
                            help="path to the Orca IDE CLI")
     dashboard.add_argument("--discovery", choices=("auto", "process", "orca"), default="auto",
@@ -246,8 +249,11 @@ def _observe_batches(batches, previous, *, boot=None, reuse_limits=True):
     return aggregate if verified else None
 
 
-def snapshot(state_dir, previous, *, include_gpu_processes=True, history_cache=None, gpu_probe=None):
+def snapshot(state_dir, previous, *, include_gpu_processes=True, history_cache=None, gpu_probe=None,
+             cpu_window=None):
     options = {} if gpu_probe is None else {"gpu_probe": gpu_probe}
+    if cpu_window is not None:
+        options["cpu_window"] = cpu_window
     host = monitor.probe_host(include_gpu_processes=include_gpu_processes, **options)
     jobs = (records.list_runs(state_dir) if history_cache is None
             else records.list_runs(state_dir, cache=history_cache))
@@ -378,16 +384,23 @@ def _render_processes(data, args):
 def processes(args):
     from . import process_monitor
     rules = process_monitor.load_rules(args.agent_rules)
-    previous = None
-    for _ in _ticks(args):
-        current = process_monitor.probe_processes(previous, rules=rules, scope=args.scope)
-        if args.json:
-            print(json.dumps(current, allow_nan=False), flush=True)
-        else:
-            if args.process_action == "monitor" and sys.stdout.isatty():
-                print("\033[H\033[2J", end="")
-            print(_render_processes(current, args), flush=True)
-        previous = current
+    # status is one fresh reference probe. monitor keeps one census for its lifetime.
+    census = process_monitor.Census(rules=rules, scope=args.scope) if args.process_action == "monitor" else None
+    try:
+        for _ in _ticks(args):
+            if census is None:
+                current = process_monitor.probe_processes(None, rules=rules, scope=args.scope)
+            else:
+                current = census.observe()
+            if args.json:
+                print(json.dumps(current, allow_nan=False), flush=True)
+            else:
+                if args.process_action == "monitor" and sys.stdout.isatty():
+                    print("\033[H\033[2J", end="")
+                print(_render_processes(current, args), flush=True)
+    finally:
+        if census is not None:
+            census.close()
 
 
 def _declared_labels(jobs):
@@ -412,8 +425,11 @@ def _declared_labels(jobs):
 
 def observe(args, state_dir):
     previous = {}
+    # A repeating monitor averages host CPU over each interval. A single status
+    # has no earlier reading and keeps the short measurement window.
+    window = monitor.CpuWindow() if hasattr(args, "interval") else None
     for _ in _ticks(args):
-        data = snapshot(state_dir, previous)
+        data = snapshot(state_dir, previous, cpu_window=window)
         if args.json:
             print(json.dumps(data, allow_nan=False), flush=True)
         else:
@@ -471,7 +487,8 @@ def main(argv=None):
             from . import dashboard
             dashboard.serve(state_dir, port=args.port, interval=args.interval,
                             session_interval=args.session_interval, orca_cli=args.orca_cli,
-                            discovery=args.discovery, process_scope=args.process_scope, agent_rules=args.agent_rules)
+                            discovery=args.discovery, process_scope=args.process_scope, agent_rules=args.agent_rules,
+                            metadata_interval=args.session_metadata_interval)
         elif args.action == "sessions":
             sessions(args, state_dir)
         elif args.action == "stop":

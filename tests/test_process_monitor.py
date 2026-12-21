@@ -1,10 +1,21 @@
-"""Synthetic procfs and rule files only. No live process, provider or controller."""
+"""Synthetic procfs and rule files only. No live process, provider or controller.
+
+One census check reads the live /proc of idle children it forks itself; it is opt-in.
+"""
 
 import copy
+import ctypes
+import errno
+import fcntl
 import json
 import os
+import shutil
+import signal
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -572,6 +583,747 @@ class RuleValidationTests(Fixture):
             self.snap(scope="other")
         with self.assertRaises(ValueError):
             self.snap(rules={})
+
+
+class CensusFixture(Fixture):
+    def census(self, **kwargs):
+        census = monitor.Census(proc_root=self.proc, **kwargs)
+        self.addCleanup(census.close)
+        return census
+
+    def observe(self, census):
+        self.clock.return_value += 2 * 10**9
+        snap = census.observe()
+        self.assertNotIn(SECRET, json.dumps(snap, allow_nan=False))
+        self.assertEqual(snap["schema"], "resource-monitor/process-observation-v1")
+        self.assertEqual(snap["coverage"]["returned"], len(snap["processes"]))
+        for row in snap["processes"]:
+            self.assertEqual(row["control_mode"], "observe_only")
+            self.assertRegex(row["process_key"], r"^[0-9a-f]{64}$")
+        for fd in census._open:
+            self.assertGreaterEqual(fd, monitor._KEPT_FLOOR)
+            self.assertTrue(fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC)
+        self.assertEqual(census.descriptors, len(census._open))
+        return snap
+
+    def rows(self, snap):
+        return {row["pid"]: row for row in snap["processes"]}
+
+    def long_stat(self, pid, *, comm="app", start=50, user=90, code=4096, args=8192):
+        # A 52-field record like Linux 3.5+, with address fields that change on exec.
+        fields = ["0"] * 50
+        fields[:2] = ["S", "1"]
+        fields[11:13] = [str(user), "10"]
+        fields[17], fields[19], fields[21] = "3", str(start), "4"
+        fields[23:26] = [str(code), str(code + 100), str(code + 200)]
+        fields[42:49] = [str(args + n) for n in range(7)]
+        (self.proc / str(pid) / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n")
+
+    def varied_tree(self):
+        self.node(10, comm="codex", exe="codex")
+        self.node(11, comm="claude", exe="other")
+        self.node(12, comm="codex", exe="claude")  # ambiguous
+        self.node(13, comm="node", exe="nodejs")  # argv rule
+        (self.node(14, comm="a ) b", pages=9) / "io").unlink()
+        directory = self.node(15, comm="bad\x1b[1m", threads=0)
+        (directory / "exe").unlink()
+        (directory / "ns/pid").unlink()
+        (self.node(16) / "status").unlink()  # unreadable
+        self.node(17, uid=os.getuid() + 1)  # another user (all-readable only)
+        (self.proc / "18").symlink_to(self.proc / "10")
+        (self.node(19, write=7) / "io").write_text("read_bytes: 1\nread_bytes: 2\nwrite_bytes: 3\n")
+        self.node(20, user=2**64, pages=2**63)
+
+
+class CensusDifferentialTests(CensusFixture):
+    def comparable(self, snap):
+        snap = copy.deepcopy(snap)
+        for key in ("timestamp_utc", "monotonic_ns"):
+            snap.pop(key)
+        snap["coverage"].pop("totals", None)
+        snap["coverage"].pop("omitted", None)
+        return snap
+
+    def test_first_observation_equals_reference_field_for_field(self):
+        self.varied_tree()
+        for scope in ("user", "all-readable"):
+            with self.subTest(scope=scope):
+                rules = self.rules(ARGV_RULE, builtin=True)
+                reference = monitor.probe_processes(rules=rules, scope=scope, proc_root=self.proc)
+                census = self.census(rules=rules, scope=scope)
+                first = census.observe()
+                self.assertEqual(self.comparable(first), self.comparable(reference))
+                self.assertEqual(json.dumps(first["processes"]), json.dumps(reference["processes"]))
+                self.assertTrue(first["processes"])
+                self.assertIn("process_unreadable", first["coverage"]["reasons"])
+
+    def test_processes_with_several_defects_are_classified_like_the_reference(self):
+        uid = os.getuid()
+        directory = self.node(11)
+        (directory / "stat").unlink()  # stat missing and status UIDs mixed
+        (directory / "status").write_text(f"Uid:\t{uid}\t{uid + 1}\t{uid}\t{uid}\n")
+        directory = self.node(12)  # status missing and stat naming another PID
+        (directory / "status").unlink()
+        (directory / "stat").write_text((directory / "stat").read_text().replace("12 (app)", "13 (app)"))
+        self.node(14)
+        for pids, reasons in (((11,), ["process_unreadable"]), ((12,), ["process_changed"]),
+                              ((11, 12), ["process_changed", "process_unreadable"])):
+            hidden = {11, 12} - set(pids)
+            for pid in hidden:
+                (self.proc / str(pid)).rename(self.base / str(pid))
+            with self.subTest(pids=pids):
+                reference = monitor.probe_processes(proc_root=self.proc)
+                census = self.census()
+                first = census.observe()
+                self.assertEqual(reference["coverage"]["reasons"], reasons)
+                self.assertEqual(self.comparable(first), self.comparable(reference))
+                self.assertEqual(census.descriptors, 2)  # only the valid process keeps descriptors
+            for pid in hidden:
+                (self.base / str(pid)).rename(self.proc / str(pid))
+
+    def test_second_observation_matches_reference_rates(self):
+        self.node(20, threads=2)
+        self.node(21, pages=17)
+        census = self.census()
+        before = self.observe(census)
+        self.node(20, user=350, system=50, read=320, write=4500, threads=4)
+        after = self.observe(census)
+        self.clock.return_value -= 2 * 10**9
+        reference = self.snap(before)
+        self.assertEqual(after["processes"], reference["processes"])
+        self.assertEqual(self.rows(after)[20]["metrics"]["cpu_percent_one_core"], 150)
+
+    def test_steady_state_reads_only_kept_descriptors(self):
+        rules = self.rules(ARGV_RULE)
+        self.node(11, exe="node")
+        self.node(12)
+        census = self.census(rules=rules)
+        self.observe(census)
+        self.assertEqual(census.descriptors, 4)
+        with (patch.object(monitor, "_read", wraps=monitor._read) as read,
+              patch.object(monitor, "_sample", wraps=monitor._sample) as sample,
+              patch.object(os, "open", wraps=os.open) as opened):
+            for _ in range(3):
+                self.node(11, exe="node", user=100 + 10 * _)
+                snap = self.observe(census)
+        sample.assert_not_called()
+        self.assertEqual({c.args[1] for c in read.call_args_list}, {"boot_id"})
+        self.assertNotIn("cmdline", [c.args[0] for c in opened.call_args_list])
+        self.assertEqual(self.rows(snap)[11]["agent_label"], "Script worker")
+        self.assertEqual(self.rows(snap)[11]["metrics"]["cpu_percent_one_core"], 5)
+
+
+class CensusLifecycleTests(CensusFixture):
+    def test_exit_and_unlisted_pid_retire_entries(self):
+        self.node(11)
+        self.node(12)
+        census = self.census()
+        self.observe(census)
+        self.assertEqual(census.descriptors, 4)
+        # Plain files stay readable after removal: the listing alone must retire them.
+        shutil.rmtree(self.proc / "12")
+        snap = self.observe(census)
+        self.assertEqual(list(self.rows(snap)), [11])
+        self.assertEqual(census.descriptors, 2)
+        self.assertEqual(snap["coverage"]["reasons"], [])
+        # Listed, then gone before its ownership check.
+        real = monitor._pids
+        shutil.rmtree(self.proc / "11")
+        with patch.object(monitor, "_pids", lambda root, issues: real(root, issues) + [11]):
+            snap = self.observe(census)
+        self.assertEqual(snap["processes"], [])
+        self.assertIn("process_changed", snap["coverage"]["reasons"])
+        self.assertEqual(census.descriptors, 0)
+
+    def test_pid_reuse_is_a_new_instance(self):
+        self.node(11, start=50)
+        census = self.census()
+        first = self.rows(self.observe(census))[11]
+        self.observe(census)
+        (self.proc / "11").rename(self.base / "old")  # the old instance keeps its open files
+        self.node(11, start=60, user=500)
+        row = self.rows(self.observe(census))[11]
+        self.assertNotEqual(row["process_key"], first["process_key"])
+        self.assertEqual(row["start_ticks"], 60)
+        self.assertIn("instance_changed", row["coverage"]["reasons"])
+        self.assert_unknown_rates(row)
+        self.assertEqual(census.descriptors, 2)
+        # Same directory rewritten with another start time is never the old instance either.
+        self.node(11, start=70)
+        row = self.rows(self.observe(census))[11]
+        self.assertEqual(row["start_ticks"], 70)
+        self.assertIn("instance_changed", row["coverage"]["reasons"])
+        self.assertEqual(self.rows(self.observe(census))[11]["metrics"]["cpu_percent_one_core"], 0)
+
+    def test_exec_is_detected_from_comm_and_address_fields(self):
+        self.node(11, comm="bash", exe="bash")
+        self.long_stat(11, comm="bash")
+        census = self.census()
+        self.assertEqual(self.rows(self.observe(census))[11]["recognition"]["status"], "none")
+        self.node(11, comm="codex", exe="codex")
+        self.long_stat(11, comm="codex", user=190)
+        with patch.object(monitor, "_sample", wraps=monitor._sample) as sample:
+            row = self.rows(self.observe(census))[11]
+        self.assertEqual(sample.call_count, 1)
+        self.assertEqual((row["comm"], row["agent_label"]), ("codex", "codex"))
+        # Same instance and key: rates continue across the exec, as in the reference.
+        self.assertEqual(row["metrics"]["cpu_percent_one_core"], 50)
+        # Same name, new address space (for example a re-exec of the same program).
+        self.node(11, comm="codex", exe="claude")
+        self.long_stat(11, comm="codex", code=8192)
+        with patch.object(monitor, "_sample", wraps=monitor._sample) as sample:
+            row = self.rows(self.observe(census))[11]
+        self.assertEqual(sample.call_count, 1)
+        self.assertEqual(row["recognition"]["status"], "ambiguous")
+        # Losing ptrace access zeroes the address fields: re-identified as well.
+        self.node(11, comm="codex", exe="codex")
+        self.long_stat(11, comm="codex", code=0, args=0)
+        with patch.object(monitor, "_sample", wraps=monitor._sample) as sample:
+            self.observe(census)
+        self.assertEqual(sample.call_count, 1)
+
+    def test_exec_during_identification_is_retried(self):
+        self.node(11)
+        self.long_stat(11)
+        sample = monitor._sample
+
+        def exec_midway(*args):
+            result = sample(*args)
+            self.long_stat(11, code=12288)
+            return result
+
+        census = self.census()
+        with patch.object(monitor, "_sample", exec_midway):
+            snap = self.observe(census)
+        self.assertEqual(snap["processes"], [])
+        self.assertIn("process_changed", snap["coverage"]["reasons"])
+        self.assertEqual(census.descriptors, 0)
+        self.assertEqual(len(self.observe(census)["processes"]), 1)
+
+    def test_periodic_revalidation_reruns_reference_checks(self):
+        rules = self.rules(ARGV_RULE)
+        directory = self.node(11, comm="node", exe="nodejs")
+        census = self.census(rules=rules, revalidate_seconds=8)
+        self.assertEqual(self.rows(self.observe(census))[11]["agent_label"], "Script worker")
+        (directory / "cmdline").write_bytes(b"node\0other.js\0")
+        with patch.object(monitor, "_sample", wraps=monitor._sample) as sample:
+            rows = [self.rows(self.observe(census))[11] for _ in range(4)]
+        # Revalidated once within 8 seconds; the changed argument match hands it to a full identification.
+        self.assertEqual(sample.call_count, 1)
+        self.assertEqual(rows[-1]["recognition"]["status"], "none")
+        self.assertTrue(all(row["metrics"]["cpu_percent_one_core"] == 0 for row in rows))
+        # The four-UID rule applies again whenever identity is re-read.
+        (directory / "status").write_text(f"Uid:\t{os.getuid()}\t{os.getuid() + 1}\t{os.getuid()}\t{os.getuid()}\n")
+        snaps = [self.observe(census) for _ in range(4)]
+        self.assertEqual(snaps[-1]["processes"], [])
+        self.assertIn("process_unreadable", snaps[-1]["coverage"]["reasons"])
+        self.assertEqual(census.descriptors, 0)
+
+    def due_now(self, census):
+        for entry in census._entries.values():
+            entry.due = 0
+
+    def test_light_revalidation_keeps_descriptors_and_reads_little(self):
+        rules = self.rules(ARGV_RULE)
+        self.node(11, comm="node", exe="nodejs")  # an argv_basename candidate
+        self.node(12)
+        census = self.census(rules=rules)
+        first = self.rows(self.observe(census))
+        kept = set(census._open)
+        self.due_now(census)
+        self.node(11, comm="node", exe="nodejs", user=190)
+        with (patch.object(monitor, "_sample", wraps=monitor._sample) as sample,
+              patch.object(monitor, "_read", wraps=monitor._read) as read,
+              patch.object(census, "_revalidate", wraps=census._revalidate) as revalidate):
+            rows = self.rows(self.observe(census))
+        sample.assert_not_called()
+        self.assertEqual(revalidate.call_count, 2)
+        self.assertEqual(set(census._open), kept)  # no new descriptors
+        self.assertEqual([c.args[1] for c in read.call_args_list].count("cmdline"), 1)  # the candidate only
+        self.assertEqual(rows[11]["agent_label"], "Script worker")
+        self.assertEqual(rows[11]["metrics"]["cpu_percent_one_core"], 50)  # the baseline continues
+        for pid in (11, 12):
+            self.assertEqual(rows[pid]["process_key"], first[pid]["process_key"])
+        self.assertTrue(all(entry.due > self.clock.return_value for entry in census._entries.values()))
+
+    def test_light_revalidation_hands_changes_to_full_identification(self):
+        self.node(11)
+        quiet = self.node(12)
+        (quiet / "io").unlink()
+        self.node(13)
+        self.long_stat(13)
+        census = self.census()
+        first = self.rows(self.observe(census))
+        self.assertEqual(census.descriptors, 5)
+        # 11: another executable with no change the per-sample signature can see.
+        (self.proc / "11/exe").unlink()
+        (self.proc / "11/exe").symlink_to(f"/{SECRET}/codex")
+        # 12: storage counters became readable.
+        (quiet / "io").write_text("read_bytes: 5\nwrite_bytes: 6\n")
+        # 13: an exec between the two reads of the kept stat.
+        namespace, done = monitor._namespace, []
+
+        def exec_midway(directory):
+            if not done and os.readlink(f"/proc/self/fd/{directory}").endswith("/13"):
+                done.append(True)
+                self.long_stat(13, code=12288)
+            return namespace(directory)
+
+        self.due_now(census)
+        with (patch.object(monitor, "_namespace", exec_midway),
+              patch.object(monitor, "_sample", wraps=monitor._sample) as sample):
+            snap = self.observe(census)
+        rows = self.rows(snap)
+        self.assertEqual(sorted(c.args[3] for c in sample.call_args_list), [11, 13])
+        self.assertEqual(snap["coverage"]["reasons"], ["partial_samples"])
+        self.assertEqual((rows[11]["agent_label"], rows[11]["recognition"]["status"]), ("codex", "matched"))
+        self.assertEqual(rows[12]["counters"]["read_bytes"], 5)
+        self.assertEqual(census._entries[13].signature[1:4], (b"12288", b"12388", b"12488"))
+        for pid in (11, 12, 13):
+            self.assertEqual(rows[pid]["process_key"], first[pid]["process_key"])
+            self.assertIsNotNone(rows[pid]["metrics"]["cpu_percent_one_core"])
+        self.assertEqual(census.descriptors, 6)
+
+    def test_revalidation_stays_spread_after_a_gap(self):
+        # 300 processes, 2 s ticks, 30 s period: the fair share is 20 revalidations per tick.
+        count, fair = 300, 20
+        for pid in range(100, 100 + count):
+            self.node(pid)
+        census = self.census()
+        self.observe(census)
+
+        def tick(seconds=2):
+            due = {pid: entry.due for pid, entry in census._entries.items()}
+            self.clock.return_value += (seconds - 2) * 10**9
+            self.observe(census)
+            self.assertEqual(len(census._entries), count)
+            # Identification and revalidation are the only steps that set a new due time.
+            return sum(entry.due != due[pid] for pid, entry in census._entries.items())
+
+        runs = [[tick() for _ in range(30)]]
+        for seconds in (45, 61):
+            # Every process is overdue after the gap: each is checked once, then spread again.
+            self.assertEqual(tick(seconds), count)
+            runs.append([tick() for _ in range(45)])
+        for ticks in runs:
+            self.assertLessEqual(max(ticks), fair * 5 // 4, ticks)
+            # Each process exactly once in every window of one period.
+            self.assertEqual({sum(ticks[i:i + 15]) for i in range(len(ticks) - 14)}, {count}, ticks)
+
+    def test_ownership_change_in_both_directions(self):
+        self.node(11)
+        census = self.census()
+        self.observe(census)
+        uid = os.getuid()
+        with patch.object(monitor.os, "getuid", return_value=uid + 1):
+            snap = self.observe(census)
+        self.assertEqual(snap["processes"], [])
+        self.assertEqual(snap["coverage"]["total_seen"], 0)
+        self.assertEqual(census.descriptors, 0)
+        with patch.object(monitor, "_sample", wraps=monitor._sample) as sample:
+            row = self.rows(self.observe(census))[11]
+        sample.assert_called_once()
+        self.assertEqual(row["coverage"]["reasons"], ["baseline"])
+        # In all-readable scope a changed owner re-identifies the process.
+        wide = self.census(scope="all-readable")
+        self.observe(wide)
+        real_stat = os.stat
+
+        def other_owner(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if path == "11":
+                values = list(info)
+                values[stat.ST_UID] += 1
+                return os.stat_result(values)
+            return info
+
+        with (patch.object(os, "stat", other_owner),
+              patch.object(monitor, "_sample", wraps=monitor._sample) as sample):
+            self.observe(wide)
+        sample.assert_called_once()
+
+    def test_boot_change_releases_everything(self):
+        self.node(11)
+        census = self.census()
+        self.observe(census)
+        self.boot.write_text("11111111-2222-3333-4444-555555555555")
+        row = self.rows(self.observe(census))[11]
+        self.assertEqual(row["coverage"]["reasons"], ["baseline"])
+        with patch.object(monitor, "_boot", side_effect=["11111111-2222-3333-4444-555555555555", "changed"]):
+            failed = self.observe(census)
+        self.assertEqual((failed["processes"], failed["boot_id"]), ([], None))
+        self.assertEqual(census.descriptors, 0)
+        self.boot.unlink()
+        missing_boot = self.observe(census)
+        self.assertIn("boot_unavailable", missing_boot["coverage"]["reasons"])
+        self.proc.rename(self.base / "hidden")
+        missing_proc = self.observe(census)
+        self.assertIn("proc_unavailable", missing_proc["coverage"]["reasons"])
+        self.assertEqual(census.descriptors, 0)
+        # A failed observation has no sums: unavailable, never zero.
+        for snap in (failed, missing_boot, missing_proc):
+            self.assertEqual((snap["coverage"]["totals"], snap["coverage"]["omitted"]), (None, None))
+
+    def test_reset_close_and_interrupted_observation(self):
+        self.node(11)
+        self.node(12)
+        census = self.census()
+        self.observe(census)
+        self.assertIsNotNone(self.rows(self.observe(census))[11]["metrics"]["cpu_percent_one_core"])
+        census.reset()
+        self.assertEqual(census.descriptors, 0)
+        self.assert_unknown_rates(self.rows(self.observe(census))[11])
+        for failure in (KeyboardInterrupt, RuntimeError):
+            sample = monitor._sample
+
+            def interrupt(root, directory, info, pid, *args):
+                if pid == 12:
+                    raise failure
+                return sample(root, directory, info, pid, *args)
+
+            census.reset()
+            with patch.object(monitor, "_sample", interrupt), self.assertRaises(failure):
+                self.observe(census)
+            self.assertEqual(census.descriptors, 0)
+            self.assertEqual(len(self.observe(census)["processes"]), 2)
+        with census:
+            pass
+        self.assertEqual(census.descriptors, 0)
+        with self.assertRaises(ValueError):
+            census.observe()
+        census.reset()
+        census.close()
+
+    def test_invalid_options(self):
+        for kwargs in ({"scope": "other"}, {"rules": {}}, {"revalidate_seconds": 0},
+                       {"revalidate_seconds": True}, {"revalidate_seconds": 3601}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.census(**kwargs)
+
+
+class CensusDescriptorTests(CensusFixture):
+    def test_budget_fallback_samples_with_transient_opens(self):
+        for pid in (11, 12, 13):
+            self.node(pid)
+        reference = self.snap()["processes"]
+        with patch.object(monitor, "_descriptor_budget", return_value=3):
+            census = self.census()
+        self.clock.return_value -= 2 * 10**9
+        self.assertEqual(self.observe(census)["processes"], reference)
+        self.assertEqual(census.descriptors, 2)
+        for pid in (11, 12, 13):
+            self.node(pid, user=190)
+        with patch.object(monitor, "_sample", wraps=monitor._sample) as sample:
+            snap = self.observe(census)
+        self.assertEqual(sorted(c.args[3] for c in sample.call_args_list), [12, 13])
+        self.assertEqual([row["metrics"]["cpu_percent_one_core"] for row in snap["processes"]], [50] * 3)
+        # A freed slot is taken by a process that was sampled transiently.
+        shutil.rmtree(self.proc / "11")
+        self.observe(census)
+        self.assertEqual(census.descriptors, 2)
+        self.assertIsNotNone(census._entries[12].stat_fd)
+
+    def test_descriptor_exhaustion_falls_back_without_leaks(self):
+        for pid in (11, 12):
+            self.node(pid)
+        census = self.census()
+        real, attempts = fcntl.fcntl, []
+
+        def no_high_numbers(fd, command, *args):
+            if command == fcntl.F_DUPFD_CLOEXEC:
+                attempts.append(fd)
+                raise OSError(errno.EMFILE, "exhausted")
+            return real(fd, command, *args)
+
+        before = len(os.listdir("/proc/self/fd"))
+        with patch.object(fcntl, "fcntl", no_high_numbers):
+            for _ in range(2):
+                snap = self.observe(census)
+        self.assertEqual(len(attempts), 2)  # one failed attempt per observation, not one per process
+        self.assertEqual(len(snap["processes"]), 2)
+        self.assertEqual(census.descriptors, 0)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        self.assertEqual(census._budget, 0)
+        # The budget is lowered for the rest of one observation only.
+        self.observe(census)
+        self.assertEqual(census.descriptors, 4)
+        self.assertEqual(census._budget, census._limit)
+
+    def test_interrupt_while_keeping_or_releasing_leaks_nothing(self):
+        self.node(11)
+        census = self.census()
+        real_close, real_fcntl, armed = os.close, fcntl.fcntl, []
+
+        def dup(fd, command, *args):
+            result = real_fcntl(fd, command, *args)
+            if command == fcntl.F_DUPFD_CLOEXEC and not armed:
+                armed.append(result)
+            return result
+
+        def close(fd):
+            real_close(fd)
+            if len(armed) == 1:  # the temporary descriptor of the first kept one
+                armed.append(fd)
+                raise KeyboardInterrupt
+
+        before = len(os.listdir("/proc/self/fd"))
+        with (patch.object(fcntl, "fcntl", dup), patch.object(os, "close", close),
+              self.assertRaises(KeyboardInterrupt)):
+            census.observe()
+        self.assertEqual(len(armed), 2)
+        self.assertEqual((census.descriptors, len(os.listdir("/proc/self/fd"))), (0, before))
+
+        class Interrupting(set):
+            def discard(self, fd):
+                super().discard(fd)
+                raise KeyboardInterrupt
+
+        self.observe(census)
+        kept = sorted(census._open)
+        census._open = Interrupting(kept)
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                census._release(kept[0])
+        finally:
+            census._open = set(census._open)
+        self.assertEqual(census._open, set(kept[1:]))
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before + len(kept) - 1)
+
+    def test_soft_limit_is_raised_only_as_far_as_needed(self):
+        need = monitor._KEPT_FLOOR + 2 * monitor._MAX_PIDS + monitor._KEPT_HEADROOM
+        infinity = monitor.resource.RLIM_INFINITY
+        for limits, raised, budget in (
+                ((1024, 4096), (4096, 4096), 4096 - monitor._KEPT_FLOOR - monitor._KEPT_HEADROOM),
+                ((1024, infinity), (need, infinity), 2 * monitor._MAX_PIDS),
+                ((1024, 1024), None, 0),
+                ((2**20, 2**20), None, 2 * monitor._MAX_PIDS),
+                ((infinity, infinity), None, 2 * monitor._MAX_PIDS)):
+            with (self.subTest(limits=limits),
+                  patch.object(monitor.resource, "getrlimit", return_value=limits),
+                  patch.object(monitor.resource, "setrlimit") as setrlimit):
+                self.assertEqual(monitor._descriptor_budget(), budget)
+                if raised:
+                    setrlimit.assert_called_once_with(monitor.resource.RLIMIT_NOFILE, raised)
+                else:
+                    setrlimit.assert_not_called()
+        with (patch.object(monitor.resource, "getrlimit", return_value=(2048, 8192)),
+              patch.object(monitor.resource, "setrlimit", side_effect=ValueError)):
+            self.assertEqual(monitor._descriptor_budget(), 2048 - monitor._KEPT_FLOOR - monitor._KEPT_HEADROOM)
+        with patch.object(monitor.resource, "getrlimit", side_effect=OSError):
+            self.assertEqual(monitor._descriptor_budget(), 0)
+
+
+LOW_LIMIT_CHILD = r"""
+import json, os, resource, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from delta_resource import process_monitor as monitor
+
+SOFT, FILLED = 1600, 1300
+with tempfile.TemporaryDirectory() as tmp:
+    proc = Path(tmp) / "proc"
+    (proc / "sys/kernel/random").mkdir(parents=True)
+    (proc / "sys/kernel/random/boot_id").write_text("00000000-1111-2222-3333-444444444444")
+    fields = ["S", "1"] + ["0"] * 15 + ["1", "0", "50", "0", "4"]
+    for pid in range(100, 140):
+        (proc / str(pid)).mkdir()
+        (proc / str(pid) / "stat").write_text(f"{pid} (app) " + " ".join(fields) + "\n")
+        (proc / str(pid) / "status").write_text("Uid:" + f"\t{os.getuid()}" * 4 + "\n")
+        (proc / str(pid) / "io").write_text("read_bytes: 1\nwrite_bytes: 2\n")
+    resource.setrlimit(resource.RLIMIT_NOFILE, (SOFT, SOFT))  # also the hard limit: no raise
+    census = monitor.Census(proc_root=proc)
+    reference = monitor.probe_processes(proc_root=proc)
+    filler = []  # the rest of this process now holds every number below FILLED
+    while (fd := os.open(os.devnull, os.O_RDONLY)) < FILLED:
+        filler.append(fd)
+    os.close(fd)
+    snaps = [census.observe() for _ in range(2)]
+    result = {
+        "budget": census._limit, "kept": census.descriptors, "highest": max(census._open),
+        "free": SOFT - (len(os.listdir("/proc/self/fd")) - 1),
+        "sampled": [snap["coverage"]["sampled"] for snap in snaps],
+        "reasons": sorted(set().union(*(snap["coverage"]["reasons"] for snap in snaps))),
+        "transient": sum(entry.stat_fd is None for entry in census._entries.values()),
+        "first_equals_reference": snaps[0]["processes"] == reference["processes"],
+    }
+    for fd in filler:
+        os.close(fd)
+    census.observe()  # the other descriptors are gone: the census keeps them all again
+    result["kept_after_release"] = census.descriptors
+    census.close()
+print(json.dumps(result))
+"""
+
+
+class CensusDescriptorLimitTests(unittest.TestCase):
+    def test_lowered_soft_limit_leaves_headroom_to_the_process(self):
+        # A real RLIMIT_NOFILE of 1600 in a child process whose other descriptors
+        # already take every number below 1300. The census budget (1600 - 1024 - 256
+        # = 320) assumes they stay below 1024, so only the per-descriptor guard keeps
+        # 256 numbers free: it keeps numbers below 1344 only (the scan's transient
+        # descriptors share that range) and samples the other processes with
+        # transient opens. Without the guard it kept 80, up to 1382.
+        root = Path(__file__).resolve().parents[1]
+        child = subprocess.run([sys.executable, "-B", "-c", LOW_LIMIT_CHILD, str(root)],
+                               capture_output=True, text=True, timeout=120)
+        self.assertEqual(child.returncode, 0, child.stderr[-2000:])
+        result = json.loads(child.stdout)
+        self.assertEqual(result["budget"], 320)
+        self.assertLess(result["highest"], 1600 - monitor._KEPT_HEADROOM)
+        self.assertGreaterEqual(result["free"], monitor._KEPT_HEADROOM)
+        self.assertTrue(30 <= result["kept"] <= 44 and result["kept"] % 2 == 0, result)
+        self.assertEqual((result["sampled"], result["transient"]), ([40, 40], 40 - result["kept"] // 2))
+        self.assertTrue(result["first_equals_reference"])
+        self.assertEqual(result["kept_after_release"], 80)  # no reset() needed (review P2)
+        self.assertFalse({"process_changed", "process_unreadable", "boot_changed"} & set(result["reasons"]))
+
+
+class CensusSelectionTests(CensusFixture):
+    def test_selection_and_totals_above_the_cap(self):
+        # 2 agents and 40 other processes; cap 18 leaves 16 slots: 8 by CPU, 4 by RSS,
+        # 2 by storage I/O and 2 by lowest PID.
+        self.node(900, comm="codex")
+        self.node(901, comm="claude")
+        others = range(100, 140)
+        for pid in others:
+            self.node(pid, pages=1)
+        census = self.census()
+        with patch.object(monitor, "_MAX_ROWS", 18):
+            first = self.observe(census)
+            totals = first["coverage"]["totals"]
+            self.assertEqual((totals["count"], totals["cpu_percent_one_core"]), (42, None))
+            self.assertEqual(totals["missing"], {"cpu_percent_one_core": 42, "rss_bytes": 0, "threads_count": 0})
+            self.assertEqual(totals["rss_bytes"], 42 * 4096 + 2 * 3 * 4096)
+            cpu = {pid: (pid * 7) % 40 for pid in others}  # distinct CPU deltas
+            for pid in others:
+                self.node(pid, user=90 + cpu[pid], pages=1 + (pid % 9 == 0) * (pid - 90),
+                          read=120 + (pid % 5 == 0) * (pid - 100) * 1000)
+            snap = self.observe(census)
+        pids = [row["pid"] for row in snap["processes"]]
+        top_cpu = sorted(others, key=lambda pid: (-cpu[pid], pid))[:8]
+        remaining = [pid for pid in others if pid not in top_cpu]
+        top_rss = sorted(remaining, key=lambda pid: (-(1 + (pid % 9 == 0) * (pid - 90)), pid))[:4]
+        remaining = [pid for pid in remaining if pid not in top_rss]
+        top_io = sorted(remaining, key=lambda pid: (-((pid % 5 == 0) * (pid - 100) * 1000), pid))[:2]
+        remaining = [pid for pid in remaining if pid not in top_io]
+        expected = [900, 901] + sorted(top_cpu + top_rss + top_io + remaining[:2])
+        self.assertEqual(pids, expected)
+        coverage = snap["coverage"]
+        self.assertEqual((coverage["sampled"], coverage["returned"]), (42, 18))
+        self.assertTrue(coverage["truncated"])
+        self.assertIn("row_limit", coverage["reasons"])
+        listed = sum(cpu[pid] for pid in pids if pid in cpu) / 2
+        self.assertEqual(coverage["totals"]["count"], 42)
+        self.assertAlmostEqual(coverage["totals"]["cpu_percent_one_core"], sum(cpu.values()) / 2)
+        self.assertEqual(coverage["omitted"]["count"], 24)
+        self.assertAlmostEqual(coverage["omitted"]["cpu_percent_one_core"], sum(cpu.values()) / 2 - listed)
+        self.assertEqual(coverage["omitted"]["missing"]["cpu_percent_one_core"], 0)
+        self.assertEqual(coverage["totals"]["threads_count"], 42 * 3)
+
+    def test_totals_sum_known_values_and_count_the_missing(self):
+        # A total is the exact sum of the values that exist; missing counts the rest, so the
+        # sum is a lower bound. Null only when no process has a value.
+        self.node(11)
+        self.node(12)
+        census = self.census()
+        first = self.observe(census)["coverage"]["totals"]
+        self.assertEqual((first["count"], first["cpu_percent_one_core"]), (2, None))
+        self.assertEqual(first["missing"]["cpu_percent_one_core"], 2)
+        self.node(11, user=190)
+        self.node(12, user=140)
+        self.node(13)  # new: no rate yet
+        self.node(14, pages=2**63)  # new, and its RSS is out of range
+        with patch.object(monitor, "_MAX_ROWS", 2):
+            snap = self.observe(census)
+        totals, omitted = snap["coverage"]["totals"], snap["coverage"]["omitted"]
+        self.assertEqual(totals, {
+            "count": 4, "cpu_percent_one_core": 75.0, "rss_bytes": 3 * 4 * 4096, "threads_count": 12,
+            "missing": {"cpu_percent_one_core": 2, "rss_bytes": 1, "threads_count": 0}})
+        self.assertEqual([row["pid"] for row in snap["processes"]], [11, 12])
+        self.assertEqual(omitted, {
+            "count": 2, "cpu_percent_one_core": None, "rss_bytes": 4 * 4096, "threads_count": 6,
+            "missing": {"cpu_percent_one_core": 2, "rss_bytes": 1, "threads_count": 0}})
+        # Nothing to add is an exact zero, not an unknown.
+        self.assertEqual(monitor._totals([]), {
+            "count": 0, "cpu_percent_one_core": 0, "rss_bytes": 0, "threads_count": 0,
+            "missing": {"cpu_percent_one_core": 0, "rss_bytes": 0, "threads_count": 0}})
+
+    def test_agents_alone_can_fill_the_cap(self):
+        for pid in (30, 20, 10):
+            self.node(pid, comm="codex")
+        self.node(15, comm="codex", exe="claude")
+        self.node(5)
+        with patch.object(monitor, "_MAX_ROWS", 3):
+            snap = self.observe(self.census())
+        self.assertEqual([row["pid"] for row in snap["processes"]], [10, 20, 30])
+        self.assertEqual(snap["coverage"]["omitted"]["count"], 2)
+
+
+@unittest.skipUnless(os.getenv("DELTA_RESOURCE_LIVE_TESTS") == "1", "opt in to a live /proc census check")
+class LiveCensusTests(unittest.TestCase):
+    """Idle children forked by this test are the only processes it creates or signals."""
+
+    def setUp(self):
+        self.children = []
+        self.addCleanup(self.reap)
+
+    def reap(self):
+        for pid in self.children:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for pid in self.children:
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+
+    def fork(self, action=None):
+        reader, writer = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(writer)
+                if os.read(reader, 1) and action:
+                    action()
+                while True:
+                    signal.pause()
+            finally:
+                os._exit(0)
+        os.close(reader)
+        self.children.append(pid)
+        return pid, writer
+
+    def test_live_first_observation_equals_reference_and_tracks_changes(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        idle, _ = self.fork()
+        quiet, hide = self.fork(lambda: libc.prctl(4, 0, 0, 0, 0))  # PR_SET_DUMPABLE 0
+        execs, go = self.fork(lambda: os.execv("/bin/sleep", ["sleep", "60"]))
+        time.sleep(0.2)
+        reference = monitor.probe_processes()
+        census = monitor.Census()
+        self.addCleanup(census.close)
+        first = census.observe()
+        ours = {row["pid"]: row for row in first["processes"] if row["pid"] in self.children}
+        self.assertEqual(set(ours), set(self.children))
+        expected = {row["pid"]: row for row in reference["processes"] if row["pid"] in self.children}
+        self.assertEqual(ours, expected)
+        self.assertGreaterEqual(min(census._open), monitor._KEPT_FLOOR)
+        kept = census.descriptors
+
+        os.write(hide, b"x")
+        os.write(go, b"x")
+        os.kill(idle, signal.SIGKILL)
+        os.waitpid(idle, 0)
+        self.children.remove(idle)
+        time.sleep(0.3)
+        rows = {row["pid"]: row for row in census.observe()["processes"]}
+        self.assertNotIn(idle, rows)
+        self.assertEqual((rows[execs]["comm"], rows[execs]["exe_basename"]), ("sleep", "sleep"))
+        self.assertEqual(rows[execs]["process_key"], ours[execs]["process_key"])
+        self.assertIsNone(rows[quiet]["counters"]["read_bytes"])  # io needs ptrace access now
+        self.assertLessEqual(census.descriptors, kept - 2)
 
 
 if __name__ == "__main__":

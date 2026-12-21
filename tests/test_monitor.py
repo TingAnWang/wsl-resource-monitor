@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from delta_resource import cli, dashboard, monitor, session_monitor
+from delta_resource import cli, dashboard, monitor, sampling, session_monitor
 
 
 _UUID = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -254,6 +254,71 @@ class HostTests(Fixture):
             host = monitor.probe_host()
         self.assertIsNone(host["cpu_percent_all_cores"])
 
+    def test_cpu_window_averages_since_previous_probe_without_sleeping(self):
+        window = monitor.CpuWindow()
+        # user, nice, system, idle, iowait, irq, softirq, steal
+        first, short, second, third = ((0, 0, 0, 100, 0, 0, 0, 0), (5, 0, 0, 105, 0, 0, 0, 0),
+                                       (30, 0, 10, 160, 0, 0, 0, 0), (30, 0, 10, 260, 0, 0, 0, 0))
+        with (patch.object(monitor, "_host_ticks", side_effect=[first, short, second, third]) as ticks,
+              patch.object(monitor.time, "sleep") as sleep):
+            initial = monitor.probe_host(cpu_window=window)
+            self.assertEqual(initial["cpu_percent_all_cores"], 50.0)  # short window: 5 busy of 10
+            self.assertEqual(sleep.call_count, 1)
+            self.assertEqual((window.ticks, window.monotonic_ns), (first, initial["monotonic_ns"]))
+            window.monotonic_ns -= 2_000_000_000
+            later = monitor.probe_host(cpu_window=window)
+            # 40 busy of 100 ticks since the first probe began. No second reading, no sleep.
+            self.assertEqual(later["cpu_percent_all_cores"], 40.0)
+            self.assertEqual(later["cpu_interval_ns"], later["monotonic_ns"] - window_start(initial))
+            self.assertEqual((sleep.call_count, ticks.call_count), (1, 3))
+            window.monotonic_ns -= 2_000_000_000
+            idle = monitor.probe_host(cpu_window=window)
+            self.assertEqual(idle["cpu_percent_all_cores"], 0.0)
+            self.assertEqual((sleep.call_count, ticks.call_count), (1, 4))
+        self.assertEqual((window.ticks, window.monotonic_ns), (third, idle["monotonic_ns"]))
+        self.assertNotIn("cpu_percent_all_cores", idle["reasons"])
+
+    def test_cpu_window_needs_same_boot_a_real_gap_and_valid_counters(self):
+        window = monitor.CpuWindow()
+        rows = iter([(0, 0, 0, 10, 0, 0, 0, 0), (1, 0, 0, 19, 0, 0, 0, 0),     # first probe, short window
+                     (2, 0, 0, 28, 0, 0, 0, 0), (4, 0, 0, 36, 0, 0, 0, 0),     # too soon, short window again
+                     (6, 0, 0, 44, 0, 0, 0, 0), (9, 0, 0, 51, 0, 0, 0, 0),     # another boot, short window
+                     (0, 0, 0, 1, 0, 0, 0, 0)])                               # counters went backwards
+        with patch.object(monitor, "_host_ticks", side_effect=lambda: next(rows)), \
+                patch.object(monitor.time, "sleep") as sleep:
+            self.assertEqual(monitor.probe_host(cpu_window=window)["cpu_percent_all_cores"], 10.0)
+            # Less than the minimum window since the previous probe.
+            self.assertEqual(monitor.probe_host(cpu_window=window)["cpu_percent_all_cores"], 20.0)
+            window.monotonic_ns -= 2_000_000_000
+            window.boot_id = "00000000-0000-4000-8000-000000000001"
+            self.assertEqual(monitor.probe_host(cpu_window=window)["cpu_percent_all_cores"], 30.0)
+            self.assertEqual(sleep.call_count, 3)
+            window.monotonic_ns -= 2_000_000_000
+            backwards = monitor.probe_host(cpu_window=window)
+            self.assertIsNone(backwards["cpu_percent_all_cores"])
+            self.assertIn("cpu_percent_all_cores", backwards["reasons"])
+            self.assertEqual(sleep.call_count, 3)
+        # The latest valid reading still starts the next interval.
+        self.assertEqual(window.ticks, (0, 0, 0, 1, 0, 0, 0, 0))
+
+    def test_cpu_window_is_cleared_by_an_unreadable_counter_or_boot(self):
+        window = monitor.CpuWindow()
+        with patch.object(monitor.time, "sleep"):
+            monitor.probe_host(cpu_window=window)
+            self.assertIsNotNone(window.ticks)
+            (self.proc / "stat").unlink()
+            failed = monitor.probe_host(cpu_window=window)
+        self.assertIsNone(failed["cpu_percent_all_cores"])
+        self.assertEqual((window.ticks, window.monotonic_ns, window.boot_id), (None, None, None))
+        _write(self.proc, {"stat": "cpu 20 1 14 30 13 1 2 15 9 2"})
+        with patch.object(monitor.time, "sleep"), patch.object(monitor, "_boot_id", side_effect=OSError(5, "gone")):
+            monitor.probe_host(cpu_window=window)
+        self.assertIsNone(window.ticks)
+
+
+def window_start(host):
+    return host["monotonic_ns"] - 2_000_000_000
+
 
 class GpuTests(Fixture):
     def setUp(self):
@@ -272,7 +337,9 @@ class GpuTests(Fixture):
         self.popen.side_effect = [dashboard_child, default_child, self.child(f"{_UUID}, 42, 23\n".encode())]
         with (patch.object(cli.records, "list_runs", return_value=[]) as listing,
               patch.object(session_monitor, "probe_sessions", side_effect=OSError),
-              patch.object(monitor.time, "sleep")):
+              patch.object(session_monitor, "fetch_metadata", return_value=None),
+              patch.object(monitor.time, "sleep"),
+              patch.object(dashboard, "GpuStream", lambda *args: sampling.GpuProbe(*args[:3]))):
             sampler = dashboard.Sampler(self.root, 2)
             self.addCleanup(sampler.close)
             listing.side_effect = lambda *a, **kw: self.wait_for_gpu(sampler) or []

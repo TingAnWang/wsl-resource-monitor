@@ -1,5 +1,6 @@
 """Offline release checks. No system packages, user install or service launches."""
 
+from contextlib import ExitStack
 import errno
 import hashlib
 import http.client
@@ -26,9 +27,14 @@ from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
+RUNNING_JOBS = install.running_jobs
+# systemctl --user list-units lines: two live job units, two that use no files.
+UNITS = [f"delta-resource-{c * 32}.service loaded {state} Delta Resource job {c * 32}\n"
+         for c, state in (("a", "active running"), ("b", "deactivating stop-post"),
+                          ("c", "inactive dead"), ("d", "failed failed"))]
 
 
 class DistributionTests(unittest.TestCase):
@@ -42,6 +48,12 @@ class DistributionTests(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.base), PYTHONPATH=str(self.base),
                         WSL_RESOURCE_STATE_DIR=str(self.state), ORCA_CLI_COMMAND=str(self.base / "absent"))
         self.env.pop("DELTA_RESOURCE_STATE_DIR", None)
+        self.env.pop("XDG_CACHE_HOME", None)  # the uninstaller removes only the fixture's cache
+        # Never ask this machine's user manager about running jobs. Installer
+        # subprocesses cannot reach one and say so; in-process changes see none.
+        self.env["XDG_RUNTIME_DIR"] = str(self.base / "no user manager")
+        self.env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        self.enterContext(patch.object(install, "running_jobs", return_value=0))
 
     def invoke(self, *cmd, codes=(0,)):
         result = subprocess.run(cmd, cwd=self.base, env=self.env, capture_output=True,
@@ -72,7 +84,9 @@ class DistributionTests(unittest.TestCase):
             sys.path.insert(0, str(Path(sys.argv[0]).resolve().parents[1]))
             from delta_resource import process_monitor
             probe = partial(process_monitor.probe_processes, proc_root="proc")
+            census = partial(process_monitor.Census, proc_root="proc")
             with (patch.object(process_monitor, "probe_processes", probe),
+                  patch.object(process_monitor, "Census", census),
                   patch("shutil.which", return_value=None),
                   patch("subprocess.Popen", side_effect=FileNotFoundError("offline fixture"))):
                 runpy.run_path(sys.argv[0], run_name="__main__")
@@ -114,8 +128,14 @@ class DistributionTests(unittest.TestCase):
                      "tests/test_history_cache.py", "tests/test_observation_batch.py",
                      "delta_resource/process_monitor.py", "tests/test_capabilities.py",
                      "tests/test_process_monitor.py", "tests/test_process_cli.py",
-                     "tests/test_process_dashboard.py", "tests/test_process_capabilities.py"):
+                     "tests/test_process_dashboard.py", "tests/test_process_capabilities.py",
+                     "delta_resource/gpu_stream.py", "delta_resource/session_cache.py"):
             self.assertIn(name, files)
+        # Every product test ships. Kept in the development tree only: a review-time
+        # installer test, and the verbatim 0.7.1 gate that test_gate.py compares against.
+        written = {f"tests/{path.name}" for path in (ROOT / "tests").iterdir() if path.is_file()}
+        self.assertEqual({name for name in files if name.startswith("tests/")},
+                         written - {"tests/test_distribution_review.py", "tests/gate_85e29ee.py"})
         for name in files.keys() - set(install.RUNTIME) - {"bin/delta-resource", "examples/agents.toml"}:
             if "/" in name:
                 self.assertRegex(name, r"^(docs/[A-Z_]+\.md|tests/test_[a-z_]+\.(py|js)|scripts/build_release\.py)$")
@@ -268,13 +288,192 @@ class DistributionTests(unittest.TestCase):
         self.assertTrue(report["coverage"]["observation_log"]["present"])
         root = self.generation()
         extra = [self.prefix / "bin/other", self.prefix / "lib/other", root / "delta_resource/other"]
+        cache = self.base / ".cache/wsl-resource/orca-cli"
+        (cache / "v22").mkdir(mode=0o700, parents=True)
+        (cache / "v22/entry").write_text("compiled")
+        extra.append(self.base / ".cache/wsl-resource/other")
+        (cache / "v22/link").symlink_to(extra[0])
         for path in extra:
             path.write_text("unrelated")
-        self.installer("--uninstall")
+        self.assertIn("compile cache", self.installer("--uninstall").stdout)
+        self.assertFalse(cache.exists())
         self.assertEqual({p: p.read_bytes() for p in self.state.rglob("*") if p.is_file()}, history)
         self.assertEqual([p.read_text() for p in extra], ["unrelated"] * len(extra))
         self.assertFalse(self.tool.exists())
         self.assertFalse((root / install.MARKER).exists())
+
+    def test_uninstall_removal_cannot_be_redirected_by_a_swapped_path(self):
+        base, victim = self.base / "cache", self.base / "victim"
+        (base / "wsl-resource/orca-cli/v22").mkdir(parents=True)
+        (victim / "orca-cli").mkdir(parents=True)
+        (victim / "orca-cli/keep").write_text("unrelated")
+        real_rmtree, real_open = install.shutil.rmtree, install.os.open
+
+        def swap():
+            (base / "wsl-resource").rename(base / "moved")
+            (base / "wsl-resource").symlink_to(victim)
+
+        def rmtree(*args, **kwargs):  # another user swaps the path after the checks
+            swap()
+            return real_rmtree(*args, **kwargs)
+
+        with patch.object(install.shutil, "rmtree", rmtree):
+            self.assertTrue(install.remove_cache(base / "wsl-resource/orca-cli"))
+        self.assertEqual((victim / "orca-cli/keep").read_text(), "unrelated")
+        self.assertFalse((base / "moved/orca-cli").exists())  # the checked directory lost its cache
+        (base / "wsl-resource").unlink()
+        (base / "moved").rename(base / "wsl-resource")
+        (base / "wsl-resource/orca-cli").mkdir()
+
+        def opened(name, flags, *args, **kwargs):  # swapped before the parent is opened
+            if name == "wsl-resource":
+                swap()
+            return real_open(name, flags, *args, **kwargs)
+
+        with patch.object(install.os, "open", opened), self.assertRaisesRegex(ValueError, "unexpected"):
+            install.remove_cache(base / "wsl-resource/orca-cli")
+        self.assertEqual((victim / "orca-cli/keep").read_text(), "unrelated")
+        self.assertTrue((base / "moved/orca-cli").is_dir())
+
+    def test_uninstall_keeps_a_compile_cache_in_a_shared_base(self):
+        base = self.base / "shared"
+        (base / "wsl-resource/orca-cli").mkdir(parents=True)
+        base.chmod(0o777)
+        self.addCleanup(base.chmod, 0o700)
+        with self.assertRaisesRegex(ValueError, "others can change"):
+            install.remove_cache(base / "wsl-resource/orca-cli")
+        self.assertTrue((base / "wsl-resource/orca-cli").is_dir())
+
+    def test_uninstall_keeps_an_unexpected_compile_cache(self):
+        target = self.base / "elsewhere"
+        target.mkdir()
+        (target / "keep").write_text("unrelated")
+        parent = self.base / "cache/wsl-resource"
+        parent.mkdir(parents=True)
+        with patch.dict(os.environ, XDG_CACHE_HOME=str(self.base / "cache")):
+            self.assertEqual(install.compile_cache(), parent / "orca-cli")
+            self.assertFalse(install.remove_cache(install.compile_cache()))
+            (parent / "orca-cli").symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "unexpected"):
+                install.remove_cache(install.compile_cache())
+        with patch.dict(os.environ, XDG_CACHE_HOME="relative"):
+            self.assertEqual(install.compile_cache(), Path.home() / ".cache/wsl-resource/orca-cli")
+        self.assertEqual((target / "keep").read_text(), "unrelated")
+
+    def fake_manager(self):
+        """Ask a stand-in systemctl, which logs its arguments, instead of the user manager."""
+        script, calls = self.base / "fake-systemctl", self.base / "fake-systemctl.calls"
+        self.enterContext(patch.object(install, "SYSTEMCTL", str(script)))
+        self.enterContext(patch.object(install, "running_jobs", RUNNING_JOBS))
+        self.answer("")
+        return calls
+
+    def answer(self, output, code=0, *, form="%s"):
+        script, calls = self.base / "fake-systemctl", self.base / "fake-systemctl.calls"
+        script.write_text(f'#!/bin/sh\necho "$@" >> {shlex.quote(str(calls))}\n'
+                          f"printf {shlex.quote(form)} {shlex.quote(output)}\nexit {code}\n")
+        script.chmod(0o700)
+
+    def contents(self):
+        return {p: p.read_bytes() for p in self.prefix.rglob("*") if p.is_file()}
+
+    def test_running_jobs_refuse_replacement_and_removal_until_overridden(self):
+        self.installer()
+        root, before = self.generation(), self.contents()
+        calls = self.fake_manager()
+        self.answer("".join(UNITS))
+        for uninstall in (False, True):
+            with self.assertRaisesRegex(install.RunningJobs, "^2 controlled jobs are still running.*"
+                                        "wsl-resource stop JOB_ID.*--ignore-running-jobs"):
+                install.change(self.prefix, uninstall)
+        self.assertEqual(self.contents(), before)  # Refused after the ownership checks, before any change.
+        asked = calls.read_text().splitlines()
+        self.assertEqual(len(asked), 2)
+        self.assertIn("--user", asked[0].split())
+        self.assertEqual(asked[0].split()[-1], "delta-resource-*.service")
+        for uninstall in (False, True):
+            with io.StringIO() as err, patch.object(sys, "stderr", err):
+                install.change(self.prefix, uninstall, ignore_jobs=True)
+                self.assertRegex(err.getvalue(), "^Warning: 2 controlled jobs are still running")
+        self.assertFalse(root.exists())
+        self.assertFalse(self.tool.exists())
+        self.assertFalse(list((self.prefix / "lib").iterdir()))
+
+    def test_fresh_install_asks_nothing_and_no_running_job_is_quiet(self):
+        calls = self.fake_manager()
+        self.answer("".join(UNITS))
+        install.change(self.prefix, False)  # Nothing is removed, so live jobs do not matter.
+        self.assertFalse(calls.exists())
+        for output in ("", "".join(UNITS[2:]), "\u25cf " + UNITS[3]):
+            self.answer(output)
+            with io.StringIO() as err, patch.object(sys, "stderr", err):
+                install.change(self.prefix, False)
+                self.assertEqual(err.getvalue(), "")
+        self.assertEqual(len(calls.read_text().splitlines()), 3)
+        self.assertEqual(self.invoke(self.tool, "--version").stdout.strip(), VERSION)
+
+    def test_unknown_manager_answer_continues_with_a_notice(self):
+        self.installer()
+        self.fake_manager()
+        cases = [("answer", "", 1), ("answer", "garbage\n", 0),
+                 ("answer", UNITS[0].replace("a" * 32, "x"), 0), ("bytes", "\\377\\n", 0),
+                 ("missing", None, None), ("timeout", None, None)]
+        for case, output, code in cases:
+            with self.subTest(case=case, output=output, code=code), ExitStack() as stack:
+                if case == "answer":
+                    self.answer(output, code)
+                elif case == "bytes":  # Not UTF-8.
+                    self.answer("", code, form=output)
+                elif case == "missing":
+                    stack.enter_context(patch.object(install, "SYSTEMCTL", str(self.base / "absent")))
+                else:
+                    stack.enter_context(patch.object(install.subprocess, "run", side_effect=(
+                        subprocess.TimeoutExpired("systemctl", 10))))
+                self.assertIsNone(install.running_jobs())
+                err = stack.enter_context(io.StringIO())
+                stack.enter_context(patch.object(sys, "stderr", err))
+                install.change(self.prefix, False)
+                self.assertIn("Could not check for running controlled jobs", err.getvalue())
+        with io.StringIO() as err, patch.object(sys, "stderr", err):
+            install.change(self.prefix, True)
+            self.assertIn("Could not check", err.getvalue())
+        self.assertFalse(self.tool.exists())
+
+    def test_installer_command_refuses_while_jobs_run(self):
+        self.installer()
+        self.fake_manager()
+        self.answer(UNITS[0])
+        # main() removes the compile cache too: keep it inside this fixture.
+        self.enterContext(patch.object(install, "compile_cache",
+                                       return_value=self.base / ".cache/wsl-resource/orca-cli"))
+
+        def main(*args):
+            argv = ["install.py", "--prefix", str(self.prefix), "--uninstall", *args]
+            with io.StringIO() as out, io.StringIO() as err, patch.object(sys, "argv", argv), \
+                    patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+                try:
+                    install.main()
+                    code = 0
+                except SystemExit as exit:
+                    code = exit.code
+                return code, err.getvalue()
+
+        code, err = main()
+        self.assertEqual(code, 2)
+        self.assertIn("1 controlled job is still running", err)
+        self.assertTrue(self.tool.exists())
+        code, err = main("--ignore-running-jobs")
+        self.assertEqual(code, 0)
+        self.assertIn("Warning: 1 controlled job is still running", err)
+        self.assertFalse(self.tool.exists())
+
+    def test_job_unit_pattern_matches_the_launcher(self):
+        from delta_resource import backend
+        job = "0123456789abcdef" * 2
+        self.assertRegex(job, backend.HEX_ID)
+        self.assertTrue(install.JOB_UNIT.fullmatch(backend.unit_name(job)))
+        self.assertTrue(backend.unit_name(job).startswith(backend.JOB_PREFIX))
+        self.assertFalse(install.JOB_UNIT.fullmatch(backend.SLICE))
 
     def test_state_resolution_preserves_legacy_store_and_refuses_ambiguity(self):
         home = self.base / "private state"
@@ -452,7 +651,7 @@ class DistributionTests(unittest.TestCase):
             change.return_value = self.tool
             with patch("builtins.print"):
                 install.main()
-        change.assert_called_once_with(Path.home() / ".local", False)
+        change.assert_called_once_with(Path.home() / ".local", False, ignore_jobs=False)
 
     def test_unsafe_path_refusal(self):
         for path in (Path("relative"), self.prefix / "../escape", self.prefix / "bad%name",

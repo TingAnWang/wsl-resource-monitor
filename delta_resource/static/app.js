@@ -35,10 +35,12 @@
   const rate = value => known(value) ? bytes(value) + "/s" : dash;
   const identifier = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : dash;
 
+  // One formatter for every date label. Building one per call dominated a poll.
+  const dayFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
   function time(timestamp, date = false) {
     const d = new Date(timestamp);
     if (!timestamp || !Number.isFinite(d.getTime())) return dash;
-    const prefix = date ? d.toLocaleDateString("en-US", { month: "short", day: "numeric" }) + " · " : "";
+    const prefix = date ? dayFormat.format(d) + " · " : "";
     return prefix + [d.getHours(), d.getMinutes(), d.getSeconds()].map(pad).join(":");
   }
 
@@ -71,6 +73,13 @@
     button.setAttribute("aria-pressed", String(selected));
   }
 
+  // A new or replaced agent is withheld until Orca metadata fetched at least
+  // 10 s after it started confirms it (reason code metadata_stale). That is
+  // normal, not a failure. A frame without reason codes (an older server)
+  // still carries the server's fixed sentence for that reason.
+  const confirming = "Waiting for current Orca metadata.";
+  const confirmingNote = "Waiting for Orca to confirm this new or replaced agent, normally about 10 s after it starts.";
+
   // Normalize scopes separately. A session label is never evidence of job ownership.
   function workload(row, job) {
     const inconsistent = job && (row.record_consistent === false || row.status === "inconsistent");
@@ -82,21 +91,42 @@
     const source = !inconsistent && job && (
       (row.limits_source === "verified_receipt" && archived && "Verified receipt") ||
       (row.limits_source === "live_kernel" && !archived && "Kernel limits"));
+    const coverage = list(row.coverage).filter(validText);
+    const waiting = !job && row.mapping_status === "unavailable" &&
+      (Array.isArray(row.reasons) ? row.reasons.includes("metadata_stale") : coverage.includes(confirming));
     return {
       key: (job ? "job/" : "session/") + row.id, job, active, archived, inconsistent,
       id: row.id, name: row.name || row.id, session: job ? row.session_id : null,
       instance: !job && validText(row.instance_key) && row.instance_key.trim() ? row.instance_key : null, source,
-      state: inconsistent ? "inconsistent" : words(job ? row.outcome || row.status : row.mapping_status),
+      state: inconsistent ? "inconsistent" : waiting ? "waiting for confirmation" :
+        words(job ? row.outcome || row.status : row.mapping_status),
       metrics: (active || archived) && row.metrics || {},
       limits: source && row.limits || {},
-      coverage: list(row.coverage).filter(validText)
+      coverage: waiting ? coverage.map(note => note === confirming ? confirmingNote : note) : coverage
     };
   }
+
+  // The history keeps up to 512 rows in each of 180 frames. Share what does
+  // not change between consecutive frames: one frozen empty list, a bounded
+  // set of fixed note sentences, and the identity strings of a row whose PID
+  // and full instance key both match the previous frame. A PID alone never
+  // shares anything, so a reused PID still gets its own key.
+  const none = Object.freeze([]);
+  const sentences = new Map();
+  const sentence = text => sentences.get(text) ??
+    (sentences.size < 256 ? (sentences.set(text, text), text) : text);
+  const noteList = value => {
+    const items = list(value).filter(validText);
+    return items.length ? items.map(sentence) : none;
+  };
+  let identities = new Map();
 
   // A PID locates a row within one sample. Pin selections and join history
   // only with the stronger instance identity. Unkeyed readings stand alone.
   function processSample(data) {
     const info = data.process_discovery;
+    const previous = identities;
+    identities = new Map();
     if (!info && !Array.isArray(data.processes)) return null;
     const raw = list(data.processes);
     const status = info?.status || (Array.isArray(data.processes) ? "ok" : "unavailable");
@@ -110,18 +140,24 @@
           duplicates.add(pid);
           continue;
         }
-        const instance = validText(item.instance_key) && item.instance_key.trim() ? item.instance_key : null;
+        const claimed = validText(item.instance_key) && item.instance_key.trim() ? item.instance_key : null;
+        const prior = claimed && previous.get(pid);
+        const same = prior && prior.instance === claimed ? prior : null;
+        const instance = same ? same.instance : claimed;
         const recognition = ["matched", "ambiguous", "none"].includes(item.recognition_status) ?
           item.recognition_status : "unavailable";
         const source = item.recognition_source === "builtin" ? "Built-in" :
           item.recognition_source === "custom" ? "Custom" : "Unknown";
-        const label = recognition === "matched" && validText(item.agent_label) ? item.agent_label : null;
+        const rawLabel = recognition === "matched" && validText(item.agent_label) ? item.agent_label : null;
+        const label = same && same.label === rawLabel ? same.label : rawLabel;
+        const rawName = validText(item.name) ? item.name : "Unnamed process";
+        const name = same && same.name === rawName ? same.name : rawName;
+        const key = same ? same.key : "process/" + pid + (instance ? "/id/" + instance : "/frame/" + data.sequence);
+        if (instance) identities.set(pid, { instance, key, name, label });
         const m = item.metrics || {};
         rows.set(pid, {
-          key: "process/" + pid + (instance ? "/id/" + instance : "/frame/" + data.sequence),
-          process: true, active: true, instance, pid, ppid: item.ppid, uid: item.uid,
-          name: validText(item.name) ? item.name : "Unnamed process",
-          recognition, source, label, coverage: list(item.coverage).filter(validText),
+          key, process: true, active: true, instance, pid, ppid: item.ppid, uid: item.uid,
+          name, recognition, source, label, coverage: noteList(item.coverage),
           metrics: {
             cpu_percent_one_core: m.cpu_percent_one_core, cpu_percent_machine: m.cpu_percent_machine,
             memory_bytes: m.memory_bytes, tasks: m.tasks, read_bytes_per_second: m.read_bytes_per_second,
@@ -136,8 +172,36 @@
     return {
       rows, status, mode: info?.mode, scope: info?.scope, notes,
       seen: info?.total_seen, sampled: info?.sampled, returned: info?.returned,
-      truncated: info?.truncated === true || raw.length > processCap
+      truncated: info?.truncated === true || raw.length > processCap,
+      totals: processTotals(info?.totals), omitted: processTotals(info?.omitted)
     };
+  }
+
+  // Census sums over every sampled process (totals) or the sampled processes
+  // left out of the rows (omitted). An absent field (an older server) stays
+  // undefined. A null or malformed object is unavailable, never zero. A sum
+  // is null when no counted process has the value. A sum with a missing
+  // count above zero, or an unknown one, is only a lower bound.
+  function processTotals(value) {
+    if (value === undefined) return undefined;
+    if (!value || typeof value !== "object" || !Number.isSafeInteger(value.count) || value.count < 0) return null;
+    const missing = value.missing && typeof value.missing === "object" ? value.missing : {};
+    const sum = field => ({
+      value: known(value[field]) ? value[field] : null,
+      missing: Number.isSafeInteger(missing[field]) && missing[field] >= 0 ? missing[field] : null
+    });
+    return { count: value.count, cpu: sum("cpu_percent_one_core"), memory: sum("memory_bytes"), tasks: sum("tasks") };
+  }
+
+  function totalParts(totals) {
+    const part = (label, sum, format) => {
+      if (sum.value === null) return label + " unavailable";
+      if (sum.missing === 0) return label + " " + format(sum.value);
+      return label + " at least " + format(sum.value) +
+        (sum.missing ? " (" + number(sum.missing) + " not measured)" : "");
+    };
+    return [part("CPU", totals.cpu, v => percent(v) + " / core"), part("RSS", totals.memory, bytes),
+      part("Threads", totals.tasks, number)];
   }
 
   // Device indexes can change. Give ambiguous or unkeyed rows a reference
@@ -196,7 +260,20 @@
     };
     if (name === "session") {
       source.rows = !usable ? [] : same && previous.usable ? previous.rows : workloads(data.sessions, false);
+      // Orca metadata has its own age, which keeps growing between polls.
+      const metaAge = info?.metadata_age_seconds;
+      let metaAt = known(metaAge) ? now - metaAge * 1000 : null;
+      if (metaAt !== null && previous?.metadataAt != null && previous.metadataSequence === info?.metadata_sequence) {
+        metaAt = Math.min(metaAt, previous.metadataAt);
+      }
+      source.metadataStatus = ["waiting", "ok", "partial", "unavailable", "error", "disabled"]
+        .includes(info?.metadata_status) ? info.metadata_status : null;
+      source.metadataSequence = info?.metadata_sequence;
+      source.metadataAt = metaAt;
+      source.metadataAge = metaAt === null ? null : (now - metaAt) / 1000;
+      source.metadataInterval = known(info?.metadata_interval_seconds) ? info.metadata_interval_seconds : null;
     } else {
+      source.mode = ["stream", "oneshot"].includes(info?.mode) ? info.mode : null;
       source.inFlight = info?.in_flight === true;
       source.timeout = info?.probe_timeout_seconds;
       source.devices = !usable ? [] : same && previous.usable ? previous.devices : gpuDevices(data);
@@ -204,17 +281,65 @@
     return source;
   }
 
+  // The server resends up to 96 events with every frame. Keep one object per
+  // event while its ID and content stay the same.
+  let eventObjects = new Map();
+  function shareEvents(items) {
+    const previous = eventObjects;
+    eventObjects = new Map();
+    return items.map(e => {
+      const old = validText(e.id) ? previous.get(e.id) : null;
+      const item = old && old.message === e.message && old.timestamp_utc === e.timestamp_utc &&
+        old.severity === e.severity && old.scope_id === e.scope_id ? old : e;
+      if (validText(e.id)) eventObjects.set(e.id, item);
+      return item;
+    });
+  }
+
+  // The dashboard's own cumulative counters. Absent (an older server) stays
+  // undefined; null or malformed is unavailable.
+  function monitorSample(value) {
+    if (value === undefined) return undefined;
+    if (!value || typeof value !== "object") return null;
+    return {
+      cpu: known(value.cpu_seconds) && known(value.children_cpu_seconds) ?
+        value.cpu_seconds + value.children_cpu_seconds : null,
+      rss: known(value.rss_bytes) ? value.rss_bytes : null
+    };
+  }
+
+  // CPU of the server and its children over up to the last 30 s of retained
+  // frames, as a share of one core, and the server's resident memory. Time
+  // between frames is each tick start on this page's clock (receipt minus the
+  // server's age), never the server's wall clock, which can step.
+  function monitorCost() {
+    const latest = live.frames.at(-1);
+    const own = latest?.monitor;
+    if (own === undefined) return "";
+    if (own === null) return "Monitor · cost unavailable";
+    let cpu = null;
+    const since = own.cpu === null || latest.at === null ? null : live.frames.find(f => f !== latest &&
+      f.monitor?.cpu != null && f.at !== null && f.at < latest.at && f.at >= latest.at - 30000);
+    if (since) {
+      const used = own.cpu - since.monitor.cpu;
+      if (used >= 0) cpu = used / ((latest.at - since.at) / 1000) * 100;
+    }
+    return "Monitor · CPU " + (cpu === null ? dash : percent(cpu) + " / core") + " · RSS " + bytes(own.rss);
+  }
+
   function frameFor(data, session, gpu, stamp) {
     const rows = (session?.rows || workloads(data.sessions, false)).concat(workloads(data.jobs, true));
     rows.sort((a, b) => Number(b.active) - Number(a.active));
     return {
       sequence: data.sequence, timestamp: data.timestamp_utc, stamp, interval: data.interval_seconds,
+      at: live.sampleAt, // Tick start on this page's monotonic clock, if the age is known.
       gapAfter: data.sampling.status === "error", session, gpu,
       host: hostSample(data.host || {}), aggregate: data.aggregate,
       devices: gpu ? gpu.devices : gpuDevices(data),
-      events: list(data.events).filter(e => e?.message),
+      events: shareEvents(list(data.events).filter(e => e?.message)),
       warnings: list(data.sampling.warnings).filter(validText),
-      rows: new Map(rows.map(row => [row.key, row])), discovery: processSample(data)
+      rows: new Map(rows.map(row => [row.key, row])), discovery: processSample(data),
+      monitor: monitorSample(data.monitor)
     };
   }
 
@@ -223,7 +348,7 @@
     process: { selected: null, page: 0, sort: "cpu_percent_one_core", descending: true, query: "", agentsOnly: false },
     gpuRef: null, gpuPinned: false,
     sequence: -1, interval: 2, state: "connecting", sampleAt: null, received: null,
-    warnings: [], session: null, gpu: null
+    warnings: [], session: null, gpu: null, cost: ""
   };
   let simulating = false;
 
@@ -248,8 +373,9 @@
     note.hidden = !source;
     if (!source) return;
     if (name === "gpu") {
-      setText($("gpuTime"), source.timestamp ? (live.paused ? "Paused · " : "Query started · ") +
-        sampleTime(source) : "");
+      // A stream reading is stamped when its last row arrives; a one-shot query when it starts.
+      setText($("gpuTime"), source.timestamp ? (live.paused ? "Paused · " :
+        source.mode === "stream" ? "Received · " : "Query started · ") + sampleTime(source) : "");
     }
     const age = live.paused || source.sampleAt === null ? source.age : (performance.now() - source.sampleAt) / 1000;
     const stale = source.usable && known(age) && age > Math.max(5, 2 * source.interval);
@@ -262,6 +388,19 @@
         (known(age) ? Math.floor(age) + " s" : "unknown"));
       if (known(source.interval) && source.interval > 0) parts.push(seconds(source.interval) + " target");
     }
+    let outdated = false;
+    if (name === "session" && source.metadataStatus && source.metadataStatus !== "disabled") {
+      const meta = live.paused || source.metadataAt === null ? source.metadataAge :
+        (performance.now() - source.metadataAt) / 1000;
+      // The server warns past twice the metadata interval. Keep that colour as the age grows here.
+      outdated = known(meta) && source.metadataInterval > 0 && meta > 2 * source.metadataInterval;
+      if (known(meta)) parts.push("metadata " + Math.floor(meta) + " s old" + (live.paused ? " at read" : ""));
+      else if (source.metadataStatus === "waiting") parts.push("metadata pending");
+      if (source.usable && ["unavailable", "error"].includes(source.metadataStatus)) {
+        parts.push("last metadata refresh failed");
+      }
+    }
+    if (name === "gpu" && source.mode) parts.push(source.mode === "stream" ? "stream mode" : "one-shot mode");
     if (source.failures) {
       parts.push(source.failures + (source.failures === 1 ? " failure" : " consecutive failures"));
       if (!source.inFlight && source.retryAt !== null) {
@@ -275,7 +414,11 @@
       const budget = known(source.timeout) && source.timeout > 0 ? " (" + seconds(source.timeout) + " budget)" : "";
       parts.push(probe + " in progress" + (live.paused ? " at read" : "") + budget);
     }
-    note.dataset.warning = String(stale || ["partial", "error", "unavailable"].includes(source.status));
+    note.dataset.warning = String(stale || outdated || ["partial", "error", "unavailable"].includes(source.status));
+    if (name === "gpu") {
+      note.title = source.mode === "stream" ? "One long-running nvidia-smi reports every interval." :
+        source.mode === "oneshot" ? "One nvidia-smi query per reading after the stream failed. The stream is retried later." : "";
+    }
     setText(note, parts.concat(source.warnings).join(" · "));
   }
 
@@ -299,6 +442,8 @@
     if ($("status").textContent !== status) $("status").textContent = status;
     $("age").textContent = age === null ? (live.frames.length ? "Sample age unknown" : "No sample yet") :
       "Last sample " + Math.floor(age) + "s ago";
+    $("cost").hidden = !live.cost;
+    setText($("cost"), live.cost);
     const notice = $("notice");
     notice.hidden = simulating || (!issue && !live.warnings.length);
     if (notice.hidden) return;
@@ -363,6 +508,7 @@
     // A paused sample occupies one of the same 180 slots. Only its sequence
     // numbers and cursor are retained for the slider, never a second history.
     if (live.frames.length > capacity) live.frames.splice(live.frames[0] === live.paused ? 1 : 0, 1);
+    live.cost = monitorCost();
     if (!simulating && !live.paused) renderLive();
   }
 
@@ -411,8 +557,138 @@
     health();
   }
 
+  // Poll scheduling. Aim each request just after the server's next
+  // publication instead of a fixed delay after the previous reply, which
+  // drifts against the sampler and skips sequences. Only durations are used:
+  // the server's age of its frame, its own tick duration, differences between
+  // its own timestamps, and this page's monotonic clock. The browser's and
+  // the server's wall clocks are never compared.
+  //   aim = tick start of the latest frame (receipt time minus its age)
+  //       + start of the next tick: max(interval, that frame's tick_seconds),
+  //         as the server's loop schedules it; without tick_seconds, the
+  //         median spacing of recent server timestamps, never below the interval
+  //       + publication offset: longest of the last five tick_seconds (without
+  //         them, the smallest age of a fresh frame, from 250 ms down), plus
+  //         50 ms and a learned extra margin, but never past interval plus the
+  //         shortest recent tick minus 50 ms, the earliest the publication
+  //         after the next one can come
+  // A reply that repeats the frame after the aim retries after 250, 500,
+  // 1000 ms ... up to the interval, and adds 100 ms (at most the interval;
+  // the offset cap above still applies) to the extra margin, which fades by
+  // 2 ms per on-time frame. A frame that was skipped never reports its tick,
+  // so this margin is all the page learns from it. Without a usable
+  // frame (offline, invalid, waiting, sampler error) the next poll follows
+  // the interval, at least 500 ms. Every request spends a token from a bucket
+  // of four that refills at 1.25 per interval, so polling never exceeds 1.25
+  // requests per interval on average, and request starts are at least 250 ms
+  // apart whatever the server reports. The bucket is a safety net: at one
+  // token per interval each retry after a late publication was repaid later
+  // with a skipped sequence once the bucket ran dry.
+  const pacing = {
+    floor: 250, burst: 4, rate: 1.25, margin: 50, lag: 250,
+    tokens: 4, filled: null, started: -Infinity, timer: null, inFlight: false,
+    due: null, late: 0, extra: 0, tick: null, periods: [], ticks: [], last: null
+  };
+  const pollInterval = () => Math.max(pacing.floor, live.interval * 1000);
+  const tokenTime = () => pollInterval() / pacing.rate; // ms to refill one token
+  // Browsers run a timer at once when its delay is above 2^31 - 1 ms (about
+  // 24.8 days) or not finite. The CLI accepts intervals up to a year.
+  const timerLimit = 2 ** 31 - 1;
+  const timerDelay = ms => Math.min(Number.isFinite(ms) ? ms : timerLimit, timerLimit);
+
+  function refill(now) {
+    if (pacing.filled !== null) {
+      pacing.tokens = Math.min(pacing.burst, pacing.tokens + (now - pacing.filled) / tokenTime());
+    }
+    pacing.filled = now;
+  }
+
+  function resetPacing() {
+    Object.assign(pacing, { due: null, late: 0, extra: 0, lag: 250, tick: null, periods: [], ticks: [], last: null });
+  }
+
+  // Learn from one reply. `expected` means a new frame should have been out
+  // when the request started.
+  function learn(data, before, expected) {
+    if (live.sequence < before) resetPacing(); // A restarted server.
+    if (!["ok", "partial"].includes(live.state) || live.sampleAt === null) {
+      pacing.late = 0;
+      return;
+    }
+    if (data.sequence === before) {
+      // Published later than predicted: retry soon and aim later from now on.
+      if (expected && ++pacing.late === 1) pacing.extra = Math.min(pacing.extra + 100, pollInterval());
+      return;
+    }
+    const stamp = Date.parse(data.timestamp_utc);
+    const last = pacing.last;
+    const steps = last ? data.sequence - last.sequence : 0;
+    if (Number.isFinite(stamp) && steps > 0 && steps <= 10) {
+      const spacing = (stamp - last.stamp) / steps;
+      if (spacing > 0 && spacing <= Math.max(10 * pollInterval(), pollInterval() + 60000)) {
+        pacing.periods = [...pacing.periods.slice(-8), spacing];
+      }
+    }
+    pacing.last = Number.isFinite(stamp) ? { sequence: data.sequence, stamp } : null;
+    const tick = data.monitor?.tick_seconds;
+    pacing.tick = known(tick) ? tick * 1000 : null;
+    if (pacing.tick !== null) pacing.ticks = [...pacing.ticks.slice(-4), pacing.tick];
+    // Without the tick duration, a fresh frame's age bounds the lag from
+    // above. Only lower it here: requests aimed later read older frames, and
+    // late replies already raise the extra margin.
+    const age = data.sampling.age_seconds;
+    if (known(age)) pacing.lag = Math.min(pacing.lag, age * 1000);
+    // On time at the first attempt: let a past hiccup's margin fade slowly.
+    if (!pacing.late) pacing.extra = Math.max(0, pacing.extra - 2);
+    pacing.late = 0;
+  }
+
+  function pollDelay(now) {
+    const interval = pollInterval();
+    let delay;
+    pacing.due = null;
+    if (live.sampleAt === null || !["ok", "partial"].includes(live.state)) {
+      // No usable phase: offline, invalid, waiting or a sampler error.
+      delay = Math.max(500, interval);
+    } else if (pacing.late) {
+      delay = Math.min(interval, pacing.floor * 2 ** (pacing.late - 1));
+    } else {
+      const sorted = [...pacing.periods].sort((a, b) => a - b);
+      const period = Math.max(interval, pacing.tick ?? (sorted.length ? sorted[sorted.length >> 1] : 0));
+      const ticks = pacing.ticks.length;
+      const longest = ticks ? Math.max(...pacing.ticks) : pacing.lag;
+      const shortest = ticks ? Math.min(...pacing.ticks) : 0;
+      const offset = Math.min(longest + pacing.margin + pacing.extra, interval + shortest - pacing.margin);
+      pacing.due = live.sampleAt + period + offset;
+      delay = pacing.due - now;
+    }
+    refill(now);
+    const token = pacing.tokens >= 1 ? 0 : (1 - pacing.tokens) * tokenTime();
+    return Math.max(0, delay, pacing.started + pacing.floor - now, token);
+  }
+
+  // A tab shown again polls at once, still at most one request at a time and
+  // 250 ms after the previous start. It may borrow one token, repaid by the
+  // following polls.
+  function pollSoon() {
+    if (!authorized || pacing.inFlight || pacing.timer === null) return;
+    clearTimeout(pacing.timer);
+    const now = performance.now();
+    refill(now);
+    const token = pacing.tokens >= 0 ? 0 : -pacing.tokens * tokenTime();
+    pacing.timer = setTimeout(poll, timerDelay(Math.max(0, pacing.started + pacing.floor - now, token)));
+  }
+
   async function poll() {
+    pacing.timer = null;
     if (!authorized) return;
+    const started = performance.now();
+    refill(started);
+    pacing.tokens--;
+    pacing.started = started;
+    pacing.inFlight = true;
+    const expected = pacing.late > 0 || (pacing.due !== null && started >= pacing.due);
+    const before = live.sequence;
     const request = new AbortController();
     const timeout = setTimeout(() => request.abort(), 6000);
     try {
@@ -424,14 +700,18 @@
         live.state = "offline";
       } else {
         const data = await response.json();
-        if (authorized) receive(data);
+        if (authorized) {
+          receive(data);
+          learn(data, before, expected);
+        }
       }
     } catch {
       if (authorized) live.state = "offline";
     } finally {
       clearTimeout(timeout);
+      pacing.inFlight = false;
       health();
-      if (authorized) setTimeout(poll, Math.min(5000, Math.max(500, live.interval * 1000)));
+      if (authorized) pacing.timer = setTimeout(poll, timerDelay(pollDelay(performance.now())));
     }
   }
 
@@ -653,12 +933,28 @@
     const state = live.process;
     const scope = discovery.scope === "user" ? "Current Linux user" :
       discovery.scope === "all-readable" ? "All readable Linux processes" : "Scope unknown";
-    $("processScope").textContent = scope + " · " + number(discovery.seen) + " seen · " +
+    const line = scope + " · " + number(discovery.seen) + " seen · " +
       number(discovery.sampled) + " sampled · " + number(discovery.returned) + " returned";
+    const usable = ["ok", "partial"].includes(discovery.status);
+    const { totals, omitted } = discovery;
+    const sums = !usable || totals === undefined ? "" : totals === null ? "All sampled · totals unavailable" :
+      ["All sampled"].concat(totalParts(totals)).join(" · ");
+    const shown = $("processScope");
+    if (shown.textContent !== line + sums) {
+      shown.textContent = line;
+      if (sums) shown.append(node("span", "totals", sums));
+    }
     const notes = [];
     if (discovery.status === "partial") notes.push("Partial coverage.");
     if (discovery.status === "unavailable") notes.push("Process discovery unavailable.");
-    if (discovery.truncated) notes.push("Truncated list. Some processes are missing.");
+    const unlisted = usable && omitted?.count > 0;
+    if (discovery.truncated) notes.push("Truncated list." + (unlisted ? "" : " Some processes are missing."));
+    if (unlisted) {
+      notes.push(number(omitted.count) + (omitted.count === 1 ? " process" : " processes") + " not listed: " +
+        totalParts(omitted).join(" · ") + ".");
+    } else if (usable && omitted === null && (discovery.truncated || discovery.returned < discovery.sampled)) {
+      notes.push("Totals for unlisted processes unavailable.");
+    }
     notes.push(...discovery.notes.map(words));
     $("processNotice").textContent = notes.join(" ");
     $("processNotice").hidden = !notes.length;
@@ -888,8 +1184,10 @@
     let scale = max > 0 ? max * 1.12 : baseline;
     if (known(fullScale)) scale = Math.max(max, fullScale);
     if (field === "tasks") scale = Math.ceil(scale);
-    const x = i => points.length === 1 ? 398 : 2 + i * 396 / (points.length - 1);
-    const y = v => scale === 0 ? 118 : 118 - v * 114 / scale;
+    // A tenth of a viewBox unit is at most about a third of a pixel on screen.
+    const round = v => Math.round(v * 10) / 10;
+    const x = i => points.length === 1 ? 398 : round(2 + i * 396 / (points.length - 1));
+    const y = v => scale === 0 ? 118 : round(118 - v * 114 / scale);
     const title = node("h3", "", label);
     const valueLine = node("div", "chartValue");
     valueLine.append(node("strong", "", format(value)));
@@ -1056,20 +1354,35 @@
     }
   }
 
+  // Key each entry by everything it displays. An unchanged list touches no
+  // node, and a new event adds one entry instead of rebuilding fifty.
+  let eventNodes = new Map();
   function events(items) {
     const shown = items.slice(-50).reverse();
-    $("eventTitle").textContent = simulating ? "Simulation events" : "Controller events";
-    $("eventNote").textContent = simulating ? "Illustrative only" :
-      items.length > shown.length ? "Latest 50 · Local time" : "Orca and jobs · Local time";
-    $("events").replaceChildren(...shown.map(e => {
-      const item = node("li", ["warning", "error"].includes(e.severity) ? e.severity : "");
-      const text = node("div");
-      text.append(node("strong", "", e.message), node("span", "", e.scope_id || "Unknown scope"));
-      item.append(node("time", "", simulating ? elapsed(e.at) : time(e.timestamp_utc, true)), text);
+    setText($("eventTitle"), simulating ? "Simulation events" : "Controller events");
+    setText($("eventNote"), simulating ? "Illustrative only" :
+      items.length > shown.length ? "Latest 50 · Local time" : "Orca and jobs · Local time");
+    const previous = eventNodes;
+    eventNodes = new Map();
+    const entries = shown.map(e => {
+      let key = JSON.stringify([simulating, e.id, e.at, e.message, e.severity, e.scope_id, e.timestamp_utc]);
+      while (eventNodes.has(key)) key += "+";
+      let item = previous.get(key);
+      if (!item) {
+        item = node("li", ["warning", "error"].includes(e.severity) ? e.severity : "");
+        const text = node("div");
+        text.append(node("strong", "", e.message), node("span", "", e.scope_id || "Unknown scope"));
+        item.append(node("time", "", simulating ? elapsed(e.at) : time(e.timestamp_utc, true)), text);
+      }
+      eventNodes.set(key, item);
       return item;
-    }));
+    });
+    const target = $("events");
+    if (entries.length !== target.children.length || entries.some((item, i) => target.children[i] !== item)) {
+      target.replaceChildren(...entries);
+    }
     $("noEvents").hidden = Boolean(shown.length);
-    $("noEvents").textContent = "No recent lifecycle or counter changes reported.";
+    setText($("noEvents"), "No recent lifecycle or counter changes reported.");
   }
 
   const liveSliders = [$("history"), $("gpuHistory"), $("overallHistory")];
@@ -1617,6 +1930,7 @@
     if (tests.reportDirty) renderTestReport(tests.status);
     health();
     pollTests(true);
+    pollSoon();
   });
 
   function mode(simulation) {

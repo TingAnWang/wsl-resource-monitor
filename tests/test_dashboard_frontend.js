@@ -107,7 +107,8 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
     }
   }
   const location = { pathname: "/", hash };
-  function schedule(cb, repeat) { timers.set(++id, { cb, repeat }); return id; }
+  let latency = 0;
+  function schedule(cb, repeat, ms = 0) { timers.set(++id, { cb, repeat, ms, at: now }); return id; }
   const context = {
     URLSearchParams, AbortController, location, crypto: testApi.crypto ?? webcrypto,
     window: new Element("window"),
@@ -122,7 +123,7 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
       removeItem: key => storage.delete(key)
     },
     performance: { now: () => now },
-    setTimeout: cb => schedule(cb, false), clearTimeout: id => timers.delete(id),
+    setTimeout: (cb, ms) => schedule(cb, false, ms), clearTimeout: id => timers.delete(id),
     setInterval: cb => schedule(cb, true), clearInterval: id => timers.delete(id),
     fetch: async (url, options) => {
       if (url.startsWith("/api/limit-tests")) {
@@ -132,10 +133,13 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
         const status = typeof result === "number" ? result : result.http ?? 200;
         return { status, ok: status >= 200 && status < 300, json: async () => result.payload ?? result };
       }
-      requests.push({ url, options, hash: location.hash });
-      if (reply instanceof Error) throw reply;
-      const status = typeof reply === "number" ? reply : 200;
-      return { status, ok: status === 200, json: async () => reply };
+      requests.push({ url, options, hash: location.hash, at: now });
+      now += latency;
+      // A function stands for a server that reads its frame on arrival.
+      const value = typeof reply === "function" ? reply(now) : reply;
+      if (value instanceof Error) throw value;
+      const status = typeof value === "number" ? value : 200;
+      return { status, ok: status === 200, json: async () => value };
     }
   };
   for (const el of elements.values()) el.ownerDocument = context.document;
@@ -152,6 +156,16 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
       now += ms;
       for (const { cb, repeat } of timers.values()) if (repeat) cb();
     },
+    // Scheduling checks: the outstanding poll's delay, a clock that moves
+    // without running interval timers, and a per-request response time.
+    pollDelay() {
+      const pending = [...timers.values()].filter(timer => !timer.repeat && timer.cb.name === "poll");
+      assert.equal(pending.length, 1, "one outstanding poll");
+      return pending[0].ms;
+    },
+    advance(ms) { now += ms; },
+    now: () => now,
+    latency(ms) { latency = ms; },
     async next(data) {
       reply = data;
       const pending = [...timers].filter(([, timer]) => !timer.repeat && timer.cb.name === "poll");
@@ -1757,6 +1771,491 @@ test("pinned list interactions rebuild only changed inspectors and preserve focu
   assert.equal($("host").firstChild, originals.at(-1));
   assert.match($("host").lastElementChild.textContent, /Other GPU/);
   assert.equal($("gpuTime").textContent, time);
+});
+
+test("an unchanged event list keeps its entries and a new event adds exactly one", async () => {
+  const event = (id, message, severity = "info") => ({
+    id: String(id), scope_id: "j1", timestamp_utc: frame(id).timestamp_utc, kind: "status", message, severity
+  });
+  const first = [event(1, "running → stopping"), event(2, "+2 throttled CPU periods", "warning")];
+  const { $, next } = await dashboard(frame(1, { jobs: [job], events: first }));
+  const before = $("events").children.slice();
+  assert.equal(before.length, 2);
+  const list = $("events");
+  let rebuilt = 0;
+  list.replaceChildren = function (...items) {
+    rebuilt++;
+    return Element.prototype.replaceChildren.apply(this, items);
+  };
+  await next(frame(2, { jobs: [job], events: first.map(e => ({ ...e })) }));
+  assert.deepEqual($("events").children, before, "the same events reuse every entry");
+  assert.equal(rebuilt, 0, "an unchanged list is not touched");
+  await next(frame(3, { jobs: [job], events: [...first, event(3, "stopping → stopped")] }));
+  const after = $("events").children;
+  assert.equal(after.length, 3);
+  assert.ok(!before.includes(after[0]), "the newest event is one new entry at the top");
+  assert.match(after[0].textContent, /stopping → stopped/);
+  assert.equal(after[1], before[0]);
+  assert.equal(after[2], before[1]);
+  // A changed message under the same ID is a different entry, never a stale one.
+  await next(frame(4, { jobs: [job], events: [first[0], { ...first[1], message: "+3 throttled CPU periods" }] }));
+  assert.match($("events").children[0].textContent, /\+3 throttled/);
+  assert.equal($("events").children[1], before[1]);
+});
+
+test("rounded chart paths keep gaps and points, and shared identities never join a changed instance", async () => {
+  const row = (cpu, instance) => processRow(113, "codex", { cpu_percent_one_core: cpu }, { instance_key: instance });
+  const a = "a".repeat(64), b = "b".repeat(64);
+  const app = await dashboard(processFrame(1, [row(10.123456, a)]));
+  const { $, next } = app;
+  $("rows").children[0].cells[0].firstChild.click();
+  await next(processFrame(2, [row(33.333333, a)]));
+  await next(processFrame(3, [row(66.666666, a)]));
+  const usage = paths($("cpuChart"), "usage");
+  assert.equal(usage.length, 1);
+  for (const number of usage[0].attrs.d.match(/-?\d+(?:\.\d+)?/g)) {
+    assert.ok(!/\.\d{2,}$/.test(number) || number === "0.01", "coordinate " + number + " has at most one decimal");
+  }
+  // The same PID with another instance key, then the first key again: three
+  // separate identities in the history, and the latest trend has one point.
+  await next(processFrame(4, [row(5, b)]));
+  assert.match($("noSelection").textContent, /different or unverified identity/);
+  await next(processFrame(5, [row(7, a)]));
+  $("rows").children[0].cells[0].firstChild.click();
+  const latest = paths($("cpuChart"), "usage");
+  assert.equal(latest.length, 2, "frames 1–3 and frame 5 stay separate around the other instance");
+  assert.match(latest[0].attrs.d, /L/);
+  assert.match(latest[1].attrs.d, /h0\.01$/);
+});
+
+// A frame read `age` seconds after its tick started; the tick took `tick` s.
+const paced = (sequence, { age = 0, tick = 0.04, stamp, interval = 2, status = "ok" } = {}) => ({
+  schema: "delta-resource/dashboard-v1", sequence, interval_seconds: interval,
+  timestamp_utc: new Date(stamp ?? Date.UTC(2001, 0, 1) + sequence * 2000).toISOString(),
+  sampling: { status, age_seconds: age, warnings: [] },
+  monitor: { tick_seconds: tick, cpu_seconds: 1, children_cpu_seconds: 0, rss_bytes: 40 * MiB }
+});
+// A sampler whose tick k starts at (k - 1) * period on its monotonic clock and
+// publishes `lag` ms later. Its wall clock starts in 2001; this page's clock at 0.
+function sampler({ period = 2000, lag = 40, interval = 2, offset = 0, ticks = true } = {}) {
+  const seen = [];
+  const read = now => {
+    const t = now + offset;
+    const k = Math.max(1, Math.floor((t - lag) / period) + 1);
+    seen.push(k);
+    const frame = paced(k, { age: Math.max(0, t - (k - 1) * period) / 1000, tick: lag / 1000, interval,
+      stamp: Date.UTC(2001, 0, 1) + (k - 1) * period });
+    if (!ticks) delete frame.monitor;
+    return frame;
+  };
+  const steps = () => seen.slice(1).map((k, i) => k - seen[i]);
+  return { read, seen, duplicates: () => steps().filter(s => s === 0).length,
+    skipped: () => steps().reduce((sum, s) => sum + Math.max(0, s - 1), 0) };
+}
+async function follow(app, server, polls) {
+  const starts = [];
+  for (let i = 0; i < polls; i++) {
+    app.advance(app.pollDelay());
+    starts.push(app.now());
+    await app.next(server.read);
+  }
+  return starts;
+}
+
+test("polls aim just after the next publication from ages and durations, never from wall clocks", async () => {
+  // Server timestamps are in 2001; this page's clock starts at zero.
+  const app = await dashboard(paced(1, { age: 0.1, tick: 0.04 }));
+  // Tick start -100 ms + 2000 ms period + 40 ms tick + 50 ms margin.
+  assert.equal(app.pollDelay(), 1990);
+  app.advance(1990);
+  await app.next(paced(2, { age: 0.08, tick: 0.06 }));
+  // Tick start 1910 ms, next tick after max(interval, 60 ms tick), longest tick 60 ms.
+  assert.equal(app.pollDelay(), 1910 + 2000 + 60 + 50 - 1990);
+  // The same timestamps a century later change nothing.
+  const shifted = await dashboard(paced(1, { age: 0.1, tick: 0.04, stamp: Date.UTC(2101, 0, 1) }));
+  assert.equal(shifted.pollDelay(), 1990);
+  // A 2.3 s tick after a 40 ms one: the next tick starts 2.3 s after this one
+  // (timestamps alone say 2 s), and the offset stops 50 ms before interval +
+  // shortest tick, the earliest the publication after the next one can come.
+  const overrun = await dashboard(paced(1, { age: 0.1, tick: 0.04 }));
+  overrun.advance(1990);
+  await overrun.next(paced(2, { age: 2.35, tick: 2.3 }));
+  assert.equal(overrun.pollDelay(), -2350 + 2300 + Math.min(2300 + 50, 2000 + 40 - 50));
+  // Without tick durations: the period from server timestamp differences and
+  // the lag from the smallest age of a fresh frame.
+  const bare = (sequence, age, stamp) => {
+    const data = paced(sequence, { age, stamp: Date.UTC(2101, 0, 1) + stamp });
+    delete data.monitor;
+    return data;
+  };
+  const old = await dashboard(bare(1, 0.1, 0));
+  assert.equal(old.pollDelay(), -100 + 2000 + 100 + 50);
+  old.advance(2050);
+  await old.next(bare(2, 0.05, 2300));
+  assert.equal(old.pollDelay(), 2000 + 2300 + 50 + 50 - 2050);
+});
+
+test("phase-aligned polls keep every sequence at slow responses and an overrunning sampler", async () => {
+  for (const [options, latency] of [
+    [{ offset: 1234 }, 20], [{ offset: 1234 }, 250], [{ offset: 1234 }, 1900], [{ offset: 700, lag: 300 }, 100],
+    [{ offset: 1234, period: 2300, lag: 2300 }, 20], [{ offset: 500, period: 3000, lag: 3000 }, 100],
+    [{ offset: 1234, ticks: false, lag: 300 }, 100], [{ offset: 900, ticks: false, period: 2300, lag: 0 }, 20],
+    [{ offset: 100, period: 250, lag: 60, interval: 0.25 }, 5]
+  ]) {
+    const server = sampler(options);
+    const app = await dashboard(server.read(0));
+    app.latency(latency);
+    await follow(app, server, 60);
+    const label = JSON.stringify({ ...options, latency });
+    assert.equal(server.skipped(), 0, "no skipped sequence " + label);
+    assert.ok(server.duplicates() <= 2, "at most two early polls while learning " + label);
+    assert.equal(paths(app.$("overallCpuChart"), "usage").length, 0, "no host readings in these frames");
+  }
+});
+
+test("a late publication backs off from 250 ms, then aims later; errors and offline use the interval", async () => {
+  const app = await dashboard(paced(1, { age: 0.1, tick: 0.04 }));
+  app.advance(app.pollDelay());
+  // The tick ran long: the same frame twice, then the new one.
+  await app.next(paced(1, { age: 2.0, tick: 0.04 }));
+  assert.equal(app.pollDelay(), 250);
+  app.advance(250);
+  await app.next(paced(1, { age: 2.25, tick: 0.04 }));
+  assert.equal(app.pollDelay(), 500);
+  app.advance(500);
+  await app.next(paced(2, { age: 0.75, tick: 0.7 }));
+  // Aim 100 ms later than before from now on, after the 700 ms tick.
+  const now = app.now();
+  assert.equal(app.pollDelay(), now - 750 + 2000 + 700 + 50 + 100 - now);
+  for (const reply of [paced(2, { age: 6, status: "error" }), new Error("refused"), 503]) {
+    app.advance(app.pollDelay());
+    await app.next(reply);
+    assert.equal(app.pollDelay(), 2000, "no phase without a usable frame: " + String(reply?.sampling?.status ?? reply));
+  }
+  // At a 10 s interval a failure waits the interval, not the old 5 s cap.
+  const slow = await dashboard(paced(1, { age: 0.1, interval: 10 }));
+  slow.advance(slow.pollDelay());
+  await slow.next(503);
+  assert.equal(slow.pollDelay(), 10000);
+  app.advance(2000);
+  await app.next(paced(5, { age: 0.2, tick: 0.04 }));
+  // Longest recent tick 700 ms; the extra margin fades by 2 ms per on-time frame.
+  assert.equal(app.pollDelay(), 2000 - 200 + 700 + 50 + 98, "aligned again");
+  // A restarted server reports waiting at sequence 0: everything learned is dropped.
+  app.advance(app.pollDelay());
+  await app.next({ ...paced(0), sampling: { status: "waiting", age_seconds: null, warnings: [] } });
+  assert.equal(app.pollDelay(), 2000);
+  app.advance(2000);
+  await app.next(paced(1, { age: 0.1, tick: 0.04 }));
+  assert.equal(app.pollDelay(), 1990);
+});
+
+test("the floor and token bucket bound polling whatever the server reports", async () => {
+  // A new sequence on every request, a 1 ms interval and no age: never a tight loop.
+  let sequence = 1;
+  const eager = now => paced(sequence++, { age: 0, tick: 0, interval: 0.001, stamp: Date.UTC(2001, 0, 1) + now });
+  const app = await dashboard(eager(0));
+  const starts = await follow(app, { read: eager }, 80);
+  for (let i = 1; i < starts.length; i++) assert.ok(starts[i] - starts[i - 1] >= 250, "250 ms between starts");
+  // A frame that never changes while the server still says ok, and one with an
+  // absurd age, stay within four plus 1.25 requests per interval.
+  // A new sequence on every request whose age puts each aim in the past is
+  // held back only by the floor and the bucket: the backoff never starts.
+  let overdue = 1;
+  const late = () => paced(overdue++, { age: 1e6 });
+  for (const stuck of [() => paced(1, { age: 0.1 }), () => paced(1, { age: 1e6 }), late]) {
+    const still = await dashboard(stuck());
+    const times = await follow(still, { read: stuck }, 40);
+    const elapsed = times.at(-1) - times[0];
+    assert.ok(times.length <= 4 + 1 + 1.25 * elapsed / 2000, times.length + " polls in " + elapsed + " ms");
+    assert.ok(Math.min(...times.slice(1).map((t, i) => t - times[i])) >= 250);
+  }
+  // The bucket holds four requests: after the first poll, three more follow
+  // at the 250 ms floor, then the refill of 1.25 per interval sets the pace.
+  let burst = 1;
+  const rushing = () => paced(burst++, { age: 1e6 });
+  const rush = await dashboard(rushing());
+  const rushStarts = [0, ...await follow(rush, { read: rushing }, 8)];
+  const rushGaps = rushStarts.slice(1).map((t, i) => t - rushStarts[i]);
+  // Tokens 4, 3.16, 2.31, 1.47 before the polls at 0 to 750 ms; the fifth waits
+  // for the remaining 0.53 token (850 ms), then one token per 1.6 s.
+  assert.deepEqual(rushGaps, [250, 250, 250, 850, 1600, 1600, 1600, 1600]);
+  // One slow response keeps the phase. Responses slower than the period
+  // cannot keep every sequence, but they never duplicate or loop.
+  const server = sampler({ offset: 300 });
+  const slow = await dashboard(server.read(0));
+  await follow(slow, server, 5);
+  slow.latency(1500);
+  await follow(slow, server, 1);
+  slow.latency(20);
+  await follow(slow, server, 10);
+  assert.equal(server.skipped(), 0);
+  slow.latency(2500);
+  const begin = slow.now();
+  const slowStarts = await follow(slow, server, 20);
+  assert.equal(server.duplicates(), 0);
+  assert.ok(slowStarts.length <= 4 + 1 + 1.25 * (slow.now() - begin) / 2000);
+});
+
+test("a tab shown again polls at once, a server restart forgets the learned period", async () => {
+  const server = sampler({ offset: 900, period: 2600, lag: 100, ticks: false });
+  const app = await dashboard(server.read(0));
+  await follow(app, server, 6);
+  assert.ok(app.pollDelay() > 2500, "the 2.6 s period was learned");
+  app.visibility(true);
+  app.advance(400);
+  app.visibility(false);
+  assert.equal(app.pollDelay(), 0, "visible again: at once");
+  app.visibility(true);
+  app.visibility(false);
+  assert.equal(app.pollDelay(), 0, "still a single outstanding poll");
+  // Shown while a request is in flight: its reply schedules the only poll.
+  app.visibility(true);
+  await app.next(now => {
+    app.visibility(false);
+    return server.read(now);
+  });
+  assert.ok(app.pollDelay() >= 250, "one poll, after the reply");
+  app.advance(app.pollDelay());
+  await app.next(server.read);
+  // A restarted server: lower sequence, new timestamps; back to the interval
+  // and the initial 250 ms lag bound, lowered by this frame's 100 ms age.
+  app.advance(app.pollDelay());
+  const restarted = paced(1, { age: 0.1, stamp: Date.UTC(2030, 0, 1) });
+  delete restarted.monitor;
+  await app.next(restarted);
+  assert.equal(app.pollDelay(), -100 + 2000 + 100 + 50);
+  app.advance(100);
+  app.visibility(true);
+  app.visibility(false);
+  assert.equal(app.pollDelay(), 150, "never sooner than 250 ms after the previous start");
+});
+
+test("a long tick before a short one never locks polling onto every other sequence", async () => {
+  // Ticks alternate 100 ms and 1.9 s at a 2 s interval: two publications 200 ms
+  // apart, then none for 3.8 s. Reading each tick 1.95 s after it starts misses
+  // nothing. A page that never receives a long-tick frame learns only from late
+  // replies, so its extra margin must be able to grow that far.
+  const length = k => (k % 2 ? 100 : 1900);
+  const begin = [null, -1234];
+  const start = k => {
+    while (begin.length <= k) begin.push(Math.max(begin.at(-1) + 2000, begin.at(-1) + length(begin.length - 1) + 3));
+    return begin[k];
+  };
+  const seen = [];
+  const read = now => {
+    let k = 1;
+    while (start(k + 1) + length(k + 1) + 3 <= now) k++;
+    seen.push(k);
+    return paced(k, { age: (now - start(k)) / 1000, tick: length(k) / 1000, stamp: Date.UTC(2001, 0, 1) + start(k) });
+  };
+  const app = await dashboard(read(0));
+  app.latency(10);
+  await follow(app, { read }, 150);
+  const last = seen.slice(-61);
+  const skipped = last.slice(1).reduce((sum, k, i) => sum + Math.max(0, k - last[i] - 1), 0);
+  assert.ok(skipped <= 1, skipped + " sequences skipped in the last 60 polls");
+});
+
+test("retries after late publications never run the bucket dry into skipped sequences", async () => {
+  // A sampler that publishes exactly once per interval: ticks of 300 ms ± 15%,
+  // every third tick 450 ms longer, and a 600 ms spike on about one tick in
+  // twenty (a fixed pseudo-random pattern). Each spike costs a retry. At one
+  // token per interval no token came back, so once the bucket ran dry a retry
+  // waited a whole interval and read the next sequence: 6 skipped here.
+  let seed = 7;
+  const random = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  const lengths = Array.from({ length: 400 }, (_, k) =>
+    Math.round(300 * (0.85 + 0.3 * random()) + (k % 3 ? 0 : 450) + (random() < 0.05 ? 600 : 0)));
+  const length = k => lengths[k];
+  const start = k => -1234 + (k - 1) * 2000;
+  const seen = [];
+  const read = now => {
+    let k = 1;
+    while (start(k + 1) + length(k + 1) + 3 <= now) k++;
+    seen.push(k);
+    return paced(k, { age: (now - start(k)) / 1000, tick: length(k) / 1000, stamp: Date.UTC(2001, 0, 1) + start(k) });
+  };
+  const app = await dashboard(read(0));
+  app.latency(10);
+  const starts = await follow(app, { read }, 300);
+  const steps = seen.slice(1).map((k, i) => k - seen[i]);
+  assert.equal(steps.reduce((sum, s) => sum + Math.max(0, s - 1), 0), 0, "no sequence skipped");
+  assert.ok(steps.filter(s => s === 0).length >= 5, "late publications were retried");
+  const elapsed = starts.at(-1) - starts[0];
+  assert.ok(starts.length <= 4 + 1 + 1.25 * elapsed / 2000, starts.length + " polls in " + elapsed + " ms");
+});
+
+test("a long interval never overflows the browser's timer delay into a tight loop", async () => {
+  // Browsers run a timer at once when its delay is above 2^31 - 1 ms or not
+  // finite. The CLI accepts intervals up to a year; 2^32 ms wraps to zero.
+  for (const interval of [2 ** 32 / 1000, 31536000, 1e300]) {
+    const app = await dashboard(paced(1, { age: 0.1, interval }));
+    const delays = [app.pollDelay()];
+    for (const reply of [paced(1, { age: 0.2, interval }), 503, paced(2, { age: 0.1, interval }), "shown",
+      paced(3, { age: 0.1, interval }), "shown"]) {
+      if (reply === "shown") {
+        app.visibility(true);
+        app.visibility(false);
+      } else {
+        app.advance(Math.min(delays.at(-1), 1000));
+        await app.next(reply);
+      }
+      delays.push(app.pollDelay());
+    }
+    for (const delay of delays) {
+      assert.ok(Number.isFinite(delay) && delay >= 0 && delay <= 2 ** 31 - 1, interval + " s: " + delay);
+    }
+  }
+});
+
+const sums = (count, cpu, memory, tasks, missing = {}) => ({
+  count, cpu_percent_one_core: cpu, memory_bytes: memory, tasks,
+  missing: { cpu_percent_one_core: 0, memory_bytes: 0, tasks: 0, ...missing }
+});
+
+test("unlisted processes show their count and sums; lower bounds, null sums and null objects never read as zero", async () => {
+  const busy = (sequence, discovery) => processFrame(sequence, sampleProcesses,
+    { truncated: true, total_seen: 700, sampled: 700, returned: 4, ...discovery });
+  const app = await dashboard(busy(1, {
+    totals: sums(700, 230.5, 12 * 1024 * MiB, 1204, { cpu_percent_one_core: 12 }),
+    omitted: sums(696, 12.5, 1.5 * 1024 * MiB, 340, { cpu_percent_one_core: 40 })
+  }));
+  const { $, next } = app;
+  const notice = () => $("processNotice").textContent;
+  assert.match(notice(), /Truncated list\. 696 processes not listed: CPU at least 12\.5% \/ core \(40 not measured\) · RSS 1\.5 GiB · Threads 340\./);
+  assert.doesNotMatch(notice(), /Some processes are missing/);
+  assert.match($("processScope").textContent,
+    /returned.*All sampled · CPU at least 230\.5% \/ core \(12 not measured\) · RSS 12 GiB · Threads 1,204$/);
+  // No counted process has a CPU rate yet, three have no RSS reading, and an unknown missing count.
+  await next(busy(2, {
+    totals: { ...sums(700, null, 12 * 1024 * MiB, 1204, { cpu_percent_one_core: 700 }) },
+    omitted: { ...sums(1, null, 8 * MiB, 2, { cpu_percent_one_core: 1, memory_bytes: 3, tasks: null }) }
+  }));
+  assert.match(notice(), /1 process not listed: CPU unavailable · RSS at least 8 MiB \(3 not measured\) · Threads at least 2\./);
+  assert.match($("processScope").textContent, /All sampled · CPU unavailable · RSS 12 GiB · Threads 1,204$/);
+  // Failed sums: both objects null.
+  await next(busy(3, { totals: null, omitted: null }));
+  assert.match(notice(), /Truncated list\. Some processes are missing\. Totals for unlisted processes unavailable\./);
+  assert.match($("processScope").textContent, /All sampled · totals unavailable$/);
+  // A malformed object is unavailable too, and nothing omitted adds no sentence.
+  await next(busy(4, { totals: { count: "700" }, omitted: sums(0, 0, 0, 0), truncated: false, returned: 700 }));
+  assert.match($("processScope").textContent, /All sampled · totals unavailable$/);
+  assert.doesNotMatch(notice(), /not listed|unavailable/);
+  for (const text of [notice(), $("processScope").textContent]) assert.doesNotMatch(text, /CPU (at least )?0%/);
+  // An older server sends neither field; an unavailable census shows no sums.
+  await next(busy(5, {}));
+  assert.match(notice(), /Truncated list\. Some processes are missing\./);
+  assert.doesNotMatch($("processScope").textContent + notice(), /All sampled|not listed|Totals/);
+  await next(processFrame(6, [], { status: "unavailable", totals: null, omitted: null }));
+  assert.doesNotMatch($("processScope").textContent + notice(), /All sampled|not listed|Totals/);
+});
+
+test("agents waiting for confirmation are recognised by reason code, by the sentence only without codes", async () => {
+  const row = (id, reasons, coverage) => ({ id, instance_key: null, name: "claude " + id, mapping_status: "unavailable",
+    metrics: { cpu_percent_one_core: null, memory_bytes: null }, coverage, ...(reasons && { reasons }) });
+  const sentence = "Waiting for current Orca metadata.";
+  const app = await dashboard(orcaFrame(1, 1, {}, { sessions: [
+    // The code, its sentence cut by the server's six-note limit.
+    row("s1", ["cpu_baseline", "metadata_stale"], ["A.", "B.", "C.", "D.", "E.", "F."]),
+    // Codes present without metadata_stale: a sentence alone does not count.
+    row("s2", ["cpu_baseline"], [sentence]),
+    // No codes at all (an older server): the sentence is the fallback.
+    row("s3", null, [sentence])
+  ] }));
+  app.$("sessions").click();
+  const shown = id => app.$("rows").children.find(tr => tr.textContent.includes("claude " + id)).textContent;
+  assert.match(shown("s1"), /waiting for confirmation/);
+  assert.doesNotMatch(shown("s2"), /waiting for confirmation/);
+  assert.match(shown("s3"), /waiting for confirmation/);
+});
+
+test("GPU mode, Orca metadata age and its warning, and agents waiting for confirmation", async () => {
+  const meta = (age, extra = {}) => ({ metadata_status: "ok", metadata_sequence: 3, metadata_age_seconds: age,
+    metadata_interval_seconds: 30, ...extra });
+  const waiting = { id: "s2", instance_key: null, name: "claude 5678", mapping_status: "unavailable",
+    metrics: { cpu_percent_one_core: null, memory_bytes: null }, coverage: ["Waiting for current Orca metadata."] };
+  const app = await dashboard(orcaFrame(1, 1, meta(14), {
+    gpu_sampling: gpuSampling(1, { mode: "stream" }), sessions: [session(10), waiting]
+  }));
+  const { $, next, tick } = app;
+  assert.match($("gpuSampling").textContent, /GPU · ok · age 0 s · 2 s target · stream mode/);
+  assert.match($("gpuSampling").title, /long-running nvidia-smi/);
+  // A stream reading's time is its arrival, so the label does not call it a query start.
+  assert.match($("gpuTime").textContent, /^Received · /);
+  assert.match($("sessionSampling").textContent, /Orca · ok · .* · 6 s target · metadata 14 s old/);
+  assert.equal($("sessionSampling").dataset.warning, "false");
+  tick(1000);
+  assert.match($("sessionSampling").textContent, /metadata 15 s old/);
+  // A new agent is withheld until confirmed: normal, not an error.
+  $("sessions").click();
+  assert.match($("rows").textContent, /claude 5678Orca · Observe only · waiting for confirmation/);
+  assert.doesNotMatch($("rows").textContent, /unavailable/);
+  $("rows").children.find(tr => /claude/.test(tr.textContent)).cells[0].firstChild.click();
+  assert.match($("context").textContent, /Mapping · waiting for confirmation/);
+  assert.match($("coverage").textContent, /Waiting for Orca to confirm this new or replaced agent, normally about 10 s/);
+  // A one-shot GPU and metadata past twice its interval, with the server's warning.
+  await next(orcaFrame(2, 1, meta(61, { metadata_status: "error" }), {
+    gpu_sampling: gpuSampling(2, { mode: "oneshot" }), sessions: [session(10)]
+  }));
+  assert.match($("gpuSampling").textContent, /one-shot mode/);
+  assert.match($("gpuSampling").title, /stream is retried/);
+  assert.match($("gpuTime").textContent, /^Query started · /);
+  await next(orcaFrame(3, 1, { ...meta(63, { metadata_status: "error" }),
+    warnings: ["Orca session identities may be out of date."] }, { gpu_sampling: gpuSampling(3, { mode: "bogus" }) }));
+  const orca = $("sessionSampling").textContent;
+  assert.match(orca, /metadata 63 s old · last metadata refresh failed · Orca session identities may be out of date\./);
+  assert.equal($("sessionSampling").dataset.warning, "true");
+  assert.doesNotMatch($("gpuSampling").textContent, /mode/);
+  $("freeze").click();
+  tick(5000);
+  assert.match($("sessionSampling").textContent, /metadata 63 s old at read/);
+  // A newly adopted refresh; the amber colour follows the age as it grows between polls.
+  $("latest").click();
+  await next(orcaFrame(4, 2, meta(59, { metadata_sequence: 4 }), { gpu_sampling: gpuSampling(4) }));
+  assert.equal($("sessionSampling").dataset.warning, "false");
+  tick(2000);
+  assert.match($("sessionSampling").textContent, /metadata 61 s old/);
+  assert.equal($("sessionSampling").dataset.warning, "true");
+  // Before the first refresh, and in process-only mode.
+  await next(orcaFrame(5, 2, meta(null, { metadata_status: "waiting", metadata_sequence: 0 })));
+  assert.match($("sessionSampling").textContent, /metadata pending/);
+  await next(orcaFrame(6, 2, meta(null, { metadata_status: "disabled" })));
+  assert.doesNotMatch($("sessionSampling").textContent, /metadata/);
+});
+
+test("the monitor's own CPU and memory appear beside the sampling status, unavailable when unknown", async () => {
+  const own = (sequence, cpu, children, rss = 40 * MiB, stamp) => ({
+    ...paced(sequence, { stamp }), monitor: { tick_seconds: 0.04, cpu_seconds: cpu, children_cpu_seconds: children, rss_bytes: rss }
+  });
+  const app = await dashboard(own(1, 1, 0.2));
+  const { $ } = app;
+  // Frames 2 s apart on this page's clock, each read as soon as it is out.
+  const next = data => {
+    app.advance(2000);
+    return app.next(data);
+  };
+  assert.equal($("cost").hidden, false);
+  assert.equal($("cost").textContent, "Monitor · CPU — · RSS 40 MiB", "one frame has no rate yet");
+  await next(own(2, 1.02, 0.21));
+  assert.equal($("cost").textContent, "Monitor · CPU 1.5% / core · RSS 40 MiB");
+  // Up to the last 30 s: 16 frames 2 s apart, 10 ms of CPU each.
+  for (let i = 3; i <= 18; i++) await next(own(i, 1.02 + (i - 2) * 0.01, 0.21));
+  assert.equal($("cost").textContent, "Monitor · CPU 0.5% / core · RSS 40 MiB");
+  // The server's wall clock steps back 30 s: the time between frames comes
+  // from ages on this page's clock, so the rate stays 0.5%.
+  for (let i = 19; i <= 22; i++) {
+    await next(own(i, 1.02 + (i - 2) * 0.01, 0.21, 40 * MiB, Date.UTC(2001, 0, 1) + i * 2000 - 30000));
+    assert.equal($("cost").textContent, "Monitor · CPU 0.5% / core · RSS 40 MiB", "after a clock step, frame " + i);
+  }
+  await next(own(23, 2, null, null));
+  assert.equal($("cost").textContent, "Monitor · CPU — · RSS —");
+  await next(own(24, 0.5, 0.1));
+  assert.equal($("cost").textContent, "Monitor · CPU — · RSS 40 MiB", "a lower counter is no rate");
+  await next({ ...paced(25), monitor: null });
+  assert.equal($("cost").textContent, "Monitor · cost unavailable");
+  const older = await dashboard(frame(1));
+  assert.equal(older.$("cost").hidden, true);
 });
 
 const limitIds = ["cpu", "memory", "tasks", "timeout", "shared"];

@@ -17,3 +17,20 @@ class DashboardFrontendTest(unittest.TestCase):
             capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_page_recognizes_unconfirmed_agents_by_the_server_reason_code(self):
+        # Rows carry reason codes from the server's fixed set; the page branches
+        # on the code and keeps the sentence only for frames without codes.
+        from delta_resource import dashboard
+        app = (Path(dashboard.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("metadata_stale", dashboard._REASONS)
+        self.assertIn('row.reasons.includes("metadata_stale")', app)
+        self.assertIn('const confirming = "%s";' % dashboard._REASONS["metadata_stale"], app)
+
+    def test_documented_request_rate_matches_the_page(self):
+        import re
+        root = Path(__file__).resolve().parent.parent
+        app = (root / "delta_resource" / "static" / "app.js").read_text(encoding="utf-8")
+        docs = (root / "docs" / "DASHBOARD.md").read_text(encoding="utf-8")
+        rate = re.search(r"burst: \d+, rate: ([0-9.]+),", app)[1]
+        self.assertIn("at most %s requests per sampling interval" % rate, docs)

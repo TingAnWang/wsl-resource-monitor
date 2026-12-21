@@ -1,10 +1,14 @@
 """Bounded, read-only Linux process discovery. Recognition grants no authority."""
 
+import errno
+import fcntl
 import hashlib
 import heapq
 import os
 import re
+import resource
 import stat
+import threading
 import time
 import tomllib
 from contextlib import contextmanager
@@ -25,6 +29,16 @@ _MAX_ARGV_READS = 8
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
 _DIR_FLAGS = os.O_DIRECTORY | os.O_NOFOLLOW
 _SELECTORS = ("comm", "exe", "argv_basename")
+_IO_KEYS = (("read_bytes", b"read_bytes:"), ("write_bytes", b"write_bytes:"))
+_PID_NAME = re.compile(r"[1-9][0-9]{0,9}")
+_STATES = frozenset(  # one ASCII letter, as re.fullmatch(rb"[A-Za-z]", state) required
+    bytes([c]) for c in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+# The layout the kernel writes (do_io_accounting in fs/proc/base.c). A record with this
+# layout has exactly one line that starts with each _IO_KEYS prefix, and the rest of
+# that line is the value: _io_values reads both from the match.
+_IO_LAYOUT = re.compile(
+    rb"rchar:[^\n\r]*\nwchar:[^\n\r]*\nsyscr:[^\n\r]*\nsyscw:[^\n\r]*\n"
+    rb"read_bytes:([^\n\r]*)\nwrite_bytes:([^\n\r]*)\ncancelled_write_bytes:[^\n\r]*\n")
 
 
 @dataclass(frozen=True)
@@ -233,7 +247,9 @@ def _boot(root):
 
 
 def _uint(raw):
-    if re.fullmatch(rb"[0-9]{1,20}", raw):
+    # Equivalent to re.fullmatch(rb"[0-9]{1,20}", raw) for the bytes this module
+    # parses: bytes.isdigit accepts only ASCII digits and is false when empty.
+    if len(raw) <= 20 and raw.isdigit():
         value = int(raw)
         if value < 2**64:
             return value
@@ -275,33 +291,83 @@ def _executable(directory):
     return None
 
 
-def _identity(directory, pid):
-    head, _, tail = _read(directory, "stat").rpartition(b") ")
+def _parse_stat(raw, pid):
+    """Validate one /proc/PID/stat record. Shared by the reference path and the census.
+
+    The census runs this for every process at every tick, so the checks are written
+    out: _uint(number) == pid, _uint for the parent and start fields, and a state that
+    is one ASCII letter (fields[0] in _STATES).
+    """
+    head, _, tail = raw.rpartition(b") ")
     number, separator, name = head.partition(b" (")
     fields = tail.split()
-    if (_uint(number) != pid or not separator or len(fields) < 20
-            or not re.fullmatch(rb"[A-Za-z]", fields[0])):
+    if (not (len(number) <= 20 and number.isdigit() and int(number) == pid < 2**64) or not separator
+            or len(fields) < 20 or fields[0] not in _STATES):
         raise ValueError("invalid process stat")
-    parent, start = _uint(fields[1]), _uint(fields[19])
-    if parent is None or parent >= 2**31 or parent == pid or start is None:
+    parent, start = fields[1], fields[19]
+    if not (len(parent) <= 20 and parent.isdigit() and len(start) <= 20 and start.isdigit()):
         raise ValueError("invalid process identity")
+    parent, start = int(parent), int(start)
+    if parent >= 2**31 or parent == pid or start >= 2**64:
+        raise ValueError("invalid process identity")
+    return name, fields, parent, start
+
+
+def _identity(directory, pid):
+    name, fields, parent, start = _parse_stat(_read(directory, "stat"), pid)
     comm = name.decode("utf-8", errors="surrogateescape")
     identity = (start, comm if _text(comm, 64) else None, _namespace(directory), _executable(directory))
     return identity, parent, fields
 
 
+def _io_values(raw):
+    """read_bytes and write_bytes of one /proc/PID/io record, each None when unusable."""
+    match = _IO_LAYOUT.fullmatch(raw)
+    if match is not None:
+        return _uint(match[1].strip()), _uint(match[2].strip())
+    lines = raw.splitlines()
+    result = []
+    for _, prefix in _IO_KEYS:
+        values = [line for line in lines if line.startswith(prefix)]
+        result.append(_uint(values[0][len(prefix):].strip()) if len(values) == 1 else None)
+    return tuple(result)
+
+
+def _io_counters(raw):
+    read, write = _io_values(raw)
+    return {"read_bytes": read, "write_bytes": write}
+
+
 def _storage(directory):
-    result = {"read_bytes": None, "write_bytes": None}
     try:
-        lines = _read(directory, "io").splitlines()
+        raw = _read(directory, "io")
     except (OSError, ValueError):
-        return result
-    for key in result:
-        prefix = key.encode() + b":"
-        values = [line[len(prefix):].strip() for line in lines if line.startswith(prefix)]
-        if len(values) == 1:
-            result[key] = _uint(values[0])
-    return result
+        return {"read_bytes": None, "write_bytes": None}
+    return _io_counters(raw)
+
+
+def _usage(fields, page_size):
+    """CPU ticks, RSS bytes and thread count from validated stat fields; None when unusable.
+
+    Each field goes through the _uint check, written out (this runs for every process at
+    every tick): at most 20 ASCII digits and a value below 2**64.
+    """
+    user, system, threads = fields[11], fields[12], fields[17]
+    cpu = rss = None
+    if len(user) <= 20 and user.isdigit() and len(system) <= 20 and system.isdigit():
+        user, system = int(user), int(system)
+        if user < 2**64 and system < 2**64:
+            cpu = user + system
+    threads = int(threads) if len(threads) <= 20 and threads.isdigit() else None
+    if len(fields) > 21 and page_size:
+        pages = fields[21]
+        if len(pages) <= 20 and pages.isdigit():
+            pages = int(pages)
+            if pages < 2**64:
+                rss = pages * page_size
+    return (cpu if cpu is not None and cpu < 2**64 else None,
+            rss if rss is not None and rss < 2**64 else None,
+            threads if threads and threads < 2**32 else None)
 
 
 def _sample(root, directory, info, pid, snapshot, rules, page_size):
@@ -322,16 +388,10 @@ def _sample(root, directory, info, pid, snapshot, rules, page_size):
             or not os.path.samestat(info, os.stat(str(pid), dir_fd=root, follow_symlinks=False))):
         raise ProcessLookupError
 
-    user, system = _uint(fields[11]), _uint(fields[12])
-    cpu = user + system if user is not None and system is not None else None
-    counters["cpu_ticks"] = cpu if cpu is not None and cpu < 2**64 else None
-    threads = _uint(fields[17])
-    pages = _uint(fields[21]) if len(fields) > 21 else None
-    rss = pages * page_size if pages is not None and page_size else None
+    counters["cpu_ticks"], rss, threads = _usage(fields, page_size)
     metrics = {
         "cpu_percent_one_core": None, "cpu_percent_machine": None,
-        "rss_bytes": rss if rss is not None and rss < 2**64 else None,
-        "threads_count": threads if threads and threads < 2**32 else None,
+        "rss_bytes": rss, "threads_count": threads,
         "read_bytes_per_second": None, "write_bytes_per_second": None,
     }
     for field, value in (("comm", comm), ("exe", exe), ("namespace", namespace),
@@ -414,7 +474,7 @@ def _pids(root, issues):
             if index >= _MAX_ENTRIES:
                 issues.add("directory_limit")
                 break
-            if not re.fullmatch(r"[1-9][0-9]{0,9}", entry.name) or int(entry.name) >= 2**31:
+            if not _PID_NAME.fullmatch(entry.name) or int(entry.name) >= 2**31:
                 continue
             if len(pids) == _MAX_PIDS:
                 issues.add("pid_limit")
@@ -462,8 +522,7 @@ def _sysconf(name):
     return None
 
 
-def probe_processes(previous=None, *, rules=None, scope="user", proc_root="/proc"):
-    """Observe one bounded process census. Use only the immediately preceding snapshot for rates."""
+def _options(rules, scope):
     if scope not in ("user", "all-readable"):
         raise ValueError("expected process scope user or all-readable")
     if rules is None:
@@ -471,14 +530,35 @@ def probe_processes(previous=None, *, rules=None, scope="user", proc_root="/proc
     if (not isinstance(rules, tuple) or len(rules) > len(_BUILTINS) + _MAX_RULES
             or not all(isinstance(rule, _Rule) for rule in rules)):
         raise ValueError("expected the result of load_rules")
-    issues = set()
-    coverage = {"total_seen": 0, "sampled": 0, "returned": 0}
-    snapshot = {
+    return rules
+
+
+def _new_snapshot(scope):
+    return {
         "schema": SCHEMA, "timestamp_utc": datetime.now(UTC).isoformat(timespec="milliseconds"),
         "monotonic_ns": time.monotonic_ns(), "boot_id": None, "scope": scope,
         "logical_cpus": os.cpu_count(), "clock_ticks_per_second": _sysconf("SC_CLK_TCK"),
-        "coverage": coverage, "processes": [],
+        "coverage": {"total_seen": 0, "sampled": 0, "returned": 0}, "processes": [],
     }
+
+
+def _finish(snapshot, issues):
+    coverage = snapshot["coverage"]
+    coverage["census_complete"] = not issues
+    if any(row["coverage"]["partial"] for row in snapshot["processes"]):
+        issues.add("partial_samples")
+    coverage.update(returned=len(snapshot["processes"]), partial=bool(issues),
+                    truncated=bool(issues & {"directory_limit", "pid_limit", "row_limit"}),
+                    reasons=sorted(issues))
+    return snapshot
+
+
+def probe_processes(previous=None, *, rules=None, scope="user", proc_root="/proc"):
+    """Observe one bounded process census. Use only the immediately preceding snapshot for rates."""
+    rules = _options(rules, scope)
+    issues = set()
+    snapshot = _new_snapshot(scope)
+    coverage = snapshot["coverage"]
     try:
         with _directory(proc_root, scan=True) as root:
             try:
@@ -502,10 +582,671 @@ def probe_processes(previous=None, *, rules=None, scope="user", proc_root="/proc
                     coverage["sampled"] = 0
     except (OSError, ValueError):
         issues.add("proc_unavailable")
-    coverage["census_complete"] = not issues
-    if any(row["coverage"]["partial"] for row in snapshot["processes"]):
-        issues.add("partial_samples")
-    coverage.update(returned=len(snapshot["processes"]), partial=bool(issues),
-                    truncated=bool(issues & {"directory_limit", "pid_limit", "row_limit"}),
-                    reasons=sorted(issues))
-    return snapshot
+    return _finish(snapshot, issues)
+
+
+# ---------------------------------------------------------------------------
+# Census: repeated observation with kept descriptors.
+#
+# probe_processes above is the reference and the one-shot path. It opens every
+# process by name and reads status, stat, the namespace and executable links
+# twice per call. The census runs exactly those checks (_sample) when it first
+# sees a process, when the process executes a new program and when its owner or
+# directory changes. In between it keeps two descriptors per verified process
+# (stat, and io when readable) and reads each with one pread per tick. A
+# staggered periodic revalidation (_revalidate) rereads the UIDs, links and
+# argument match once each, bracketed by the kept stat; any difference hands the
+# process to the full checks.
+#
+# Why a kept descriptor is a sound identity on Linux procfs:
+# * A descriptor for /proc/PID/stat or /proc/PID/io refers to the struct pid it
+#   was opened through. Every read looks the task up through that struct pid
+#   and fails with ESRCH once the task has been reaped. A new process that later
+#   receives the same number gets a new struct pid, so it can never be read
+#   through the old descriptor.
+# * A PID number cannot be reused while its task exists (zombies included). So
+#   when a kept stat descriptor still reads after a by-name lookup of /proc/PID,
+#   that lookup resolved to the same instance. Every by-name step below is
+#   followed by such a read before its result is trusted.
+# * The kernel computes the owner of a /proc/PID directory from the task's
+#   effective UID on every stat (pid_getattr), so a by-name stat, or fstat of a
+#   directory descriptor, is a live ownership check. fstat on a kept *file*
+#   descriptor reports the inode owner as of the last by-name lookup of that
+#   file by any process, which may be long ago, so it is never used as
+#   ownership evidence (only for the file type).
+# * Reads re-check access: io requires ptrace read access on every read, and
+#   stat reports the address fields as zero to a reader without it.
+# * Fake trees in tests are plain files, and reads keep succeeding after they
+#   are removed. A PID missing from the listing therefore retires its entry on
+#   its own, and a start time that no longer matches forces re-identification.
+# ---------------------------------------------------------------------------
+
+_KEPT_PER_PROCESS = 2
+_KEPT_FLOOR = 1024  # FD_SETSIZE: kept descriptors never take a number select() could be given
+_KEPT_HEADROOM = 256  # left free above the kept range for the rest of the process
+_READ_LIMIT = 8192  # the reference _read limit for stat and io
+_REVALIDATE_SECONDS = 30
+_MEASURED_GAPS = frozenset(name + "_unavailable"
+                           for name in ("rss", "threads", "cpu_ticks", "read_bytes", "write_bytes"))
+_REIDENTIFY = object()
+
+
+class _Exhausted(Exception):
+    """No descriptor can be kept. Sample with transient opens instead."""
+
+
+def _descriptor_budget():
+    """Raise the soft descriptor limit only as far as the census needs. Return how many it may keep."""
+    want = _KEPT_PER_PROCESS * _MAX_PIDS
+    need = _KEPT_FLOOR + want + _KEPT_HEADROOM
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return 0
+    if soft != resource.RLIM_INFINITY and soft < need:
+        target = need if hard == resource.RLIM_INFINITY else min(need, hard)
+        if target > soft:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                soft = target
+            except (OSError, ValueError):
+                pass
+    if soft == resource.RLIM_INFINITY:
+        return want
+    return max(0, min(want, soft - _KEPT_FLOOR - _KEPT_HEADROOM))
+
+
+def _descriptor_ceiling():
+    """The lowest descriptor number the census must not keep: _KEPT_HEADROOM numbers
+    below the current soft limit stay free for the rest of the process. None if unlimited."""
+    try:
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    except (OSError, ValueError):
+        return 0  # unknown: keep nothing
+    return None if soft == resource.RLIM_INFINITY else soft - _KEPT_HEADROOM
+
+
+def _kept_stat(fd, pid):
+    raw = os.pread(fd, _READ_LIMIT + 1, 0)
+    if len(raw) > _READ_LIMIT:
+        raise ValueError("file too large")
+    return _parse_stat(raw, pid)
+
+
+def _exec_signature(name, fields):
+    # comm, start_code, end_code and start_stack (stat fields 26-28), and
+    # start_data .. env_end (fields 45-51). The address fields describe one
+    # address space: execve replaces it, and address randomization moves the
+    # stack, argument and environment areas on every exec. Without ptrace read
+    # access the kernel reports them as zero, so losing that access (another
+    # UID, or a non-dumpable process) also changes the signature.
+    return (name, *fields[23:26], *fields[42:49])
+
+
+class _Entry:
+    __slots__ = (
+        # identity, fixed between re-identifications
+        "pid", "name", "stat_fd", "io_fd", "dir_id", "dir_uid", "start", "signature", "due",
+        "key", "uid", "rank", "identity", "gaps",
+        # rate baseline: the previous read of this instance
+        "base", "base_t", "base_cpu", "base_read", "base_write", "base_hz", "base_cpus",
+        # values of the current observation
+        "ppid", "state", "cpu", "read", "write", "rss", "threads",
+        "cpu_rate", "machine", "read_rate", "write_rate", "rate_gaps",
+    )
+
+
+def _materialize(entry):
+    identity = entry.identity
+    reasons = set(entry.gaps)
+    reasons.update(entry.rate_gaps)
+    for field, value in (("rss", entry.rss), ("threads", entry.threads), ("read_bytes", entry.read),
+                         ("write_bytes", entry.write), ("cpu_ticks", entry.cpu)):
+        if value is None:
+            reasons.add(field + "_unavailable")
+    recognition = identity["recognition"]
+    return {
+        "process_key": entry.key, "pid": entry.pid, "ppid": entry.ppid, "uid": entry.uid,
+        "start_ticks": entry.start, "comm": identity["comm"], "exe_basename": identity["exe_basename"],
+        "state": entry.state, "agent_label": identity["agent_label"],
+        "recognition": {"status": recognition["status"], "source": recognition["source"],
+                        "rule_ids": list(recognition["rule_ids"])},
+        "control_mode": "observe_only",
+        "counters": {"read_bytes": entry.read, "write_bytes": entry.write, "cpu_ticks": entry.cpu},
+        "metrics": {
+            "cpu_percent_one_core": entry.cpu_rate, "cpu_percent_machine": entry.machine,
+            "rss_bytes": entry.rss, "threads_count": entry.threads,
+            "read_bytes_per_second": entry.read_rate, "write_bytes_per_second": entry.write_rate,
+        },
+        "coverage": {"partial": bool(reasons - {"baseline"}), "reasons": sorted(reasons)},
+    }
+
+
+def _io_rate(entry):
+    if entry.read_rate is None and entry.write_rate is None:
+        return None
+    return (entry.read_rate or 0) + (entry.write_rate or 0)
+
+
+def _select(samples, cap):
+    """Agents first; then half of the remaining rows by CPU rate, a quarter by RSS,
+    an eighth by storage I/O rate, and the rest by lowest PID. Unknown values rank
+    last and ties go to the lower PID. Rows are returned in reference order."""
+    def order(entry):
+        return entry.rank, entry.pid
+
+    if len(samples) <= cap:
+        return sorted(samples, key=order)
+    agents = [entry for entry in samples if entry.rank < 2]
+    if len(agents) >= cap:
+        return heapq.nsmallest(cap, agents, key=order)
+    chosen = {entry.pid: entry for entry in agents}
+    others = [entry for entry in samples if entry.rank == 2]
+    slots = cap - len(agents)
+    for share, measure in ((slots // 2, lambda entry: entry.cpu_rate), (slots // 4, lambda entry: entry.rss),
+                           (slots // 8, _io_rate)):
+        def heaviest(entry, measure=measure):
+            value = measure(entry)
+            return value is None, -value if value is not None else 0, entry.pid
+
+        chosen.update((entry.pid, entry) for entry in heapq.nsmallest(
+            share, (entry for entry in others if entry.pid not in chosen), key=heaviest))
+    rest = heapq.nsmallest(cap - len(chosen), (entry for entry in others if entry.pid not in chosen),
+                           key=lambda entry: entry.pid)
+    chosen.update((entry.pid, entry) for entry in rest)
+    return sorted(chosen.values(), key=order)
+
+
+def _totals(samples):
+    """Sums over sampled processes. Each sum is exact over the values that exist, and missing
+    counts the processes without one: a sum with missing above zero is a lower bound. A sum
+    is null only when no counted process has a value (with no process at all it is 0)."""
+    count = len(samples)
+    cpu, rss, threads = 0, 0, 0
+    no_cpu = no_rss = no_threads = 0
+    for entry in samples:
+        if entry.cpu_rate is None:
+            no_cpu += 1
+        else:
+            cpu += entry.cpu_rate
+        if entry.rss is None:
+            no_rss += 1
+        else:
+            rss += entry.rss
+        if entry.threads is None:
+            no_threads += 1
+        else:
+            threads += entry.threads
+    return {
+        "count": count, "cpu_percent_one_core": None if count and no_cpu == count else cpu,
+        "rss_bytes": None if count and no_rss == count else rss,
+        "threads_count": None if count and no_threads == count else threads,
+        "missing": {"cpu_percent_one_core": no_cpu, "rss_bytes": no_rss, "threads_count": no_threads},
+    }
+
+
+class Census:
+    """Stateful process observation for repeated sampling (dashboard, processes monitor).
+
+    observe() returns the probe_processes snapshot schema. A first observation of
+    a process runs the reference checks and equals the reference row field for
+    field. Rates come from the census's own per-process baselines, for every
+    sampled process. coverage additionally carries totals and omitted sums (see _totals).
+    Use one census from one thread at a time; close() releases every descriptor.
+    """
+
+    def __init__(self, *, rules=None, scope="user", proc_root="/proc",
+                 revalidate_seconds=_REVALIDATE_SECONDS):
+        self._rules = _options(rules, scope)
+        if type(revalidate_seconds) not in (int, float) or not 0 < revalidate_seconds <= 3600:
+            raise ValueError("expected a revalidation period of up to one hour")
+        self._scope = scope
+        self._proc_root = proc_root
+        self._period = int(revalidate_seconds * 1e9)
+        self._lock = threading.Lock()
+        self._open = set()  # every kept descriptor, closed only through _release
+        self._entries = {}
+        self._origin = None  # procfs identity and boot ID that the entries belong to
+        self._closed = False
+        self._hz = self._cpus = self._page_size = None
+        self._limit = self._budget = _descriptor_budget()
+        self._ceiling = None  # see _descriptor_ceiling, read at each observation
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        try:
+            self._discard()
+        except Exception:
+            pass
+
+    @property
+    def descriptors(self):
+        """Number of descriptors currently kept."""
+        return len(self._open)
+
+    def observe(self):
+        with self._lock:
+            if self._closed:
+                raise ValueError("process census is closed")
+            try:
+                return self._observe()
+            except BaseException:
+                # An interrupted or failed observation may leave partial state.
+                # Release everything and start the next observation from scratch.
+                self._discard()
+                raise
+
+    def reset(self):
+        """Forget every baseline and kept descriptor. The next observation starts from scratch."""
+        with self._lock:
+            self._discard()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._discard()
+
+    def _release(self, fd):
+        # Close a kept descriptor exactly once. A number that is not in _open is
+        # never closed here, so a stale reference cannot close a reused number.
+        if fd is not None and fd in self._open:
+            try:
+                self._open.discard(fd)
+            finally:
+                # An interrupt right after the discard must not leave the number open.
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _retire(self, pid):
+        entry = self._entries.pop(pid, None)
+        if entry is not None:
+            self._release(entry.stat_fd)
+            self._release(entry.io_fd)
+            entry.stat_fd = entry.io_fd = None
+
+    def _discard(self):
+        self._entries = {}
+        self._origin = None
+        for fd in list(self._open):
+            self._release(fd)
+        self._budget = self._limit
+
+    def _keep(self, name, directory):
+        """Open a file of a process being verified as a kept, close-on-exec descriptor >= FD_SETSIZE."""
+        try:
+            fd = os.open(name, _FILE_FLAGS | os.O_CLOEXEC, dir_fd=directory)
+        except OSError as error:
+            if error.errno in (errno.EMFILE, errno.ENFILE):
+                self._budget = len(self._open)
+                raise _Exhausted from None
+            raise
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("invalid file type")
+            try:
+                kept = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, _KEPT_FLOOR)
+            except OSError:
+                # EINVAL: the limit does not reach the floor. EMFILE: nothing left above it.
+                self._budget = len(self._open)
+                raise _Exhausted from None
+            # Registered at once, before the temporary descriptor is closed, so an
+            # interrupt from here on cannot leak it: _discard closes every number in
+            # _open. (Only the return from fcntl itself remains as a window.)
+            self._open.add(kept)
+        finally:
+            os.close(fd)
+        if self._ceiling is not None and kept >= self._ceiling:
+            # The budget assumes the rest of the process stays below the floor. When
+            # it does not, keeping this one would leave fewer than _KEPT_HEADROOM
+            # numbers free below the soft limit: give it back and sample transiently.
+            self._release(kept)
+            self._budget = len(self._open)
+            raise _Exhausted
+        return kept
+
+    def _observe(self):
+        issues = set()
+        snapshot = _new_snapshot(self._scope)
+        coverage = snapshot["coverage"]
+        self._hz, self._cpus = snapshot["clock_ticks_per_second"], snapshot["logical_cpus"]
+        self._page_size = _sysconf("SC_PAGE_SIZE")
+        self._ceiling = _descriptor_ceiling()
+        # A shortage lowers the budget for the rest of one observation only, so the
+        # census tries again (once) at the next one instead of staying transient.
+        self._budget = self._limit
+        samples = []
+        try:
+            with _directory(self._proc_root, scan=True) as root:
+                info = os.fstat(root)
+                try:
+                    snapshot["boot_id"] = _boot(root)
+                except (OSError, ValueError):
+                    issues.add("boot_unavailable")
+                if snapshot["boot_id"]:
+                    origin = (info.st_dev, info.st_ino, snapshot["boot_id"])
+                    if origin != self._origin:
+                        self._discard()  # another procfs or boot: nothing carries over
+                        self._origin = origin
+                    samples = self._scan(root, snapshot, issues)
+                    try:
+                        same_boot = snapshot["boot_id"] == _boot(root)
+                    except (OSError, ValueError):
+                        same_boot = False
+                    if not same_boot:
+                        issues.add("boot_changed")
+                        snapshot["boot_id"] = None
+                        coverage["sampled"] = 0
+                        samples = []
+        except (OSError, ValueError):
+            issues.add("proc_unavailable")
+            samples = []
+        failed = snapshot["boot_id"] is None or "proc_unavailable" in issues
+        if failed:
+            # A failed observation is never a rate baseline for the next one.
+            self._discard()
+        if len(samples) > _MAX_ROWS:
+            issues.add("row_limit")
+        chosen = _select(samples, _MAX_ROWS)
+        snapshot["processes"] = [_materialize(entry) for entry in chosen]
+        _finish(snapshot, issues)
+        if failed:
+            # Unavailable, not zero: nothing was summed.
+            coverage["totals"] = coverage["omitted"] = None
+        else:
+            listed = {entry.pid for entry in chosen}
+            coverage["totals"] = _totals(samples)
+            coverage["omitted"] = _totals([entry for entry in samples if entry.pid not in listed])
+        return snapshot
+
+    def _scan(self, root, snapshot, issues):
+        coverage = snapshot["coverage"]
+        pids = _pids(root, issues)
+        listed = set(pids)
+        for pid in [pid for pid in self._entries if pid not in listed]:
+            self._retire(pid)  # exited, or beyond the PID cap
+        me, user = os.getuid(), snapshot["scope"] == "user"
+        samples = []
+        for pid in pids:
+            entry = self._entries.get(pid)
+            if entry is not None and entry.stat_fd is not None:
+                result = self._steady(root, entry, pid, me, user, issues, coverage)
+                if result is not _REIDENTIFY:
+                    if result is not None:
+                        samples.append(result)
+                    continue
+            elif entry is None and user:
+                # Other users' processes cost one by-name stat per tick, so one
+                # that becomes the user's is picked up on the next tick.
+                try:
+                    if os.stat(str(pid), dir_fd=root, follow_symlinks=False).st_uid != me:
+                        continue
+                except OSError:
+                    pass  # the full path below classifies the failure
+            result = self._identify(root, pid, entry, snapshot, issues)
+            if result is not None:
+                samples.append(result)
+        coverage["sampled"] = len(samples)
+        return samples
+
+    def _steady(self, root, entry, pid, me, user, issues, coverage):
+        """One live ownership check and one pread of each kept file."""
+        try:
+            # By name: the kernel computes the directory owner from the task now.
+            info = os.stat(entry.name, dir_fd=root, follow_symlinks=False)
+        except (FileNotFoundError, ProcessLookupError):
+            issues.add("process_changed")
+            self._retire(pid)
+            return None
+        except OSError:
+            issues.add("process_unreadable")
+            self._retire(pid)
+            return None
+        if user and info.st_uid != me:
+            self._retire(pid)  # no longer the user's; skipped like any other user's process
+            return None
+        if info.st_uid != entry.dir_uid or (info.st_dev, info.st_ino) != entry.dir_id:
+            return _REIDENTIFY
+        t = time.monotonic_ns()
+        try:
+            # Succeeds only while the pinned instance exists, so the stat above
+            # resolved to it: the number cannot have been reused in between.
+            name, fields, parent, start = _kept_stat(entry.stat_fd, pid)
+        except (ProcessLookupError, FileNotFoundError):
+            coverage["total_seen"] += 1
+            issues.add("process_changed")
+            self._retire(pid)
+            return None
+        except (OSError, ValueError):
+            coverage["total_seen"] += 1
+            issues.add("process_unreadable")
+            self._retire(pid)
+            return None
+        if start != entry.start or _exec_signature(name, fields) != entry.signature:
+            return _REIDENTIFY
+        if t >= entry.due:
+            if not self._revalidate(root, entry, pid, name):
+                return _REIDENTIFY
+            entry.due = self._next_due(entry, t, pid)
+        coverage["total_seen"] += 1
+        read = write = None
+        if entry.io_fd is not None:
+            try:
+                raw = os.pread(entry.io_fd, _READ_LIMIT + 1, 0)
+            except (ProcessLookupError, FileNotFoundError):
+                issues.add("process_changed")
+                self._retire(pid)
+                return None
+            except OSError:
+                raw = None  # access is checked on every read; unavailable, like the reference
+            if raw is not None and len(raw) <= _READ_LIMIT:
+                read, write = _io_values(raw)
+        cpu, rss, threads = _usage(fields, self._page_size)
+        self._record(entry, t, parent, fields[0].decode("ascii"), cpu, read, write, rss, threads)
+        return entry
+
+    def _identify(self, root, pid, previous, snapshot, issues):
+        """Run the reference checks through a fresh directory. Keep stat and io if the budget allows."""
+        name = str(pid)
+        stat_fd = io_fd = None
+        try:
+            try:
+                with _directory(name, root) as directory:
+                    info = os.fstat(directory)
+                    if snapshot["scope"] == "user" and info.st_uid != os.getuid():
+                        self._retire(pid)
+                        return None
+                    snapshot["coverage"]["total_seen"] += 1
+                    held = 0 if previous is None else (
+                        (previous.stat_fd is not None) + (previous.io_fd is not None))
+                    before = None
+                    if len(self._open) - held + _KEPT_PER_PROCESS <= self._budget:
+                        try:
+                            # Both are opened through the directory descriptor that
+                            # _sample verifies, so they belong to the same instance.
+                            stat_fd = self._keep("stat", directory)
+                            try:
+                                io_fd = self._keep("io", directory)
+                            except (OSError, ValueError):
+                                io_fd = None  # not readable now; retried on re-identification
+                            before = _kept_stat(stat_fd, pid)
+                        except (_Exhausted, OSError, ValueError):
+                            # No kept descriptor this time. If the process itself is
+                            # unusable, _sample below fails and classifies it exactly
+                            # as the reference path does.
+                            self._release(stat_fd)
+                            self._release(io_fd)
+                            stat_fd = io_fd = before = None
+                    t = time.monotonic_ns()
+                    row, gaps = _sample(root, directory, info, pid, snapshot, self._rules, self._page_size)
+                    signature = None
+                    if stat_fd is not None:
+                        after = _kept_stat(stat_fd, pid)
+                        signature = _exec_signature(after[0], after[1])
+                        # Bracket the reference reads: no detectable exec in between,
+                        # so the identity read by name belongs to this signature.
+                        if (before[3] != row["start_ticks"] or after[3] != row["start_ticks"]
+                                or _exec_signature(before[0], before[1]) != signature):
+                            raise ProcessLookupError
+            except (ProcessLookupError, FileNotFoundError):
+                issues.add("process_changed")
+                self._retire(pid)
+                return None
+            except (OSError, ValueError):
+                issues.add("process_unreadable")
+                self._retire(pid)
+                return None
+
+            entry = _Entry()
+            entry.pid, entry.name, entry.dir_id, entry.dir_uid = pid, name, (info.st_dev, info.st_ino), info.st_uid
+            entry.start, entry.signature, entry.key, entry.uid = (
+                row["start_ticks"], signature, row["process_key"], row["uid"])
+            entry.identity = {key: row[key] for key in ("comm", "exe_basename", "agent_label", "recognition")}
+            entry.rank = {"matched": 0, "ambiguous": 1}.get(row["recognition"]["status"], 2)
+            entry.gaps = frozenset(gaps - _MEASURED_GAPS)
+            entry.base = "baseline"
+            entry.due = self._next_due(previous, t, pid)
+            if previous is not None:
+                entry.base = "instance_changed"
+                if self._same_instance(previous, entry):
+                    for slot in ("base", "base_t", "base_cpu", "base_read", "base_write", "base_hz",
+                                 "base_cpus"):
+                        setattr(entry, slot, getattr(previous, slot))
+            self._retire(pid)  # release the previous descriptors
+            entry.stat_fd, entry.io_fd = stat_fd, io_fd
+            self._entries[pid] = entry
+            stat_fd = io_fd = None  # adopted
+            counters, metrics = row["counters"], row["metrics"]
+            self._record(entry, t, row["ppid"], row["state"], counters["cpu_ticks"], counters["read_bytes"],
+                         counters["write_bytes"], metrics["rss_bytes"], metrics["threads_count"])
+            return entry
+        finally:
+            self._release(stat_fd)
+            self._release(io_fd)
+
+    def _revalidate(self, root, entry, pid, name):
+        """Periodic recheck of a process whose instance the kept stat descriptor pins.
+
+        Through a fresh directory descriptor: one UID read, the exe and ns links and,
+        only where an argv_basename rule applies, the argument match (with the
+        reference access checks). The caller's kept stat read and one more read after
+        these bracket them: the instance existed throughout, so the lookup by name
+        resolved to it, and an equal exec signature means the links belong to the
+        program identified before. Returns True when the identity is unchanged. A
+        change or a failed read returns False, and the caller re-identifies the process
+        in full, which classifies it exactly as the reference path does.
+        """
+        me = os.getuid()
+        try:
+            with _directory(entry.name, root) as directory:
+                info = os.fstat(directory)  # of a directory descriptor: the live owner
+                if (info.st_dev, info.st_ino) != entry.dir_id or info.st_uid != entry.dir_uid:
+                    return False
+                uids = _uids(directory)
+                own = info.st_uid == me and uids == (me,) * 4
+                if self._scope == "user" and not own:
+                    return False
+                comm = name.decode("utf-8", errors="surrogateescape")
+                comm = comm if _text(comm, 64) else None
+                namespace, exe = _namespace(directory), _executable(directory)
+                gaps = set()
+                label, recognition = _recognize(directory, self._rules, comm, exe, own, gaps)
+                if entry.io_fd is None and len(self._open) < self._budget:
+                    try:
+                        entry.io_fd = self._keep("io", directory)  # io may have become readable
+                    except (_Exhausted, OSError, ValueError):
+                        pass
+                after = _kept_stat(entry.stat_fd, pid)
+        except (OSError, ValueError):
+            return False
+        for field, value in (("comm", comm), ("exe", exe), ("namespace", namespace)):
+            if value is None:
+                gaps.add(field + "_unavailable")
+        # The process_key binding of _sample, from this check's values.
+        binding = (self._origin[2], uids[0], pid, entry.start, namespace, *entry.dir_id)
+        return (after[3] == entry.start and _exec_signature(after[0], after[1]) == entry.signature
+                and hashlib.sha256(str(binding).encode("ascii")).hexdigest() == entry.key
+                and exe == entry.identity["exe_basename"] and label == entry.identity["agent_label"]
+                and recognition == entry.identity["recognition"] and gaps == entry.gaps)
+
+    def _same_instance(self, previous, entry):
+        """Whether a re-identified process may continue the previous rate baseline."""
+        if (previous.key, previous.start, previous.uid) != (entry.key, entry.start, entry.uid):
+            return False  # the reference rule: same process_key, start time and UID
+        if previous.stat_fd is None:
+            return True  # sampled with transient opens: the reference rule is all there is
+        try:
+            # The old descriptor still reads only while that instance exists. The
+            # fresh lookup by name happened before this read, so it found the same one.
+            return _kept_stat(previous.stat_fd, entry.pid)[3] == entry.start
+        except (OSError, ValueError):
+            return False
+
+    def _next_due(self, previous, t, pid):
+        """When a process identified or revalidated at t is next revalidated.
+
+        Each process keeps the phase it was given at first sight, so revalidations
+        stay spread over the period instead of following the tick at which they ran.
+        After a gap longer than the period every process is overdue at once; each
+        then moves to the next point of its own phase, which spreads them again.
+        """
+        if previous is None:
+            return t + self._stagger(pid)
+        due = previous.due
+        if due > t:
+            return due  # re-identified before it was due (an exec or an owner change)
+        return due + self._period * ((t - due) // self._period + 1)
+
+    def _stagger(self, pid):
+        # Spread first revalidations over the whole period, so processes
+        # discovered together are not all revalidated in one tick.
+        return self._period * ((pid * 2654435761) % 2**32) // 2**32
+
+    def _record(self, entry, t, ppid, state, cpu, read, write, rss, threads):
+        """Store this observation and its rates. The rules mirror _rates."""
+        hz, cpus = self._hz, self._cpus
+        entry.ppid, entry.state, entry.cpu, entry.read, entry.write = ppid, state, cpu, read, write
+        entry.rss, entry.threads = rss, threads
+        entry.cpu_rate = entry.machine = entry.read_rate = entry.write_rate = None
+        if entry.base is not None:
+            entry.rate_gaps = (entry.base,)
+        elif not 0 < entry.base_t < t < 2**64:
+            entry.rate_gaps = ("invalid_interval",)
+        else:
+            seconds = (t - entry.base_t) / 1e9
+            gaps = []
+            if cpu is not None:
+                before = entry.base_cpu
+                if before is None:
+                    gaps.append("cpu_ticks_baseline_missing")
+                elif cpu < before:
+                    gaps.append("cpu_ticks_reset")
+                elif not hz or entry.base_hz != hz:
+                    gaps.append("tick_rate_unavailable")
+                else:
+                    entry.cpu_rate = (cpu - before) / hz / seconds * 100
+                    if cpus and entry.base_cpus == cpus:
+                        entry.machine = entry.cpu_rate / cpus
+                    else:
+                        gaps.append("cpu_count_unavailable")
+            for key, value, before in (("read_bytes", read, entry.base_read),
+                                       ("write_bytes", write, entry.base_write)):
+                if value is None:
+                    continue
+                if before is None:
+                    gaps.append(key + "_baseline_missing")
+                elif value < before:
+                    gaps.append(key + "_reset")
+                elif key == "read_bytes":
+                    entry.read_rate = (value - before) / seconds
+                else:
+                    entry.write_rate = (value - before) / seconds
+            entry.rate_gaps = tuple(gaps)
+        entry.base, entry.base_t, entry.base_hz, entry.base_cpus = None, t, hz, cpus
+        entry.base_cpu, entry.base_read, entry.base_write = cpu, read, write

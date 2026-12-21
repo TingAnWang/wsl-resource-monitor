@@ -19,10 +19,11 @@ class SourceReview(proc_fixture.Fixture):
         super().setUp()
         self.jobs = self.enterContext(patch.object(cli, "snapshot", return_value=controlled()))
         self.wall = self.enterContext(patch.object(dashboard.time, "monotonic", return_value=10))
-        self.sampler = dashboard.Sampler(self.base, 2, discovery="process")
-        # Redirect only the root. The real probe returns a structured failure
+        # Redirect only the root. The real census returns a structured failure
         # rather than raising for an unavailable boot ID or proc filesystem.
-        self.sampler._process_probe = partial(process_monitor.probe_processes, proc_root=self.proc)
+        with patch.object(process_monitor, "Census", partial(process_monitor.Census, proc_root=self.proc)):
+            self.sampler = dashboard.Sampler(self.base, 2, discovery="process")
+        self.addCleanup(self.sampler.close)
 
     def frame(self):
         self.clock.return_value += 2 * 10**9

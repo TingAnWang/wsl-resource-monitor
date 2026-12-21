@@ -1,6 +1,6 @@
 # WSL Resource Monitor: step-by-step runbook
 
-This guide covers **0.7.1** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
+This guide covers **0.8.0** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
 
 The monitor observes Linux processes visible inside the current WSL distribution. It can place **new commands** under CPU, memory, swap, task and time limits. Existing processes are observation-only. Windows applications, remote inference and automatic intervention against unknown software are outside its control. GPU readings are shared device telemetry; there is no per-agent GPU accounting or GPU/VRAM quota.
 
@@ -10,27 +10,27 @@ Open the [repository](https://github.com/TingAnWang/wsl-resource-monitor) while 
 
 Save these three files together in a fresh directory under your WSL Linux home. The links point to the versioned repository location. If the files are unavailable there, obtain the matching set directly from the release owner. Once you have them, you can install offline.
 
-- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.1/wsl-resource-0.7.1.tar.gz?raw=true)
-- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.1/wsl-resource-0.7.1.tar.gz.sha256?raw=true)
-- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.7.1/wsl-resource-0.7.1.manifest.sha256?raw=true)
+- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.8.0/wsl-resource-0.8.0.tar.gz?raw=true)
+- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.8.0/wsl-resource-0.8.0.tar.gz.sha256?raw=true)
+- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.8.0/wsl-resource-0.8.0.manifest.sha256?raw=true)
 
 In Windows PowerShell, run `wsl.exe --list --verbose` and confirm your distribution uses version 2. In its Linux terminal, run `python3 --version`; installation requires Python 3.12 or newer. The tested baseline is Ubuntu 24.04, Python 3.12 and systemd 255 on WSL 2. Other machines still need their own preflight.
 
-**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.7.0](INSTALL_WSL.md#upgrade-from-070), [0.6.0](INSTALL_WSL.md#upgrade-from-060), [0.5.0](INSTALL_WSL.md#upgrade-from-050), [0.4.0](INSTALL_WSL.md#upgrade-from-040), [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.7.1, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
+**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.7.1](INSTALL_WSL.md#upgrade-from-071), [0.7.0](INSTALL_WSL.md#upgrade-from-070), [0.6.0](INSTALL_WSL.md#upgrade-from-060), [0.5.0](INSTALL_WSL.md#upgrade-from-050), [0.4.0](INSTALL_WSL.md#upgrade-from-040), [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.8.0, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
 
 For a fresh installation, run each command below in order from the directory containing the downloads. Stop if verification or installation fails.
 
 ```sh
-sha256sum -c wsl-resource-0.7.1.tar.gz.sha256
-tar -xzf wsl-resource-0.7.1.tar.gz
-sha256sum -c wsl-resource-0.7.1.manifest.sha256
-cd wsl-resource-0.7.1
+sha256sum -c wsl-resource-0.8.0.tar.gz.sha256
+tar -xzf wsl-resource-0.8.0.tar.gz
+sha256sum -c wsl-resource-0.8.0.manifest.sha256
+cd wsl-resource-0.8.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 ```
 
-Look for `OK` on each checksum check, the installed executable path and version `0.7.1`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
+Look for `OK` on each checksum check, the installed executable path and version `0.8.0`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
 
 ## 2. Check capabilities and the record directory
 
@@ -91,9 +91,9 @@ Read [Orca status and age](DASHBOARD.md#orca-sampling-and-freshness) before comp
 
 ### Check a missing GPU or Orca reading
 
-The dashboard can show a GPU reading even if `doctor` timed out. The CLI allows one second by default. The dashboard gives a single background GPU query five seconds. Publication and browser polling can add delay.
+The dashboard can show a GPU reading even if `doctor` timed out. The CLI allows one second by default. The dashboard keeps one long-running `nvidia-smi` (**stream mode**) and allows at least five seconds per reading. If the stream fails it falls back to one background query at a time with five seconds each (**one-shot mode**) and retries the stream later. Publication and browser polling can add delay.
 
-1. In **Live**, check [Shared GPU](DASHBOARD.md#gpu-history). **Waiting** means the first result has yet to arrive. During the next query the card can retain the last completed reading. Its age counts from the start of that completed query. A **cached** value adds no new chart point.
+1. In **Live**, check [Shared GPU](DASHBOARD.md#gpu-history). **Waiting** means the first result has yet to arrive. Until the next reading the card can retain the last completed one. Its age counts from the start of that completed query, or in stream mode from the reading's arrival. A **cached** value adds no new chart point.
 2. Read the source status, failure count and retry countdown. If paused, choose **Resume** for the current countdown. The GPU status stays visible with its details collapsed. A disabled Orca source in process-only mode is expected.
 3. Wait for the [automatic retry](DASHBOARD.md#when-gpu-or-orca-readings-fail). Repeated failures increase the wait. Healthy sources continue on their own schedules. Reloading the page does not force a probe.
 4. Report gaps as unavailable observations. An unsupported sensor stays `null` in the API and shows a dash on the dashboard. A measured zero is valid. Do not assume the GPU was idle, an agent stopped or a job finished. Missing observations cannot be recovered by refreshing the dashboard. Use the job's receipt for its outcome.
@@ -176,7 +176,7 @@ If no receipt arrives, preserve the diagnostics and inspect the original launche
 
 `stop` verifies ownership and the current service identity. Refusal or unverified cleanup is a problem to inspect, not permission to kill the recorded PID. A normal completed job needs no stop command. Its files include `manifest.json`, `events.jsonl`, `receipt.json` and `REPORT.md` in the selected private store.
 
-Check the recorded outcome, systemd result, payload exit and cleanup evidence together. Typical wrapper exits are 124 for timeout, 137 for recorded OOM and 143 for an accepted stop. An exit number alone does not establish the cause. Saved counters can precede exit and sampled peaks need not capture the lifetime peak. See [records and recovery](RECORDS.md).
+Check the recorded outcome, systemd result, payload exit and cleanup evidence together. Typical wrapper exits are 124 for a job's own wall-time limit, 137 for recorded OOM and 143 for an accepted stop. Since 0.8.0 a stop that had to kill a job ignoring TERM is 143, not 124; `stop_enforcement` then reads `killed_after_grace`. Also since 0.8.0, a job that exits by itself before its wall-time limit and leaves processes behind that systemd has to kill returns its own exit code with a warning, not 124. An exit number alone does not establish the cause. Saved counters can precede exit and sampled peaks need not capture the lifetime peak. See [records and recovery](RECORDS.md).
 
 ## 8. Optional Orca session recording
 
@@ -200,13 +200,15 @@ The default CLI candidate is `~/.orca/cli/bin/orca`. If necessary, pass its full
 | Real test API unavailable | Check the running server's version and link. Versions before 0.5.0 do not offer the real test API. |
 | Real test blocked or cleanup uncertain | Review the [real test recovery steps](#real-limit-tests-for-humans-and-ai-operators). Retain evidence until cleanup is independently verified. |
 | CPU rate or process is missing | Wait for two samples; inspect scope, identity and coverage. Unknown is not zero. |
-| Orca rows appear older than the host | Check the Orca age and warnings. Cached frames reuse a reading. The step 4 process-only example disables Orca entirely. |
+| Orca rows appear older than the host | Check the Orca age, the metadata age and warnings. Cached frames reuse a reading, and Orca metadata is refreshed about every 30 seconds while the page is open. A new agent waits about 10 seconds for confirmation. The step 4 process-only example disables Orca entirely. |
 | NVIDIA readings unavailable | Read the feature diagnostics and the [GPU retry countdown](#check-a-missing-gpu-or-orca-reading). CPU, RAM and process monitoring can continue without GPU support. |
 | Expected history is absent | Check the Linux user and state settings; do not delete, merge or move stores to resolve ambiguity. |
 | Launch reports an active shared-budget conflict | Inspect current jobs and coordinate their completion or use their agreed settings; do not alter a running sibling's limits. |
 | Stop or final status is unverified | Preserve diagnostics and records, inspect manager connectivity and identity; do not claim cleanup succeeded. |
+| Installer says controlled jobs are still running | Wait for them to finish or stop them by job ID, then rerun it. Add `--ignore-running-jobs` only if those jobs may lose their result: they would end as `unknown` with exit 125. See [jobs during an upgrade](INSTALL_WSL.md#controlled-jobs-during-an-upgrade). |
+| A job ended `unknown` with `systemd completion data unavailable` | Check whether its installation was replaced or removed while it ran. Its own exit code is not recorded. |
 
-Resolve any real test cleanup and record the outcome before stopping the dashboard. Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop your other controlled jobs separately. To remove 0.7.1, run `python3 install.py --uninstall` from the extracted `wsl-resource-0.7.1` directory, repeating any custom `--prefix`. For an older version, use its matching uninstaller. Removal preserves records. Coordinate WSL restart, boot configuration and system-wide changes separately. `wsl.exe --shutdown` stops all running distributions.
+Resolve any real test cleanup and record the outcome before stopping the dashboard. Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop your other controlled jobs separately: the 0.8.0 uninstaller refuses while any are running. To remove 0.8.0, run `python3 install.py --uninstall` from the extracted `wsl-resource-0.8.0` directory, repeating any custom `--prefix`. For an older version, use its matching uninstaller. Removal preserves records. Coordinate WSL restart, boot configuration and system-wide changes separately. `wsl.exe --shutdown` stops all running distributions.
 
 ## Checklist for an AI operator
 
@@ -218,4 +220,4 @@ Resolve any real test cleanup and record the outcome before stopping the dashboa
 6. When a command fails, report the diagnostic and unknowns. Do not bypass preflight, silently raise budgets, select another record store, or substitute PID killing.
 7. At completion, check receipts and cleanup; report measured usage with its scope and gaps. Leave unrelated work alone and avoid rerunning accepted checks without a new reason.
 
-The 0.7.1 archive includes this runbook and the [validation guide](VALIDATION.md). It separates the read-only GPU and browser checks from the live limit tests run for 0.7.0.
+The 0.8.0 archive includes this runbook and the [validation guide](VALIDATION.md). It separates what was checked for 0.8.0 from the read-only GPU and browser checks of 0.7.1 and the live limit tests run for 0.7.0.

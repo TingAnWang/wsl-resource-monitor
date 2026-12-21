@@ -1,5 +1,38 @@
 # WSL Resource Monitor validation
 
+## 0.8.0 release status
+
+**645 tests passed and 21 optional tests were skipped** out of 666 in the offline suite on 2026-12-21, on one WSL 2 laptop with 16 logical CPUs. The passes include 31 distribution and installer tests and a wrapper running 80 JavaScript checks. The skips are 6 upgrade checks that need the older archives, 5 bounded systemd probes, 1 live process-census check and 9 live scenario tests. With the published archives of 0.2.0 through 0.7.1 supplied, the upgrade checks passed: records written by each of these versions were preserved through its own uninstaller and the 0.8.0 installer. With `DELTA_RESOURCE_LIVE_TESTS=1`, the 15 tests in `tests.test_core` passed. They start real bounded jobs, including the 5 probes.
+
+### Release archive
+
+Two builds of `wsl-resource-0.8.0.tar.gz` (75 files) were byte-identical. The published checksum file identifies the archive. Compared with 0.7.1, the archive adds the GPU stream and Orca metadata cache modules and their tests, and the tests for controller locking, the helper, manager queries, supervision and hot-path equivalence. The development-only copy of the 0.7.1 helper used for differential tests is not shipped. Installed from the archive into a temporary prefix, the command printed `0.8.0` and `doctor` passed its control preflight. Removal left only the empty prefix directories.
+
+### Upgrading while controlled jobs run
+
+Real bounded jobs were started from temporary installations, and the installation was replaced or removed while they ran. In each case (0.7.1 removed before installing 0.8.0, the same version installed again, or removed) the job ran to its end, its post-stop step could not start, and the receipt said outcome `unknown` with wrapper exit 125. With 0.8.0, installing again or removing while a job ran was refused with exit 2 and left the files in place. With `--ignore-running-jobs`, removal went ahead with a warning and the job ended as before. See [Controlled jobs during an upgrade](INSTALL_WSL.md#controlled-jobs-during-an-upgrade).
+
+### Dashboard and measurements
+
+A dashboard started from the source tree on a free loopback port, with Orca pointed at an absent command, served frames with the fields [documented](DASHBOARD_API.md) for 0.8.0: `monitor`, census totals and omitted sums with their `missing` counts, `gpu_sampling.mode` `stream` with a 5-second budget at a two-second interval, and the four `session_sampling.metadata_*` fields. It stopped 0.1 seconds after Ctrl-C. No Orca session rows were present, so session `reasons` were compared with the code instead.
+
+[What is new in 0.8.0](../DISTRIBUTION_README.md#what-is-new-in-080) lists the cost measurements and their conditions. They come from development builds measured the same day, the dashboard figures against the code of this release.
+
+### Not checked for 0.8.0
+
+The opt-in live scenario suite (`DELTA_RESOURCE_SCENARIO_TESTS=1`, which includes a deliberate out-of-memory job), the installed real limit tests and a GPU workload were not run. The page was checked in headless Chromium on development branches, and offline with the JavaScript checks, but not on the installed release. Other machines, other WSL kernels and other NVIDIA drivers remain unverified.
+
+### Check the dashboard without starting a job
+
+1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.8.0`. Read the preflight and open the private dashboard link. The process-only example keeps Orca disabled.
+2. In **Live**, compare [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) with the host cards at the same frame. Missing measurements should appear as gaps or dashes. Zero readings should remain visible. Filter the process list down to no matches. Overall history should continue updating.
+3. If GPU readings are available, check that the GPU status says **stream mode** and compare the reading time (**Query started**) with the host frame. In stream mode that time is when the reading arrived. A [GPU reading](DASHBOARD.md#gpu-history) can first appear in a later frame. A cached card should retain the earlier time without adding another chart point. An unsupported sensor can show a dash while another sensor reports zero.
+4. Clear the filter, select a process and use **Inspect** to pause at an earlier frame. Sort the rows, change pages if available and select another process. The overall and GPU samples should stay pinned. Collapse both panels, switch browser tabs and return. Expand the panels. The paused frame should still be selected. Choose **Resume** to see current readings. If GPU telemetry is unavailable, the other charts should still work.
+5. With Orca available, try the [two-second base and six-second Orca example](DASHBOARD.md#orca-sampling-and-freshness) with `--port 0` for a separate dashboard on a free port. Watch the Orca observation time and age over several frames. The same cached observation should contribute only one history point. If the GPU or Orca is unavailable, check its [age and retry status](DASHBOARD.md#when-gpu-or-orca-readings-fail) while other readings update. Pause and resume to compare the frozen and live countdowns. Check for a gap across the outage. Do not interrupt a working driver or agent to force a failure.
+6. On a fresh server, open **Simulation** and inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and check that simulated points stay separate. Stop only your test dashboards with Ctrl-C when finished. Ctrl-C can take up to two seconds while the GPU query ends.
+
+These checks require no controlled jobs, GPU workload or system changes.
+
 ## 0.7.1 release status
 
 **421 tests passed and 14 optional live tests were skipped** out of 435 in the offline suite. The passes include 24 distribution tests and a wrapper running 66 JavaScript checks. Upgrade fixtures preserved records from 0.2.0 through 0.7.0.
@@ -12,16 +45,7 @@ The server initially reported **Waiting** with no device readings. All nine desk
 
 Offline fixtures covered failure recovery, repeated readings and a query spanning multiple host updates. The live samples did not exercise those cases. Another dashboard could query the same device during observation. These results cannot establish the cause of a slow response, guarantee future latency or predict behavior on other machines. No GPU workload or live enforcement test ran for 0.7.1. The [earlier CPU, memory and task checks](#separate-live-limit-checks) belong to 0.7.0.
 
-### Check the dashboard without starting a job
-
-1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.7.1`. Read the preflight and open the private dashboard link. The process-only example keeps Orca disabled.
-2. In **Live**, compare [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) with the host cards at the same frame. Missing measurements should appear as gaps or dashes. Zero readings should remain visible. Filter the process list down to no matches. Overall history should continue updating.
-3. If GPU readings are available, compare **Query started** with the host frame. A [GPU reading](DASHBOARD.md#gpu-history) can first appear in a later frame. A cached card should retain the earlier query time without adding another chart point. An unsupported sensor can show a dash while another sensor reports zero.
-4. Clear the filter, select a process and use **Inspect** to pause at an earlier frame. Sort the rows, change pages if available and select another process. The overall and GPU samples should stay pinned. Collapse both panels, switch browser tabs and return. Expand the panels. The paused frame should still be selected. Choose **Resume** to see current readings. If GPU telemetry is unavailable, the other charts should still work.
-5. With Orca available, try the [two-second base and six-second Orca example](DASHBOARD.md#orca-sampling-and-freshness) with `--port 0` for a separate dashboard on a free port. Watch the Orca observation time and age over several frames. The same cached observation should contribute only one history point. If the GPU or Orca is unavailable, check its [age and retry status](DASHBOARD.md#when-gpu-or-orca-readings-fail) while other readings update. Pause and resume to compare the frozen and live countdowns. Check for a gap across the outage. Do not interrupt a working driver or agent to force a failure.
-6. On a fresh server, open **Simulation** and inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and check that simulated points stay separate. Stop only your test dashboards with Ctrl-C when finished.
-
-These checks require no controlled jobs, GPU workload or system changes.
+The dashboard checklist for 0.7.1 is the [0.8.0 checklist](#check-the-dashboard-without-starting-a-job) with version `0.7.1`, one-shot GPU queries and no stream-mode status.
 
 ## 0.7.0 release status
 

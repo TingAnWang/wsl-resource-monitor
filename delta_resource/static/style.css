@@ -73,6 +73,7 @@ h3 { font-size: 13px; color: var(--muted); font-weight: 600; }
 #simulation[aria-pressed=true] { background: #ffdf9d; color: #623700; }
 #health { text-align: right; font-size: 12px; color: #b9c9da; }
 #status { display: block; font-size: 13px; color: #fff; font-weight: 600; }
+#cost { display: block; font-size: 11px; }
 #status::before {
   content: "";
   display: inline-block;
@@ -259,6 +260,7 @@ dd span { color: var(--muted); font-size: 13px; font-weight: 450; }
 #sessionSampling { margin: -4px var(--pad) 12px; }
 #gpuSampling { margin: 8px 0 0; }
 :is(#sessionSampling, #gpuSampling)[data-warning=true] { color: var(--amber); }
+#processScope .totals { display: block; }
 #processes { flex-grow: 1.45; }
 #processTools { padding: 0 var(--pad) 7px; font-size: 12px; color: var(--muted); }
 .processFilters, #processPages, .agentFilter { display: flex; align-items: center; gap: 9px; }

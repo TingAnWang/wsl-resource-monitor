@@ -9,18 +9,22 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from delta_resource import dashboard, monitor, process_monitor, records, sampling, session_monitor
+from delta_resource import dashboard, monitor, process_monitor, records, sampling, session_cache, session_monitor
 
 if __package__:
     from . import test_monitor as host_fixture
     from .test_dashboard import GPU_UUID, PRIVATE, completed, controlled
     from .test_process_dashboard import process_frame
-    from .test_session_cli import observation
+    from .test_session_cli import BUNDLE, fake_metadata, observation, primed, settle
 else:
     import test_monitor as host_fixture
     from test_dashboard import GPU_UUID, PRIVATE, completed, controlled
     from test_process_dashboard import process_frame
-    from test_session_cli import observation
+    from test_session_cli import BUNDLE, fake_metadata, observation, primed, settle
+
+
+def oneshot(source, clock, project, interval):
+    return sampling.GpuProbe(source, clock, project)
 
 
 class Schedule(unittest.TestCase):
@@ -66,6 +70,8 @@ class DashboardFixture(host_fixture.Fixture):
         self.state = self.root.parent / "private"
         self.clock = self.enterContext(patch.object(dashboard, "time"))
         self.clock.monotonic.return_value = 0
+        # The metadata cache's suspend-aware clock follows the mocked monotonic clock.
+        self.enterContext(patch.object(session_cache, "clock", lambda: self.clock.monotonic.return_value))
         self.enterContext(patch.object(monitor.time, "sleep"))
         self.cpu = self.enterContext(patch.object(monitor, "_host_cpu_percent", return_value=25.0))
         self.enterContext(patch.object(records, "_boot_id", return_value="fixture"))
@@ -74,17 +80,21 @@ class DashboardFixture(host_fixture.Fixture):
         self.real_gpu = monitor._gpu
         self.gpu = self.enterContext(patch.object(monitor, "_gpu", return_value=controlled()["host"]["gpu"]))
         self.orca = self.enterContext(patch.object(session_monitor, "probe_sessions", return_value=observation(1)))
-        self.processes = self.enterContext(patch.object(process_monitor, "probe_processes", return_value=process_frame()))
+        self.fetch = fake_metadata(self)
+        self.census = self.enterContext(patch.object(process_monitor, "Census")).return_value
+        self.processes = self.census.observe
+        self.processes.return_value = process_frame()
         self.enterContext(patch.object(process_monitor, "load_rules", return_value=()))
+        # These cases cover the one-shot fallback. test_gpu_stream.py covers the stream.
+        self.enterContext(patch.object(dashboard, "GpuStream", oneshot))
         self.sampler = self.new_sampler()
 
     def new_sampler(self, mode="auto"):
-        sampler = dashboard.Sampler(self.state, 2, discovery=mode)
-        self.addCleanup(sampler.close)
-        return sampler
+        return primed(dashboard.Sampler(self.state, 2, discovery=mode), self)
 
     def tick(self, now):
         self.clock.monotonic.return_value = now
+        settle(self.sampler)
         self.sampler.sample()
         result = self.sampler.read()
         self.assertNotIn(PRIVATE, json.dumps(result, allow_nan=False))
@@ -365,7 +375,9 @@ class DashboardBackoff(DashboardFixture):
 
     def test_missing_driver_and_optional_cli_age_without_phantom_attempts(self):
         self.gpu.side_effect = self.real_gpu
-        self.orca.return_value = None
+        self.fetch.return_value = None  # optional Orca CLI missing
+        self.fetch.reset_mock()
+        self.sampler = self.new_sampler()
         self.tick(0)
         failed = self.tick(2)
         cached = self.tick(4)
@@ -381,11 +393,15 @@ class DashboardBackoff(DashboardFixture):
             self.assertIsNotNone(datetime.fromisoformat(read[key]["timestamp_utc"]).tzinfo)
             read[key]["warnings"].append(PRIVATE)
             self.assertNotIn(PRIVATE, self.sampler.read()[key]["warnings"])
-        self.assertEqual((self.gpu.call_count, self.orca.call_count), (3, 2))
+        settle(self.sampler)
+        self.assertEqual((self.gpu.call_count, self.fetch.call_count, self.orca.call_count), (3, 2, 0))
         self.gpu.side_effect = None
+        self.fetch.return_value = BUNDLE
         self.orca.return_value = observation(0)
-        resumed = self.tick(1000)
-        self.assertEqual((self.gpu.call_count, self.orca.call_count), (4, 3))
+        # The tick only starts the refresh. The next base tick observes the new metadata.
+        self.assertEqual(self.tick(1000)["session_sampling"]["status"], "unavailable")
+        resumed = self.tick(1002)
+        self.assertEqual((self.gpu.call_count, self.fetch.call_count, self.orca.call_count), (5, 3, 1))
         self.assertEqual(resumed["session_sampling"]["status"], "ok")
         self.assertEqual(resumed["gpu_sampling"]["status"], "ok")
         self.assertIsNone(self.orca.call_args.args[0])
@@ -556,7 +572,7 @@ class DashboardBackoff(DashboardFixture):
         frames = [self.tick(t) for t in (0, 2, 4, 6, 8, 10, 12)]
         self.assertEqual([f["gpu_sampling"]["sequence"] for f in frames], list(range(1, 8)))
         self.assertEqual([f["session_sampling"]["sequence"] for f in frames], [1, 1, 1, 2, 2, 2, 2])
-        self.assertIsNotNone(self.processes.call_args.args[0])
+        self.census.reset.assert_not_called()
         self.orca.side_effect = None
         self.gpu.side_effect = OSError(PRIVATE)
         for when in (14, 16, 18, 20, 22, 24):

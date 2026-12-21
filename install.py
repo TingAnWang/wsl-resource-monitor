@@ -17,11 +17,13 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import stat
+import subprocess
 import tempfile
 
 
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 SOURCE = Path(__file__).absolute().parent
 RUNTIME = (
     "bin/wsl-resource",
@@ -34,12 +36,14 @@ RUNTIME = (
     "delta_resource/cli.py",
     "delta_resource/config.py",
     "delta_resource/dashboard.py",
+    "delta_resource/gpu_stream.py",
     "delta_resource/limit_tests.py",
     "delta_resource/monitor.py",
     "delta_resource/process_monitor.py",
     "delta_resource/records.py",
     "delta_resource/runner.py",
     "delta_resource/sampling.py",
+    "delta_resource/session_cache.py",
     "delta_resource/session_identity.py",
     "delta_resource/session_monitor.py",
     "delta_resource/session_records.py",
@@ -49,6 +53,16 @@ RUNTIME = (
 )
 DIRECTORIES = ("bin", "delta_resource", "delta_resource/static")
 MARKER = ".wsl-resource-install.json"
+SYSTEMCTL = "/usr/bin/systemctl"
+# Controlled-job units as delta_resource.backend names them. Until a unit has
+# run its post-stop step, it needs the gate helper of the installation that
+# launched it, and its launcher keeps running from the same files.
+JOB_UNIT = re.compile(r"delta-resource-[0-9a-f]{32}\.service")
+IGNORE_JOBS = "--ignore-running-jobs"
+
+
+class RunningJobs(ValueError):
+    """Live controlled jobs would lose their result if the installation changed now."""
 
 
 def check_directory(path, *, owned=False, source=False):
@@ -226,7 +240,122 @@ def publish(prefix, command, files, old):
             raise
 
 
-def change(prefix, uninstall):
+def compile_cache():
+    """The dashboard's Node compile cache for the Orca CLI. It is rebuilt on demand."""
+    base = os.environ.get("XDG_CACHE_HOME", "")
+    base = Path(base) if os.path.isabs(base) else Path.home() / ".cache"
+    return base / "wsl-resource/orca-cli"
+
+
+def remove_cache(path):
+    """Remove the dashboard's compile cache at path, <base>/wsl-resource/orca-cli.
+
+    The base must be this user's and not writable by others, as the dashboard
+    requires. Both levels below it must be real directories this user owns. All
+    checks and the removal go through descriptors of the checked directories, so
+    a path swapped after a check cannot redirect the removal.
+    """
+    nofollow = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        base = os.open(path.parent.parent, os.O_RDONLY | os.O_DIRECTORY)  # a linked ~/.cache is fine
+    except FileNotFoundError:
+        return False
+    try:
+        info = os.fstat(base)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError(f"Kept the compile cache below {path.parent.parent}, which others can change")
+        try:
+            parent = os.open(path.parent.name, nofollow, dir_fd=base)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            if error.errno not in (errno.ELOOP, errno.ENOTDIR):
+                raise
+            raise ValueError(f"Kept an unexpected entry at {path.parent}") from None
+        try:
+            if os.fstat(parent).st_uid != os.getuid():
+                raise ValueError(f"Kept an unexpected entry at {path.parent}")
+            try:
+                info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError(f"Kept an unexpected entry at {path}")
+            # Descriptor-based on Linux: it never follows a link, at the top or in the tree.
+            shutil.rmtree(path.name, dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            os.rmdir(path.parent.name, dir_fd=base)
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.ENOENT, errno.ENOTDIR):
+                raise
+        return True
+    finally:
+        os.close(base)
+
+
+def running_jobs():
+    """Count this user's controlled-job units that are not inactive, or None if unknown.
+
+    Units of every installation count: their names do not say which files
+    they use. None means the user manager could not be asked or gave an
+    answer this function does not understand.
+    """
+    try:
+        result = subprocess.run(
+            [SYSTEMCTL, "--user", "--no-pager", "--plain", "--no-legend", "--full",
+             "list-units", "--all", "--type=service", "--", "delta-resource-*.service"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
+        if result.returncode or len(result.stdout) > 1 << 20:
+            return None
+        lines = result.stdout.decode("utf-8").splitlines()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    units = set()
+    for line in lines:
+        fields = line.split()
+        if fields and fields[0] in ("●", "*"):  # A marker some versions print before a unit.
+            del fields[0]
+        if not fields:
+            continue
+        # UNIT LOAD ACTIVE SUB DESCRIPTION
+        if len(fields) < 4 or not JOB_UNIT.fullmatch(fields[0]):
+            return None
+        if fields[2] not in ("inactive", "failed"):
+            units.add(fields[0])
+    return len(units)
+
+
+def check_jobs(uninstall, ignore):
+    """Refuse to remove program files that live controlled jobs still need."""
+    action = "removing" if uninstall else "replacing"
+    count = running_jobs()
+    if count is None:
+        print("Could not check for running controlled jobs: the systemd user manager did not "
+              f"answer. Continuing with {action} the installation. A controlled job still running "
+              "from it would end with outcome unknown.", file=sys.stderr)
+        return
+    if not count:
+        return
+    one = count == 1
+    jobs = "1 controlled job is" if one else f"{count} controlled jobs are"
+    them = "it" if one else "them"
+    effect = (f"{'It' if one else 'Each'} keeps running, but systemd cannot start its post-stop step "
+              "once the files are gone, so it ends with outcome unknown and exit 125, and its own "
+              "exit code is lost.")
+    if ignore:
+        print(f"Warning: {jobs} still running. Continuing because of {IGNORE_JOBS}. {effect}",
+              file=sys.stderr)
+        return
+    raise RunningJobs(
+        f"{jobs} still running, and {action} this installation now would delete files that "
+        f"{'it uses' if one else 'they use'}. {effect} Wait for {them} to finish, or stop {them} "
+        f"with 'wsl-resource stop JOB_ID' ('wsl-resource status' lists job IDs), then run the "
+        f"installer again. To accept the loss and continue, add {IGNORE_JOBS}.")
+
+
+def change(prefix, uninstall, *, ignore_jobs=False):
     if prefix.anchor != "/" or prefix == Path("/") or ".." in prefix.parts:
         raise ValueError("Use an absolute per-user prefix without '..' components")
     for path in (str(prefix), sys.executable):
@@ -257,9 +386,12 @@ def change(prefix, uninstall):
         for directory in (prefix / "bin", prefix / "lib"):
             check_directory(directory, owned=True)
         old = existing_install(prefix, command)
+        if uninstall and old is None:
+            raise ValueError(f"No installation at {prefix}")
+        if old is not None:
+            # Only a replacement or removal deletes files a running job may use.
+            check_jobs(uninstall, ignore_jobs)
         if uninstall:
-            if old is None:
-                raise ValueError(f"No installation at {prefix}")
             command.unlink()
         else:
             publish(prefix, command, files, old)
@@ -274,10 +406,14 @@ def main():
     parser.add_argument("--prefix", type=Path, default=Path.home() / ".local",
                         help="absolute per-user Linux path (default ~/.local)")
     parser.add_argument("--uninstall", action="store_true",
-                        help="remove verified program files only, preserving monitoring records")
+                        help="remove verified program files and the Orca CLI compile cache, "
+                             "preserving monitoring records")
+    parser.add_argument(IGNORE_JOBS, action="store_true",
+                        help="replace or remove the installation even while controlled jobs run; "
+                             "those jobs then end as failed with outcome unknown")
     args = parser.parse_args()
     try:
-        command = change(args.prefix, args.uninstall)
+        command = change(args.prefix, args.uninstall, ignore_jobs=args.ignore_running_jobs)
     except KeyboardInterrupt:
         parser.exit(130, f"Installer interrupted. Check {args.prefix / 'bin/wsl-resource'} "
                          "before retrying.\n")
@@ -285,6 +421,11 @@ def main():
         parser.error(str(error))
     if args.uninstall:
         print(f"Removed {command}. Monitoring records preserved.")
+        try:
+            if remove_cache(compile_cache()):
+                print("Removed the Orca CLI compile cache.")
+        except (OSError, ValueError, RuntimeError) as error:
+            print(f"Kept the Orca CLI compile cache: {error}", file=sys.stderr)
     else:
         quoted = shlex.quote(str(command))
         print(f"Installed WSL Resource Monitor {VERSION} at {command}")

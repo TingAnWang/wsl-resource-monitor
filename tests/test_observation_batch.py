@@ -97,7 +97,8 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(command[0], backend.SYSTEMCTL)
         self.assertIn("show", command)
         self.calls["manager"] += 1
-        return _block(self.props[command[-1]])
+        # As systemctl show: one block per unit, in request order.
+        return "\n\n".join(_block(self.props[unit]) for unit in command[command.index("--") + 1:])
 
     def reply(self, units):
         self.assertEqual(units[0], backend.SLICE)
@@ -466,7 +467,7 @@ class SnapshotTests(unittest.TestCase):
             backend.stop_owned(job)
         with self.assertRaisesRegex(backend.ControlError, "InvocationID"):
             backend.verify(job["job_id"], job["invocation_id"], 1, {}, SLICE_ID)
-        self.assertEqual(self.calls["manager"], 3)
+        self.assertEqual(self.calls["manager"], 2)  # One query each for unit and slice.
         with monitor.observe_slice(backend.SLICE_PATH):
             _write(self.slice, {"pids.max": 2})
             self.assertEqual(monitor.sample_job(job["cgroup_path"])["effective_limits"]["tasks_max"], 2)

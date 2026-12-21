@@ -5,6 +5,7 @@ import errno
 import io
 import json
 import os
+import posix
 from pathlib import Path
 import runpy
 import select
@@ -16,7 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
@@ -108,6 +109,7 @@ class Offline(Checks):
         self.client.return_value.poll.return_value = None
         stack.enter_context(patch.object(os, "getpriority", return_value=10))
         stack.enter_context(patch.object(backend, "show", side_effect=self.show))
+        stack.enter_context(patch.object(backend, "show_with_slice", side_effect=self.show_with_slice))
         self.commands = []
         stack.enter_context(patch.object(backend, "_output", side_effect=self.manager))
         args = cli.parser().parse_args([*_options("success"), "fixture"])
@@ -125,7 +127,9 @@ class Offline(Checks):
         self.conn.recv.return_value = b""
         peer = stack.enter_context(patch.object(runner, "peer"))
         peer.return_value.__enter__.return_value = self.conn, self.pid, {"invocation_id": self.invocation}
-        stack.enter_context(patch.object(select, "select", return_value=([True], [], [])))
+        waiter = MagicMock(return_value=True)  # The launch gate connects at once.
+        waiter.__enter__.return_value = waiter
+        stack.enter_context(patch.object(runner, "_Waiter", return_value=waiter))
         for directory, cpu, memory, tasks in (
             (self.path, "40000 100000", "100663296", "12"),
             (self.path.parent, "60000 100000", "268435456", "24"),
@@ -136,7 +140,11 @@ class Offline(Checks):
                                "memory.events": "oom 0\noom_kill 0"}.items():
                 (directory / key).write_text(value)
 
-    def show(self, name=None):
+    def show_with_slice(self, unit):
+        aggregate = self.show(backend.SLICE)
+        return self.show(unit), aggregate
+
+    def show(self, name=None, timeout=4):
         if not name:
             return {"ControlGroup": backend.USER_GROUP}
         if name == backend.SLICE:
@@ -245,11 +253,11 @@ class Offline(Checks):
         # Exercise the real gate entry point with no socket, process or exec.
         conn = Mock()
         conn.getsockopt.return_value = struct.pack("3i", self.pid, os.getuid(), os.getgid())
-        conn.makefile.return_value = io.BytesIO(b"")
-        with patch("socket.socket") as sock, patch.object(os, "execve") as execute, \
+        conn.recv.return_value = b""
+        with patch("_socket.socket", return_value=conn), patch.object(posix, "execve") as execute, \
+                patch.object(posix, "_exit", side_effect=sys.exit), \
                 patch.object(sys, "argv", ["_gate.py", "fixture", "start"]), \
-                patch.dict(os.environ, INVOCATION_ID=self.invocation):
-            sock.return_value.__enter__.return_value = conn
+                patch.dict(posix.environ, {b"INVOCATION_ID": self.invocation.encode()}):
             with self.assertRaises(SystemExit) as exc:
                 runpy.run_module("delta_resource._gate", run_name="__main__")
         self.check("hello sent before EOF", 1, conn.sendall.call_count)
@@ -380,8 +388,12 @@ class Offline(Checks):
         self.check("ordinary 137", ("failed", 137, 137), runner.classify(ordinary))
         self.check("reported OOM kill", ("oom", 137, None), runner.classify(oom))
         timeout = dict(service_result="timeout", exit_code="exited", exit_status="0")
-        for source, control in (("stop", {"stopped": True}), ("cancel", {"cancelled": signal.SIGINT})):
-            self.check(source + " and timeout", ("timeout", 124, 0), runner.classify(timeout, **control))
+        for source, control, label in (("stop", {"stopped": True}, ("stopped", 143, 0)),
+                                       ("cancel", {"cancelled": signal.SIGINT}, ("cancelled", 130, 0))):
+            # 0.8.0: a timeout result is labelled by the request unless the limit came first.
+            self.check(source + " and timeout", label, runner.classify(timeout, **control))
+            self.check(source + " after the time limit", ("timeout", 124, 0),
+                       runner.classify(timeout, **control, limit_first=True))
             self.check(source + " and OOM", ("oom", 137, None), runner.classify(oom, **control))
 
 

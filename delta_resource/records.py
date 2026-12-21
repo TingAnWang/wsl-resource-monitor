@@ -5,15 +5,12 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
-from hashlib import sha256
 from io import BytesIO
 import json
-import logging
 import math
 import os
 from pathlib import Path
 import re
-import secrets
 import stat
 import sys
 from threading import Lock
@@ -30,6 +27,8 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _RUN = "delta-resource/run-v1"
 _RECEIPT = "delta-resource/receipt-v1"
+_GENERATION = "delta-resource/index-generation-v1"
+_GENERATION_FILE = "index.generation.json"
 _IDENTITY = ("unit", "invocation_id", "cgroup_path", "cgroup_inode", "aggregate_invocation_id")
 _SENSITIVE = re.compile(
     r"(?:^|_)(?:env|environment|environ|argv|args|arguments|cmdline|command|command_line|"
@@ -222,7 +221,7 @@ def _write(fd: int, data: bytes) -> None:
 
 def _publish(directory: int, name: str, data: bytes) -> None:
     """Call under the directory lock. Never open a target for in-place updates."""
-    temp = ".tmp-" + secrets.token_hex(12)
+    temp = ".tmp-" + os.urandom(12).hex()  # What secrets.token_hex(12) returns, without its imports.
     created = False
     try:
         with _file(directory, temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY) as fd:
@@ -418,6 +417,12 @@ class HistoryCache:
             self._bytes += size
 
 
+def sha256(data):
+    # Only the history cache hashes. A supervisor never needs hashlib.
+    from hashlib import sha256 as digest
+    return digest(data)
+
+
 def _stamp(info):
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
             or info.st_uid != os.geteuid() or info.st_mode & 0o077):
@@ -480,9 +485,11 @@ def _report(manifest: dict, receipt: dict, history: dict) -> bytes:
         value = source.get(key) if isinstance(source, dict) else None
         return str(value) if type(value) in (int, float) else "unknown"
 
-    section("Outcome", {key: receipt.get(key) for key in (
+    section("Outcome", {**{key: receipt.get(key) for key in (
         "outcome", "payload_exit_code", "wrapper_exit_code", "systemd_result",
-        "systemd_exit_code", "systemd_exit_status", "started_at", "finished_at")})
+        "systemd_exit_code", "systemd_exit_status", "started_at", "finished_at")},
+        # Receipts before 0.8.0 do not say how a stop ended the job.
+        "stop_enforcement": receipt.get("stop_enforcement", "unknown")})
     lines.extend(["## Job limits and sampled peaks", "",
                   "| Resource | Requested | Verified | Sampled peak |", "|---|---:|---:|---:|"])
     for label, limit, sample in (
@@ -589,9 +596,12 @@ class RunRecord:
                 if previous is None:
                     _publish(directory, "receipt.json", _json(final))
                 _publish(directory, "REPORT.md", _report(manifest, final, history))
+        # Every scan of the store that begins after this point sees the receipt.
+        published = time.monotonic_ns()
         try:
-            rebuild_index(self._state_dir)
+            rebuild_index(self._state_dir, since=published)
         except Exception as exc:  # Derived indexing cannot invalidate a successful closeout.
+            import logging  # Only on this failure path; a supervisor does not otherwise need it.
             logging.getLogger(__name__).warning("Run saved, index unavailable (%s)", type(exc).__name__)
         return self.directory / "receipt.json"
 
@@ -641,6 +651,36 @@ def _summary(directory: int, job_id: str, boot_id: str | None, *, cache=None) ->
     return row
 
 
+def stop_timing(state_dir: Path, job_id: str, invocation_id: str) -> tuple[int, int | None] | None:
+    """Monotonic times from the job's event log: its unit_started event for this invocation and
+    the earliest stop_requested event for it (any source, whatever its dispatch result), or
+    None for no request. Return None if the log is unreadable, damaged or has no such start:
+    a missing request could then be earlier than any found. The events' monotonic_ns use
+    CLOCK_MONOTONIC, so they compare across the launcher and stop processes of one boot."""
+    started = requested = None
+    try:
+        with _store(state_dir) as root, _job(root, job_id) as directory, \
+                _file(directory, "events.jsonl") as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+            if os.fstat(fd).st_size > MAX_EVENTS_BYTES:
+                return None
+            for line in stream:
+                event = json.loads(line.decode("utf-8"), parse_constant=_finite, parse_float=_finite)
+                kind, data, stamp = event["kind"], event["data"], event.get("monotonic_ns")
+                if kind in ("event_truncated", "events_truncated"):
+                    return None
+                if kind not in ("unit_started", "stop_requested") or data.get("invocation_id") != invocation_id:
+                    continue
+                if type(stamp) is not int or stamp < 0:
+                    return None
+                if kind == "unit_started":
+                    started = stamp if started is None else started
+                elif requested is None or stamp < requested:
+                    requested = stamp
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+    return None if started is None else (started, requested)
+
+
 def _boot_id() -> str | None:
     try:
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -680,12 +720,39 @@ def list_runs(state_dir: Path, *, cache: HistoryCache | None = None) -> list[dic
     return sorted(rows, key=lambda row: (str(row.get("created_at")), row["job_id"]))
 
 
-def rebuild_index(state_dir: Path) -> Path:
-    """Build a small snapshot of closed jobs. Never open an existing file as SQLite."""
+def _index_covers(root: int, since: int) -> bool:
+    """True only if a valid marker says the index on disk came from a scan of this store
+    that began after `since` (CLOCK_MONOTONIC nanoseconds) in this boot."""
+    boot = _boot_id()
+    try:
+        marker = json.loads(_read(root, _GENERATION_FILE, 1024))
+        with _file(root, "index.sqlite3") as fd:
+            index = os.fstat(fd)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (boot is not None and isinstance(marker, dict)
+            and marker.get("schema") == _GENERATION and marker.get("boot_id") == boot
+            and type(marker.get("scan_started_ns")) is int and marker["scan_started_ns"] > since
+            and marker.get("index_inode") == index.st_ino and marker.get("index_bytes") == index.st_size)
+
+
+def rebuild_index(state_dir: Path, *, since: int | None = None) -> Path:
+    """Build a small snapshot of closed jobs. Never open an existing file as SQLite.
+
+    With `since`, a CLOCK_MONOTONIC time taken after a receipt was published, skip the work
+    when the index on disk came from a scan that began later in this boot: it lists that
+    receipt already, so simultaneous closeouts share a few rebuilds. A missing, malformed,
+    stale or other-boot generation marker, or an index other than the one it describes,
+    means a full rebuild. Rebuilds are serialized by the store lock, so a later index never
+    lists less than an earlier one.
+    """
     import sqlite3
 
     with _store(state_dir) as root:
         fcntl.flock(root, fcntl.LOCK_EX)
+        if since is not None and _index_covers(root, since):
+            return Path(state_dir) / "index.sqlite3"
+        started = time.monotonic_ns()
         try:
             with _file(root, "index.sqlite3"):
                 pass
@@ -716,4 +783,15 @@ def rebuild_index(state_dir: Path) -> Path:
             raise RuntimeError("cannot build the run index") from exc
         finally:
             database.close()
+        try:
+            # Written after the index: if this fails, the older marker no longer matches it.
+            with _file(root, "index.sqlite3") as fd:
+                index = os.fstat(fd)
+            _publish(root, _GENERATION_FILE, _json({
+                "schema": _GENERATION, "boot_id": _boot_id(), "scan_started_ns": started,
+                "index_inode": index.st_ino, "index_bytes": index.st_size}))
+        except (OSError, ValueError) as exc:
+            import logging
+            logging.getLogger(__name__).warning("Index saved, generation marker unavailable (%s)",
+                                                type(exc).__name__)
     return Path(state_dir) / "index.sqlite3"

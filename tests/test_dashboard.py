@@ -13,12 +13,12 @@ import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
-from delta_resource import backend, cli, dashboard, session_monitor
+from delta_resource import backend, cli, dashboard, session_cache, session_monitor
 
 if __package__:
-    from .test_session_cli import observation
+    from .test_session_cli import BUNDLE, fake_metadata, observation, primed, settle
 else:
-    from test_session_cli import observation
+    from test_session_cli import BUNDLE, fake_metadata, observation, primed, settle
 
 
 PRIVATE = "opaque-test-secret"
@@ -101,11 +101,15 @@ class Sampling(unittest.TestCase):
         self.jobs = self.enterContext(mock.patch.object(cli, "snapshot", return_value=controlled()))
         self.observer = self.enterContext(mock.patch.object(session_monitor, "probe_sessions",
                                                             return_value=observation(1)))
+        self.fetch = fake_metadata(self)
         self.clock = self.enterContext(mock.patch.object(dashboard, "time"))
         self.clock.monotonic.return_value = 10
-        self.sampler = dashboard.Sampler(Path("unused"), 2, "/fixture/orca")
+        # The metadata cache's suspend-aware clock follows the mocked monotonic clock.
+        self.enterContext(mock.patch.object(session_cache, "clock", lambda: self.clock.monotonic.return_value))
+        self.sampler = primed(dashboard.Sampler(Path("unused"), 2, "/fixture/orca"), self)
 
     def tick(self):
+        settle(self.sampler)
         self.sampler.sample()
         frame = self.sampler.read()
         encoded = json.dumps(frame, allow_nan=False)
@@ -212,7 +216,9 @@ class Sampling(unittest.TestCase):
         self.assertEqual(initial["sampling"], {"status": "waiting", "age_seconds": None, "warnings": []})
         self.assertEqual(initial["session_sampling"], {
             "status": "waiting", "sequence": 0, "age_seconds": None, "timestamp_utc": None,
-            "interval_seconds": 6, "warnings": [], "consecutive_failures": 0, "retry_after_seconds": None})
+            "interval_seconds": 6, "warnings": [], "consecutive_failures": 0, "retry_after_seconds": None,
+            "metadata_status": "waiting", "metadata_sequence": 0, "metadata_age_seconds": None,
+            "metadata_interval_seconds": 30})
         raw = self.observer.return_value
         raw["sessions"][0].update(env=PRIVATE, prompt=PRIVATE, preview=PRIVATE, argv=[PRIVATE])
         raw["sessions"][0]["members"][0]["private"] = PRIVATE
@@ -247,12 +253,41 @@ class Sampling(unittest.TestCase):
         self.assertEqual(row["metrics"]["processes"], 1)
         self.assertIsNone(row["metrics"]["cpu_usage_seconds"])  # no invented lifetime total
 
+    def test_frame_accounts_for_the_monitor_itself_with_real_numbers_only(self):
+        self.assertIsNone(self.sampler.read()["monitor"])
+        self.clock.monotonic.side_effect = None
+        self.clock.monotonic.return_value = 10
+        usage = self.tick()["monitor"]
+        self.assertEqual(usage.keys(), {"tick_seconds", "cpu_seconds", "children_cpu_seconds", "rss_bytes"})
+        self.assertEqual(usage["tick_seconds"], 0)
+        self.assertGreater(usage["cpu_seconds"], 0)
+        self.assertGreaterEqual(usage["children_cpu_seconds"], 0)
+        self.assertGreater(usage["rss_bytes"], 2**20)
+        # Counters are cumulative; a live child's reading is added when a source offers one.
+        self.sampler._gpu_probe.live_cpu_seconds = lambda: 5.0
+        self.clock.monotonic.return_value = 12
+        later = self.tick()["monitor"]
+        self.assertGreaterEqual(later["cpu_seconds"], usage["cpu_seconds"])
+        self.assertGreaterEqual(later["children_cpu_seconds"], usage["children_cpu_seconds"] + 5.0)
+        for bad in (-1, float("inf"), "7", None, mock.Mock()):
+            with self.subTest(bad=bad):
+                self.assertEqual(dashboard._accounting(bad, bad)["tick_seconds"], None)
+                self.assertLess(dashboard._accounting(0.5, bad)["children_cpu_seconds"], 2**31)
+        # A failed host probe cannot leave a counter for the next interval.
+        self.sampler._cpu_window.ticks = (1,) * 8
+        self.jobs.side_effect = OSError("private")
+        self.sampler.sample()
+        self.assertIsNone(self.sampler._cpu_window.ticks)
+
     def test_accepted_probes_once_with_bounded_private_baselines(self):
         self.observer.return_value["sessions"][0]["preview"] = PRIVATE
         self.tick()
         self.jobs.assert_called_once_with(Path("unused"), {}, include_gpu_processes=False,
-                                          history_cache=self.sampler._history_cache, gpu_probe=mock.ANY)
-        self.observer.assert_called_once_with(None, orca_cli="/fixture/orca", optional=False)
+                                          history_cache=self.sampler._history_cache, gpu_probe=mock.ANY,
+                                          cpu_window=self.sampler._cpu_window)
+        self.observer.assert_called_once_with(None, metadata=BUNDLE, roots=self.sampler._metadata.roots)
+        self.fetch.assert_called_once_with("/fixture/orca", optional=False, seconds=5.0, compile_cache=True,
+                                           owner=self.sampler._metadata._owner)
         for _ in range(3):
             self.sampler.read()
         self.assertEqual(self.jobs.call_count, 1)
@@ -283,7 +318,8 @@ class Sampling(unittest.TestCase):
             self.assertEqual(cached["sampling"]["age_seconds"], 0)
             self.assertEqual(cached["sampling"]["status"], "partial")
             self.assertEqual(cached["sessions"], first["sessions"])
-            self.assertEqual(cached["session_sampling"], {**info, "age_seconds": when - 10})
+            self.assertEqual(cached["session_sampling"], {**info, "age_seconds": when - 10,
+                                                          "metadata_age_seconds": when - 10})
             self.assertEqual(cached["events"], [])
         self.observer.assert_called_once()
         self.clock.monotonic.return_value = 16
@@ -314,14 +350,16 @@ class Sampling(unittest.TestCase):
         self.observer.side_effect = slow
         current = self.tick()
         old, = while_collecting
-        self.assertEqual(old["session_sampling"], {**first["session_sampling"], "age_seconds": 7.25})
+        self.assertEqual(old["session_sampling"], {**first["session_sampling"], "age_seconds": 7.25,
+                                                   "metadata_age_seconds": 7.25})
         self.assertEqual(old["sequence"], 1)
         self.assertEqual(current["sequence"], 2)
         self.assertEqual(current["session_sampling"]["sequence"], 2)
         self.assertEqual(current["session_sampling"]["age_seconds"], 1.25)
 
     def test_effective_session_interval_and_delayed_tick_do_not_backfill(self):
-        self.sampler = dashboard.Sampler(Path("unused"), 9, session_interval=0.1)
+        # Long enough metadata that the delayed tick still has a usable bundle.
+        self.sampler = primed(dashboard.Sampler(Path("unused"), 9, session_interval=0.1, metadata_interval=100), self)
         for when, expected in ((10, 1), (18.9, 1), (19, 2), (150, 3), (152, 3), (159, 4)):
             self.clock.monotonic.return_value = when
             source = self.tick()["session_sampling"]
@@ -407,6 +445,16 @@ class Sampling(unittest.TestCase):
         self.assertEqual(missing["mapping_status"], "unavailable")
         self.assertFalse(any(missing["metrics"].values()))
         self.assertIsNone(missing["instance_key"])
+
+    def test_session_rows_carry_reason_codes_from_the_fixed_set_only(self):
+        source = self.observer.return_value
+        source["sessions"][0]["coverage"]["reasons"] += ["metadata_stale", PRIVATE, "cpu_baseline", "metadata_stale"]
+        row, = self.tick()["sessions"]
+        self.assertIn("metadata_stale", row["reasons"])
+        self.assertIn(dashboard._REASONS["metadata_stale"], row["coverage"])
+        self.assertEqual(row["reasons"], [code for code in dashboard._REASONS if code in row["reasons"]])
+        self.assertEqual(len(row["reasons"]), len(set(row["reasons"])))
+        self.assertNotIn(PRIVATE, json.dumps(row))
 
     def test_unmapped_duplicate_and_truncated_sessions(self):
         source = self.observer.return_value
@@ -651,7 +699,8 @@ class Sampling(unittest.TestCase):
         partial = self.tick()
         self.assertEqual(partial["sampling"]["status"], "partial")
         self.assertEqual(partial["sessions"], [])
-        self.assertEqual(partial["session_sampling"], {**failed, "age_seconds": 2, "retry_after_seconds": 4})
+        self.assertEqual(partial["session_sampling"], {**failed, "age_seconds": 2, "retry_after_seconds": 4,
+                                                       "metadata_age_seconds": 8})
         self.assertEqual(partial["events"], [])
         self.assertEqual(self.jobs.call_args.args[1], {})
         self.observer.side_effect = None
@@ -782,16 +831,20 @@ class DashboardCLI(unittest.TestCase):
                 cli.records, "default_state_dir", return_value=Path("unused")):
             self.assertEqual(cli.main(["dashboard"]), 0)
             serve.assert_called_once_with(Path("unused"), port=8765, interval=2, session_interval=6, orca_cli=None,
-                                          discovery="auto", process_scope="user", agent_rules=None)
+                                          discovery="auto", process_scope="user", agent_rules=None,
+                                          metadata_interval=30)
             self.assertEqual(cli.main(["dashboard", "--port", "0", "--interval", "0.5",
-                                       "--session-interval", "3.25", "--orca-cli", "./fixture"]), 0)
+                                       "--session-interval", "3.25", "--orca-cli", "./fixture",
+                                       "--session-metadata-interval", "45"]), 0)
             serve.assert_called_with(Path("unused"), port=0, interval=.5, session_interval=3.25, orca_cli="./fixture",
-                                     discovery="auto", process_scope="user", agent_rules=None)
+                                     discovery="auto", process_scope="user", agent_rules=None,
+                                     metadata_interval=45)
             for option, value in (("--port", "-1"), ("--port", "65536"), ("--port", "1.2"),
                                   ("--interval", "0"), ("--interval", "NaN"), ("--interval", "inf"),
                                   ("--session-interval", "-1"), ("--session-interval", "0.09"),
                                   ("--session-interval", "0"), ("--session-interval", "NaN"),
                                   ("--session-interval", "inf"), ("--session-interval", "31536001"),
+                                  ("--session-metadata-interval", "0"), ("--session-metadata-interval", "NaN"),
                                   ("--host", "0.0.0.0"), ("--orca-cli", "orca"), ("--record", "1")):
                 with self.subTest(option=option, value=value), contextlib.redirect_stderr(io.StringIO()):
                     with self.assertRaises(SystemExit) as error:
@@ -803,8 +856,9 @@ class DashboardCLI(unittest.TestCase):
         output = io.StringIO()
         seen = []
 
-        def probe(state_dir, previous, *, include_gpu_processes, history_cache, gpu_probe):
+        def probe(state_dir, previous, *, include_gpu_processes, history_cache, gpu_probe, cpu_window):
             self.assertFalse(include_gpu_processes)
+            self.assertIsInstance(cpu_window, cli.monitor.CpuWindow)
             self.assertIsInstance(history_cache, cli.records.HistoryCache)
             self.assertTrue(callable(gpu_probe))
             # An HTTP request must finish even while the single sampler is
@@ -820,6 +874,7 @@ class DashboardCLI(unittest.TestCase):
                 return controlled()
             raise KeyboardInterrupt
 
+        fetch = fake_metadata(self)
         with (contextlib.redirect_stdout(output),
               mock.patch.object(cli, "snapshot", side_effect=probe) as jobs,
               mock.patch.object(session_monitor, "probe_sessions", return_value=observation(1)) as obs,
@@ -833,7 +888,9 @@ class DashboardCLI(unittest.TestCase):
             self.assertEqual(frame["sequence"], 1)
             self.assertIn(frame["sampling"]["status"], ("ok", "partial"))
             self.assertNotIn(PRIVATE, json.dumps(frame))
-            obs.assert_called_once()
+            # The first tick only starts the metadata worker. It never waits for it.
+            self.assertLessEqual(obs.call_count, 1)
+            self.assertLessEqual(fetch.call_count, 1)
             write.assert_not_called()
             stop.assert_not_called()
         url = urlsplit(output.getvalue().strip().split()[-1])

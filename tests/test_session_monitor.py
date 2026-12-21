@@ -38,7 +38,7 @@ class Fixture(unittest.TestCase):
         self.add_session("main")
         self.node(50)
         self.query = self.enterContext(patch.object(
-            monitor, "_query", side_effect=lambda _, kind: self.metadata[kind]))
+            monitor, "_query", side_effect=lambda _, kind, **options: self.metadata[kind]))
         self.enterContext(patch.object(monitor.os, "cpu_count", return_value=4))
         self.enterContext(patch.object(monitor.os, "sysconf", side_effect={
             "SC_CLK_TCK": 100, "SC_PAGE_SIZE": 4096}.__getitem__))

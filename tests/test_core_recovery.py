@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import errno
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,136 @@ import signal
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
 from delta_resource import backend, cli, records, runner
+
+
+def _classify_071(post, cancelled=None, stopped=False):
+    """runner.classify as released in 0.7.1, the reference for every case 0.8.0 keeps."""
+    result, code, status = (post.get(k) for k in ("service_result", "exit_code", "exit_status"))
+    exit_code = int(status) if code == "exited" and status and status.isdecimal() else None
+    sig = getattr(signal, "SIG" + (status or ""), None) if code in ("killed", "dumped") else None
+    if result == "oom-kill":
+        return "oom", 137, exit_code
+    if result == "timeout":
+        return "timeout", 124, exit_code
+    if cancelled:
+        return "cancelled", 128 + cancelled, exit_code
+    if stopped:
+        return "stopped", 143, exit_code
+    if exit_code == 0 and result == "success":
+        return "succeeded", 0, 0
+    if exit_code or sig:
+        return "failed", exit_code or 128 + sig, exit_code
+    return "unknown", 125, exit_code
+
+
+_RESULTS = (None, "success", "exit-code", "signal", "core-dump", "timeout", "oom-kill")
+_EXITS = ((None, None), ("exited", "0"), ("exited", "3"), ("killed", "TERM"), ("killed", "KILL"),
+          ("killed", "INT"), ("dumped", "SEGV"))
+GRACE = backend.STOP_SECONDS * 1_000_000_000
+
+
+class ClassificationMatrixTests(unittest.TestCase):
+    """Every combination of systemd result, exit status, stop, cancellation and whether the time
+    limit provably expired before the request."""
+
+    def combinations(self):
+        for result, (code, status), stopped, cancelled, limit_first in itertools.product(
+                _RESULTS, _EXITS, (False, True), (None, signal.SIGINT, signal.SIGTERM), (False, True)):
+            post = {k: v for k, v in (("service_result", result), ("exit_code", code),
+                                      ("exit_status", status)) if v is not None}
+            yield post, stopped, cancelled, limit_first
+
+    def test_only_a_timeout_result_with_a_request_behind_it_changes_label(self):
+        changed = 0
+        for post, stopped, cancelled, limit_first in self.combinations():
+            with self.subTest(post=post, stopped=stopped, cancelled=cancelled, limit_first=limit_first):
+                got = runner.classify(post, cancelled, stopped, limit_first)
+                before = _classify_071(post, cancelled, stopped)
+                if post.get("service_result") == "timeout" and (stopped or cancelled) and not limit_first:
+                    changed += 1
+                    # Labelled by the request, today's precedence between the two kept.
+                    expected = (("cancelled", 128 + cancelled) if cancelled else ("stopped", 143)) + before[2:]
+                    self.assertEqual(got, expected)
+                    self.assertEqual(before[:2], ("timeout", 124))
+                else:
+                    self.assertEqual(got, before)
+        self.assertEqual(changed, len(_EXITS) * 5)  # Stop, two signals, and both with a stop.
+
+    def test_leftover_labels_only_a_timeout_after_the_main_process_exited(self):
+        changed = 0
+        for post, stopped, cancelled, limit_first in self.combinations():
+            with self.subTest(post=post, stopped=stopped, cancelled=cancelled, limit_first=limit_first):
+                got = runner.classify(post, cancelled, stopped, limit_first, leftover=True)
+                plain = runner.classify(post, cancelled, stopped, limit_first)
+                if (post.get("service_result") == "timeout" and post.get("exit_code") == "exited"
+                        and not stopped and not cancelled):
+                    changed += 1
+                    status = int(post["exit_status"])
+                    self.assertEqual(plain[:2], ("timeout", 124))
+                    self.assertEqual(got, ("failed", status, status) if status else ("succeeded", 0, 0))
+                else:
+                    self.assertEqual(got, plain)
+        self.assertEqual(changed, 2 * 2)  # Exit 0 and exit 3; limit_first means nothing without a request.
+
+    def test_leftover_processes_killed_by_systemd_are_killed_after_grace(self):
+        post = {"service_result": "timeout", "exit_code": "exited", "exit_status": "0"}
+        self.assertEqual(runner.enforcement(post, False, None, leftover=True), "killed_after_grace")
+        self.assertEqual(runner.enforcement(post, False, None), "unknown")
+        # The flag changes nothing unless the main process exited and systemd reported a timeout.
+        for other in ({"service_result": "success", "exit_code": "exited", "exit_status": "0"},
+                      {"service_result": "exit-code", "exit_code": "exited", "exit_status": "3"},
+                      {"service_result": "timeout", "exit_code": "killed", "exit_status": "TERM"}, {}):
+            with self.subTest(post=other):
+                self.assertEqual(runner.enforcement(other, False, None, leftover=True),
+                                 runner.enforcement(other, False, None))
+
+    def test_stop_enforcement_values(self):
+        cases = [
+            # (post, requested, timing as (L, received) offsets in s or None, expected)
+            ({"service_result": "success", "exit_code": "killed", "exit_status": "TERM"}, True, None,
+             "exited_within_grace"),  # A well-behaved job stopped.
+            ({"service_result": "success", "exit_code": "exited", "exit_status": "0"}, True, None,
+             "exited_within_grace"),  # It handled TERM and exited 0.
+            ({"service_result": "timeout", "exit_code": "killed", "exit_status": "KILL"}, True, None,
+             "killed_after_grace"),  # It ignored TERM during a stop or cancellation.
+            ({"service_result": "timeout", "exit_code": "killed", "exit_status": "KILL"}, False, None,
+             "killed_after_grace"),  # It ignored TERM once its time limit stopped it.
+            ({"service_result": "timeout", "exit_code": "killed", "exit_status": "TERM"}, False, (0, 0.4),
+             "exited_within_grace"),  # Time limit; data came before any SIGKILL could follow.
+            ({"service_result": "timeout", "exit_code": "killed", "exit_status": "TERM"}, False, (0, 2.5),
+             "unknown"),  # Time limit, but a descendant may have been killed.
+            ({"service_result": "timeout", "exit_code": "killed", "exit_status": "TERM"}, False, None,
+             "unknown"),
+            ({"service_result": "timeout", "exit_code": "killed", "exit_status": "TERM"}, True, (0, 2.5),
+             "unknown"),  # Stopped, a descendant ignored TERM and was killed.
+            ({"service_result": "timeout", "exit_code": "exited", "exit_status": "0"}, False, (0, 0.1),
+             "unknown"),  # It exited by itself and left descendants for systemd to stop.
+            ({"service_result": "exit-code", "exit_code": "exited", "exit_status": "1"}, True, (0, 0.1),
+             "unknown"),  # A failure result is kept even if systemd also had to kill.
+            ({"service_result": "oom-kill", "exit_code": "killed", "exit_status": "KILL"}, True, None, "unknown"),
+            ({"service_result": "oom-kill", "exit_code": "killed", "exit_status": "KILL"}, False, None, None),
+            ({"service_result": "success", "exit_code": "exited", "exit_status": "0"}, False, None, None),
+            ({"service_result": "exit-code", "exit_code": "exited", "exit_status": "3"}, False, None, None),
+            ({"service_result": "signal", "exit_code": "killed", "exit_status": "TERM"}, False, (0, 0.1), None),
+            ({}, True, None, "unknown"),  # The post-stop data was lost.
+            ({}, False, None, "unknown"),
+        ]
+        for post, requested, timing, expected in cases:
+            with self.subTest(post=post, requested=requested, timing=timing):
+                bound = timing and (int(timing[0] * 1e9), int(timing[1] * 1e9))
+                self.assertEqual(runner.enforcement(post, requested, bound), expected)
+        values = {None, "exited_within_grace", "killed_after_grace", "unknown"}
+        for post, stopped, cancelled, _ in self.combinations():
+            for timing in (None, (0, 1), (0, GRACE)):
+                value = runner.enforcement(post, bool(stopped or cancelled), timing)
+                self.assertIn(value, values)
+                no_stop = post and not (stopped or cancelled) and post.get("service_result") != "timeout"
+                self.assertEqual(value is None, bool(no_stop), (post, stopped, cancelled, timing))
 
 
 class RecoveryTests(unittest.TestCase):
@@ -43,6 +170,8 @@ class RecoveryTests(unittest.TestCase):
         job.identity = dict(unit=backend.unit_name(job.job_id), cgroup_path=job.path, cgroup_inode=1,
                             invocation_id="b" * 32, aggregate_invocation_id=job.aggregate)
         job.record.event("unit_started", job.identity)
+        with backend.control_lock(job.job_id, create=True):
+            pass  # A launch leaves its control lock file for stop, cancellation and closeout.
         job.post = dict(service_result=result, exit_code="killed" if status == "KILL" else "exited",
                         exit_status=status)
         return job
@@ -52,8 +181,158 @@ class RecoveryTests(unittest.TestCase):
 
     def launcher_cancel(self, job):
         job.signal(signal.SIGINT, None)
-        with backend.manager_lock():
+        with backend.job_lock(job.job_id):
             return runner._dispatch(job.owned(), job.record, job.cancelled)
+
+    def request_at(self, job, offset_s, source):
+        """Request a stop or cancellation whose recorded time is offset_s after unit_started."""
+        started, _ = records.stop_timing(self.root, job.job_id, job.identity["invocation_id"])
+        stamp = started + int(offset_s * 1e9)
+        with mock.patch.object(backend, "check_identity"), mock.patch.object(backend, "stop_owned"), \
+                mock.patch.object(records.time, "monotonic_ns", return_value=stamp):
+            if source == "stop":
+                runner.stop(self.root, job.job_id)
+            else:
+                self.launcher_cancel(job)
+
+    def test_a_request_after_the_time_limit_expired_keeps_the_timeout_label(self):
+        wall = None
+        for source, label in (("stop", ("stopped", 143)), ("launcher", ("cancelled", 130))):
+            for offset, expected in ((+0.001, ("timeout", 124)), (-0.001, label)):
+                with self.subTest(source=source, after_the_limit_by=offset):
+                    job = self.make("timeout", "KILL")
+                    wall = job.limits["wall_seconds"]
+                    self.request_at(job, wall + offset, source)
+                    self.assertEqual(job.finish(), expected[1])
+                    receipt = self.receipt(job)
+                    self.assertEqual(receipt["outcome"], expected[0])
+                    self.assertEqual((receipt["systemd_result"], receipt["stop_enforcement"]),
+                                     ("timeout", "killed_after_grace"))
+        # The earliest request decides: a later one after the limit does not prove it came first.
+        job = self.make("timeout", "KILL")
+        self.request_at(job, wall - 1, "launcher")
+        self.request_at(job, wall + 1, "stop")
+        self.assertEqual(job.finish(), 143)
+
+    def test_the_evidence_cannot_order_them_without_a_readable_log(self):
+        job = self.make("timeout", "KILL")
+        self.request_at(job, job.limits["wall_seconds"] + 1, "stop")
+        with mock.patch.object(records, "stop_timing", return_value=None):
+            self.assertEqual(job.finish(), 143)  # Labelled by the request, raw result kept.
+        self.assertEqual(self.receipt(job)["systemd_result"], "timeout")
+
+    def test_stop_timing_reads_the_invocations_earliest_request(self):
+        job = self.make()
+        invocation = job.identity["invocation_id"]
+        started, requested = records.stop_timing(self.root, job.job_id, invocation)
+        self.assertIsNone(requested)
+        for stamp, data in ((started + 50, {"invocation_id": "e" * 32, "source": "stop"}),
+                            (started + 30, {"invocation_id": invocation, "source": "stop"}),
+                            (started + 20, {"invocation_id": invocation, "source": "launcher"}),
+                            (started + 40, {"invocation_id": invocation, "source": "stop"})):
+            with mock.patch.object(records.time, "monotonic_ns", return_value=stamp):
+                job.record.event("stop_requested", data)
+        self.assertEqual(records.stop_timing(self.root, job.job_id, invocation), (started, started + 20))
+        self.assertIsNone(records.stop_timing(self.root, job.job_id, "e" * 32))  # No such start.
+        with open(job.record.directory / "events.jsonl", "ab") as log:
+            log.write(b'{"torn')
+        self.assertIsNone(records.stop_timing(self.root, job.job_id, invocation))
+
+    def test_an_unverified_stop_is_never_reported_as_no_stop(self):
+        # The stop process was killed after its request: the label keeps the observed result,
+        # and stop_enforcement must not claim that no stop ended the job.
+        for post, outcome, force in (
+                (dict(service_result="success", exit_code="killed", exit_status="TERM"), "failed",
+                 "exited_within_grace"),
+                (dict(service_result="timeout", exit_code="killed", exit_status="KILL"), "timeout",
+                 "killed_after_grace"),
+                (dict(service_result="exit-code", exit_code="exited", exit_status="1"), "failed", "unknown")):
+            with self.subTest(post=post):
+                job = self.make()
+                job.post = post
+                job.record.event("stop_requested", {"source": "stop", "invocation_id": job.identity["invocation_id"],
+                                                    "request_id": "d" * 32})
+                job.finish()
+                receipt = self.receipt(job)
+                self.assertEqual((receipt["outcome"], receipt["stop_enforcement"]), (outcome, force))
+                self.assertEqual(receipt["stop_dispatch"]["status"], "uncertain")
+
+    def test_the_time_limit_force_comes_from_the_timing(self):
+        for received, expected in ((0.4, "exited_within_grace"), (2.5, "unknown")):
+            with self.subTest(received_after_the_limit=received):
+                job = self.make()
+                job.post = dict(service_result="timeout", exit_code="killed", exit_status="TERM")
+                job.spawned_ns = time.monotonic_ns() - 10**9
+                job.post_ns = job.spawned_ns + int((job.limits["wall_seconds"] + received) * 1e9)
+                self.assertEqual(job.finish(), 124)
+                receipt = self.receipt(job)
+                self.assertEqual((receipt["outcome"], receipt["stop_enforcement"]), ("timeout", expected))
+
+    def leftover_job(self, status="0", received=3.0):
+        """The main process exited with status; systemd reported "timeout"; the post-stop
+        data arrived `received` seconds after the unit's start was requested."""
+        job = self.make("timeout", status)
+        job.spawned_ns = time.monotonic_ns() - 10**9
+        job.post_ns = job.spawned_ns + int(received * 1e9)
+        self.assertGreater(job.limits["wall_seconds"], received)
+        return job
+
+    def test_a_job_that_exits_and_leaves_processes_behind_is_labelled_by_its_exit(self):
+        # No stop, no cancellation, and the unit ended before its time limit can have expired:
+        # systemd's "timeout" is the stop grace period running out on what the job left behind.
+        for status, outcome in (("0", "succeeded"), ("3", "failed")):
+            with self.subTest(status=status):
+                job = self.leftover_job(status)
+                self.assertEqual(job.finish(), int(status))
+                receipt = self.receipt(job)
+                self.assertEqual(
+                    (receipt["outcome"], receipt["wrapper_exit_code"], receipt["payload_exit_code"],
+                     receipt["systemd_result"], receipt["stop_enforcement"]),
+                    (outcome, int(status), int(status), "timeout", "killed_after_grace"))
+                self.assertTrue(any("left behind" in warning for warning in receipt["warnings"]))
+
+    def test_the_leftover_label_needs_every_piece_of_evidence(self):
+        def at_the_limit(job):
+            job.post_ns = job.spawned_ns + job.limits["wall_seconds"] * 10**9
+
+        def unmeasured(job):
+            job.spawned_ns = None
+
+        def signalled(job):
+            job.cancelled = signal.SIGINT  # The launcher was signalled; nothing was dispatched.
+
+        def unverified_stop(job):
+            job.record.event("stop_requested", {"source": "stop", "invocation_id": job.identity["invocation_id"],
+                                                "request_id": "d" * 32})
+
+        def unreadable_log(job):
+            with open(job.record.directory / "events.jsonl", "ab") as log:
+                log.write(b'{"torn')
+
+        def killed_main(job):
+            job.post = dict(service_result="timeout", exit_code="killed", exit_status="KILL")
+
+        for spoil in (at_the_limit, unmeasured, signalled, unverified_stop, unreadable_log, killed_main):
+            with self.subTest(missing=spoil.__name__):
+                job = self.leftover_job()
+                spoil(job)
+                self.assertEqual(job.finish(), 124)
+                receipt = self.receipt(job)
+                self.assertEqual(receipt["outcome"], "timeout")
+                self.assertFalse(any("left behind" in warning for warning in receipt["warnings"]))
+
+    def test_stop_enforcement_is_recorded_and_read_as_unknown_when_absent(self):
+        job = self.make()  # A natural exit: no stop ended it.
+        self.assertEqual(job.finish(), 0)
+        receipt = self.receipt(job)
+        self.assertIsNone(receipt["stop_enforcement"])
+        events = [json.loads(line) for line in (job.record.directory / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(events[-1]["data"], {"outcome": "succeeded", "stop_enforcement": None})
+        self.assertIn('"stop_enforcement": null', (job.record.directory / "REPORT.md").read_text())
+        old = {k: v for k, v in receipt.items() if k != "stop_enforcement"}  # As 0.7.1 wrote it.
+        manifest = json.loads((job.record.directory / "manifest.json").read_text())
+        report = records._report(manifest, old, {"record_issues": []}).decode()
+        self.assertIn('"stop_enforcement": "unknown"', report)
 
     def test_latest_verified_request_wins_in_both_orders(self):
         for first, expected, code in (("launcher", "stopped", 143), ("stop", "cancelled", 130)):
@@ -142,8 +421,10 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(self.receipt(job)["stop_dispatch"]["status"], "uncertain")
             self.assertTrue(self.receipt(job)["warnings"])
 
-    def test_systemd_timeout_and_oom_take_precedence_over_accepted_control(self):
-        for result, status, outcome, code in (("timeout", "0", "timeout", 124),
+    def test_oom_takes_precedence_and_a_timeout_result_is_labelled_by_the_request(self):
+        # 0.8.0: systemd also reports "timeout" when a stop kills a job that ignores TERM, so
+        # an accepted stop or cancellation labels it unless the time limit provably came first.
+        for result, status, outcome, code in (("timeout", "KILL", None, None),
                                               ("oom-kill", "KILL", "oom", 137)):
             for source in ("launcher", "stop"):
                 with self.subTest(result=result, source=source), mock.patch.object(backend, "check_identity"), \
@@ -152,9 +433,13 @@ class RecoveryTests(unittest.TestCase):
                     self.launcher_cancel(job)
                     if source == "stop":
                         runner.stop(self.root, job.job_id)
-                    self.assertEqual(job.finish(), code)
+                    by_request = {"launcher": ("cancelled", 130), "stop": ("stopped", 143)}[source]
+                    self.assertEqual(job.finish(), code or by_request[1])
                     receipt = self.receipt(job)
-                    self.assertEqual(receipt["outcome"], outcome)
+                    self.assertEqual(receipt["outcome"], outcome or by_request[0])
+                    self.assertEqual(receipt["systemd_result"], result)
+                    self.assertEqual(receipt["stop_enforcement"],
+                                     "killed_after_grace" if result == "timeout" else "unknown")
                     self.assertEqual(receipt["stop_dispatch"]["source"], source)
                     self.assertEqual(receipt["stop_dispatch"]["status"], "accepted")
                     if source == "launcher":
@@ -234,8 +519,11 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(stop.call_count, 2)
             self.assertIn("runtime denied", self.errors.getvalue())
             self.assertIn("could not record stop_dispatch", self.errors.getvalue())
-        self.assertEqual(job.finish(), 124)
-        self.assertEqual(self.receipt(job)["outcome"], "timeout")
+        # The launcher's verified cancellation is the latest retained request: it labels the
+        # timeout result (0.8.0). The later stop's request was not recorded.
+        self.assertEqual(job.finish(), 130)
+        self.assertEqual(self.receipt(job)["outcome"], "cancelled")
+        self.assertEqual(self.receipt(job)["systemd_result"], "timeout")
 
     def test_accepted_manager_stop_survives_unconfirmed_cleanup(self):
         job = self.make()
@@ -378,7 +666,7 @@ class RecoveryTests(unittest.TestCase):
         job = self.make()
         released = threading.Event()
 
-        def rebuild(_state):
+        def rebuild(_state, **_):
             with backend.manager_lock(timeout=0.01):
                 released.set()
 
@@ -525,6 +813,7 @@ class RecoveryTests(unittest.TestCase):
                     "cgroup_path": path, "cgroup_id": f"0:{inode or 2}"}
 
         with (mock.patch.object(backend, "show", side_effect=lambda unit: group if unit == backend.SLICE else service),
+              mock.patch.object(backend, "show_with_slice", side_effect=lambda unit: (service, group)),
               mock.patch.object(backend, "_observation_output", response),
               mock.patch.object(backend, "cgroup_path", return_value=path),
               mock.patch.object(cli.monitor, "probe_host", return_value={}),
