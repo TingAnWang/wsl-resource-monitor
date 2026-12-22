@@ -27,7 +27,7 @@ from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
 RUNNING_JOBS = install.running_jobs
@@ -48,6 +48,8 @@ class DistributionTests(unittest.TestCase):
         self.env = dict(os.environ, HOME=str(self.base), PYTHONPATH=str(self.base),
                         WSL_RESOURCE_STATE_DIR=str(self.state), ORCA_CLI_COMMAND=str(self.base / "absent"))
         self.env.pop("DELTA_RESOURCE_STATE_DIR", None)
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):  # agent directories under the fixture HOME only
+            self.env.pop(name, None)
         self.env.pop("XDG_CACHE_HOME", None)  # the uninstaller removes only the fixture's cache
         # Never ask this machine's user manager about running jobs. Installer
         # subprocesses cannot reach one and say so; in-process changes see none.
@@ -237,13 +239,17 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(frame["schema"], "delta-resource/dashboard-v1")
             self.assertIn("processes", frame)
             self.assertEqual(frame["process_discovery"]["mode"], "process")
+            # Process discovery: no Orca source; the local sources give the session list every tick.
             sessions = frame["session_sampling"]
-            self.assertEqual(sessions["status"], "disabled")
-            self.assertEqual(sessions["sequence"], 0)
-            self.assertEqual(sessions["interval_seconds"], 7)
-            self.assertIsNone(sessions["age_seconds"])
+            self.assertEqual(sessions["status"], "ok")
+            self.assertGreater(sessions["sequence"], 0)
+            self.assertEqual(sessions["interval_seconds"], 2)
+            self.assertEqual(sessions["metadata_status"], "disabled")
+            self.assertGreaterEqual(sessions["age_seconds"], 0)
             self.assertEqual(sessions["consecutive_failures"], 0)
             self.assertIsNone(sessions["retry_after_seconds"])
+            self.assertEqual({name: source["state"] for name, source in frame["session_discovery"]["sources"].items()},
+                             {"orca": "disabled", "claude": "idle", "codex": "disabled", "process_tree": "working"})
             gpu = frame["gpu_sampling"]
             self.assertIsInstance(gpu["in_flight"], bool)
             self.assertEqual(gpu["probe_timeout_seconds"], 5.0)
@@ -547,6 +553,17 @@ class DistributionTests(unittest.TestCase):
     def test_migrate_with_matching_070_uninstaller(self):
         self.check_upgrade("wsl-resource", "0.7.0",
                            "25309092ac5351592c1183ce7ff3335a15b93212a08d0671ebb0460fcf670ae1",
+                           completed=True)
+
+    def test_migrate_with_matching_071_uninstaller(self):
+        self.check_upgrade("wsl-resource", "0.7.1",
+                           "d5d68767aef5c2000138779c73d4938d219ce4cb4eb065b9e4b71cb893feeb37",
+                           completed=True)
+
+    def test_migrate_with_matching_080_uninstaller(self):
+        # The 0.8.0 uninstaller asks the user manager about running jobs; the fixture has none to ask.
+        self.check_upgrade("wsl-resource", "0.8.0",
+                           "2bb07f46008527921bed22e952804d349fff445df02e4436f98fb9e1e615f12e",
                            completed=True)
 
     def check_upgrade(self, command, version, digest, *, completed=False):

@@ -14,12 +14,12 @@ from delta_resource import dashboard, monitor, process_monitor, records, samplin
 if __package__:
     from . import test_monitor as host_fixture
     from .test_dashboard import GPU_UUID, PRIVATE, completed, controlled
-    from .test_process_dashboard import process_frame
+    from .test_process_dashboard import empty_view, process_frame
     from .test_session_cli import BUNDLE, fake_metadata, observation, primed, settle
 else:
     import test_monitor as host_fixture
     from test_dashboard import GPU_UUID, PRIVATE, completed, controlled
-    from test_process_dashboard import process_frame
+    from test_process_dashboard import empty_view, process_frame
     from test_session_cli import BUNDLE, fake_metadata, observation, primed, settle
 
 
@@ -84,13 +84,18 @@ class DashboardFixture(host_fixture.Fixture):
         self.census = self.enterContext(patch.object(process_monitor, "Census")).return_value
         self.processes = self.census.observe
         self.processes.return_value = process_frame()
+        self.census.recognised.return_value = False  # no agent process: no local session row
+        self.census.outline.return_value = empty_view()
         self.enterContext(patch.object(process_monitor, "load_rules", return_value=()))
         # These cases cover the one-shot fallback. test_gpu_stream.py covers the stream.
         self.enterContext(patch.object(dashboard, "GpuStream", oneshot))
         self.sampler = self.new_sampler()
 
     def new_sampler(self, mode="auto"):
-        return primed(dashboard.Sampler(self.state, 2, discovery=mode), self)
+        # These cases cover the Orca source's own schedule: without a local session source,
+        # session_sampling is that source, as in 0.8.0. test_session_dashboard.py covers the merge.
+        sources = None if mode == "process" else "orca"
+        return primed(dashboard.Sampler(self.state, 2, discovery=mode, session_sources=sources), self)
 
     def tick(self, now):
         self.clock.monotonic.return_value = now
@@ -183,7 +188,7 @@ class AsyncDashboard(DashboardFixture):
         self.assertEqual(held["host"]["gpu"], first_public["host"]["gpu"])
         self.finish_at(8.1, release_again)
         # Force a third answer to arrive during the tick that publishes the second.
-        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
+        self.cpu.side_effect = lambda *readings: self.wait_for_gpu(self.sampler) or 25.0
         later = self.tick(10)
         self.assertEqual(later["sequence"], held["sequence"] + 1)
         self.assertEqual(later["gpu_sampling"]["sequence"], 2)
@@ -207,7 +212,7 @@ class AsyncDashboard(DashboardFixture):
         ready = host_fixture.GpuTests.child(host_fixture._DEVICE)
         partial = host_fixture.GpuTests.child(host_fixture._DEVICE.replace(b"34\n", b"N/A\n"))
         self.popen.side_effect = [ready, expired, partial]
-        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
+        self.cpu.side_effect = lambda *readings: self.wait_for_gpu(self.sampler) or 25.0
         prior = self.tick(0)
         self.cpu.side_effect = None
         pending = self.tick(2)
@@ -227,7 +232,7 @@ class AsyncDashboard(DashboardFixture):
         self.assertEqual(failed["gpu_sampling"]["age_seconds"], 6)
         self.assertEqual(failed["gpu_sampling"]["retry_after_seconds"], 1)
         self.assertFalse(failed["gpu_sampling"]["in_flight"])
-        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
+        self.cpu.side_effect = lambda *readings: self.wait_for_gpu(self.sampler) or 25.0
         busy = self.tick(10)
         self.assertEqual(busy["gpu_sampling"]["consecutive_failures"], 2)
         self.assertIn("pending", busy["gpu_sampling"]["warnings"][0])
@@ -274,7 +279,7 @@ class AsyncDashboard(DashboardFixture):
         self.assertTrue(entered.wait(1))
         other = self.new_sampler()
         with patch.object(self, "sampler", other):
-            self.cpu.side_effect = lambda before: self.wait_for_gpu(other) or 25.0
+            self.cpu.side_effect = lambda *readings: self.wait_for_gpu(other) or 25.0
             busy = self.tick(2)
         self.assertEqual(busy["gpu_sampling"]["status"], "error")
         self.assertIn("pending", busy["gpu_sampling"]["warnings"][0])
@@ -324,7 +329,7 @@ class AsyncDashboard(DashboardFixture):
         self.assertEqual(failed["gpu_sampling"]["status"], "error")
         self.assertFalse(failed["gpu_sampling"]["in_flight"])
         self.assertEqual(failed["gpu_sampling"]["retry_after_seconds"], 2)
-        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
+        self.cpu.side_effect = lambda *readings: self.wait_for_gpu(self.sampler) or 25.0
         recovered = self.tick(2)
         self.assertEqual(recovered["gpu_sampling"]["status"], "ok")
         self.assertEqual(recovered["gpu_sampling"]["consecutive_failures"], 0)
@@ -336,7 +341,14 @@ class DashboardBackoff(DashboardFixture):
         super().setUp()
         # Complete the fast mocked device query during the host CPU window
         # to get deterministic virtual timing. Async tests below omit this.
-        self.cpu.side_effect = lambda before: self.wait_for_gpu(self.sampler) or 25.0
+        self.cpu.side_effect = lambda *readings: self.wait_for_gpu(self.sampler) or 25.0
+
+    def test_host_cpu_fake_answers_both_window_forms(self):
+        # A sample less than 50 ms of real time after the previous one reads the host CPU twice
+        # (one argument); a later one measures from the previous sample's reading (two). On a
+        # loaded machine two fixture ticks can be that far apart, so the fake must answer both.
+        with patch.object(monitor, "_CPU_WINDOW_NS", 0):
+            self.assertEqual([self.tick(when)["host"]["cpu_percent_all_cores"] for when in (0, 2)], [25, 25])
 
     def test_repeated_outages_preserve_host_jobs_processes_and_log_bytes(self):
         record = records.RunRecord.create(self.state, {"job_id": "a" * 32})
@@ -414,6 +426,8 @@ class DashboardBackoff(DashboardFixture):
             self.tick(when)
         self.orca.side_effect = None
         self.orca.return_value = observation(0)
+        # A failure reason (rule 13): a neutral one alone, such as cpu_baseline, leaves it ok.
+        self.orca.return_value["sessions"][0]["coverage"]["reasons"].append("missing_counters")
         self.orca.return_value["coverage"]["partial"] = True
         partial = self.tick(18)
         self.assertEqual(partial["session_sampling"]["status"], "partial")
@@ -610,7 +624,10 @@ class DashboardBackoff(DashboardFixture):
         with patch.object(self, "sampler", other):
             other.sample()
         self.assertEqual(other.read()["gpu_sampling"]["consecutive_failures"], 1)
-        self.assertEqual(other.read()["session_sampling"]["status"], "disabled")
+        # Process discovery has no Orca source; session_sampling describes the local sources.
+        self.assertEqual(other.read()["session_sampling"]["metadata_status"], "disabled")
+        self.assertEqual(other.read()["session_discovery"]["sources"]["orca"],
+                         {"enabled": False, "state": "disabled", "rows": 0})
         self.assertIsNone(other.read()["session_sampling"]["retry_after_seconds"])
         self.orca.assert_called_once()
         self.assertEqual(self.sampler.read(), prior)

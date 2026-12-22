@@ -832,13 +832,15 @@ class DashboardCLI(unittest.TestCase):
             self.assertEqual(cli.main(["dashboard"]), 0)
             serve.assert_called_once_with(Path("unused"), port=8765, interval=2, session_interval=6, orca_cli=None,
                                           discovery="auto", process_scope="user", agent_rules=None,
-                                          metadata_interval=30)
+                                          metadata_interval=30, session_sources=None, session_labels=(),
+                                          claude_config_dir=None, codex_home=None)
             self.assertEqual(cli.main(["dashboard", "--port", "0", "--interval", "0.5",
                                        "--session-interval", "3.25", "--orca-cli", "./fixture",
                                        "--session-metadata-interval", "45"]), 0)
             serve.assert_called_with(Path("unused"), port=0, interval=.5, session_interval=3.25, orca_cli="./fixture",
                                      discovery="auto", process_scope="user", agent_rules=None,
-                                     metadata_interval=45)
+                                     metadata_interval=45, session_sources=None, session_labels=(),
+                                     claude_config_dir=None, codex_home=None)
             for option, value in (("--port", "-1"), ("--port", "65536"), ("--port", "1.2"),
                                   ("--interval", "0"), ("--interval", "NaN"), ("--interval", "inf"),
                                   ("--session-interval", "-1"), ("--session-interval", "0.09"),
@@ -865,7 +867,7 @@ class DashboardCLI(unittest.TestCase):
             # inside a probe. A second turn sees the published first result.
             if jobs.call_count > 2:
                 raise KeyboardInterrupt
-            url = urlsplit(output.getvalue().strip().split()[-1])
+            url = urlsplit(output.getvalue().partition("Open ")[2].split()[0])
             with contextlib.closing(HTTPConnection(url.hostname, url.port, timeout=2)) as conn:
                 conn.request("GET", "/api/snapshot",
                              headers={"Authorization": "Bearer " + url.fragment.removeprefix("token=")})
@@ -893,7 +895,7 @@ class DashboardCLI(unittest.TestCase):
             self.assertLessEqual(fetch.call_count, 1)
             write.assert_not_called()
             stop.assert_not_called()
-        url = urlsplit(output.getvalue().strip().split()[-1])
+        url = urlsplit(output.getvalue().partition("Open ")[2].split()[0])
         self.assertFalse(any(t.name == "dashboard-http" for t in threading.enumerate()))
         with self.assertRaises(OSError):
             socket.create_connection((url.hostname, url.port), timeout=1).close()

@@ -101,6 +101,55 @@ def _orca():
     }
 
 
+def _sessions(processes, orca):
+    """Session discovery with the default sources (sessions status and the dashboard).
+
+    Never a failure of doctor: no exit code depends on it. A missing Orca CLI or agent
+    directory is an expected gap. Opens the Claude configuration directory and its sessions
+    directory only (agent_evidence describe()) and stats the Codex sessions directory; no
+    session record is listed or read and no Orca query runs.
+    """
+    from . import agent_evidence, session_sources
+    proc = str(monitor._PROC)
+    try:
+        os.readlink(monitor._PROC / "self/ns/pid")
+        namespace = True
+    except (OSError, ValueError):
+        namespace = False
+    census = {"status": "ready" if processes["status"] == "ready" and namespace else "unavailable",
+              "pid_namespace_readable": namespace}
+    agents = {}
+    for name, adapter in (("claude", agent_evidence.ClaudeRecords), ("codex", agent_evidence.CodexDescriptors)):
+        try:
+            described = adapter(proc_root=proc).describe()
+        except (OSError, RuntimeError, ValueError):
+            described = {"origin": None, "state": "unreadable", "found": None, "safe": None, "readable": False}
+        described.pop("agent", None)
+        described.pop("evidence", None)
+        described.pop("names", None)
+        agents[name] = {"enabled_by_default": name in session_sources.DEFAULT_SOURCES, **described}
+    claude = agents["claude"]
+    steps = []
+    if census["status"] != "ready":
+        status = "unavailable"
+        steps.append("Check read access to /proc and /proc/self/ns/pid; local sessions need the process census.")
+    else:
+        status = "ready"
+        if claude["state"] in ("unsafe", "unreadable"):
+            status = "partial"
+            steps.append("Claude session records are not used: the Claude configuration directory and its "
+                         "sessions directory must belong to you, be searchable and not be writable by others.")
+        elif claude["state"] == "ok" and not (claude["pid_namespace_known"] and claude["machine_id_known"]):
+            status = "partial"
+            steps.append("Check read access to /etc/machine-id and /proc/self/ns/pid; Claude sessions are "
+                         "verified against both.")
+        else:
+            steps.append("Use wsl-resource sessions status to list agent sessions from the default sources.")
+    return {"status": status, "default_sources": list(session_sources.DEFAULT_SOURCES),
+            "orca": "cli_found" if orca["status"] == "cli_found" else "not_installed",
+            "claude": claude, "codex": agents["codex"], "census": census, "next_steps": steps}
+
+
 def _processes(platform):
     """Check procfs prerequisites without scanning processes or inspecting arguments."""
     proc = monitor._PROC
@@ -235,11 +284,13 @@ def doctor():
                 "linux": sys.platform == "linux", "wsl": host.get("wsl")}
     state = _state_directory()
     jobs, preflight = _control(host, platform, state)
+    processes, orca = _processes(platform), _orca()
     return {
         **preflight, "host": host, "platform": platform, "state_directory": state,
         "capabilities": {
             "dashboard": _dashboard(host, platform, state), "controlled_jobs": jobs,
-            "processes": _processes(platform), "orca": _orca(), "nvidia": _nvidia(host),
+            "processes": processes, "orca": orca, "nvidia": _nvidia(host),
+            "sessions": _sessions(processes, orca),
         },
         "limitations": [
             "Read-only preflight. Every launch checks actual job and aggregate kernel limits.",
@@ -261,7 +312,8 @@ def render_doctor(data):
     controllers = data["user_controllers"]
     listed = "unknown" if controllers is None else " ".join(controllers) or "none"
     state = "new" if data["state_directory"] == "missing" else data["state_directory"]
-    orca = "CLI found" if features["orca"]["status"] == "cli_found" else "unavailable"
+    orca = "CLI found" if features["orca"]["status"] == "cli_found" else "not installed"
+    sessions = features.get("sessions")
     lines = [
         f"Python {platform['python']}   Linux {flag(platform['linux'])}   WSL marker {flag(platform['wsl'])}   "
         f"kernel {monitor._label(host.get('kernel'), 100)}",
@@ -275,9 +327,32 @@ def render_doctor(data):
         f"Dashboard {features['dashboard']['status']}   controlled jobs {jobs['status']}   "
         f"processes {features['processes']['status']}   Orca (optional) {orca}   "
         f"NVIDIA (optional) {features['nvidia']['status']}",
+        *([_render_sessions(sessions)] if sessions else []),
         "Control preflight " + ("passed" if data["preflight_ok"] else "failed"),
         *data["errors"],
     ]
     for feature in features.values():
         lines.extend(step for step in feature["next_steps"] if step not in lines)
     return "\n".join(lines)
+
+
+_DIRECTORY_STATES = {"ok": "found, safe, searchable", "missing": "not found", "unsafe": "found, unsafe",
+                     "unreadable": "found, not searchable"}
+# Doctor runs stat on <codex home>/sessions and opens this process's own descriptor table: the
+# adapter reads the link targets of a Codex process's descriptors and never searches the directory.
+_CODEX_STATES = {**_DIRECTORY_STATES, "ok": "found, safe, own descriptor table readable",
+                 "unreadable": "found, safe, own descriptor table not readable"}
+
+
+def _render_sessions(sessions):
+    def directory(item, states=_DIRECTORY_STATES):
+        # found is None when the adapter could not resolve or describe its directory at all.
+        text = "could not be checked" if item.get("found") is None else states.get(item["state"], "unknown")
+        origin = {"option": "", "environment": " (from its variable)"}.get(item.get("origin"), "")
+        return text + origin + ("" if item["enabled_by_default"] else ", source off by default")
+
+    orca = "CLI found" if sessions["orca"] == "cli_found" else "not installed"
+    return (f"Sessions {sessions['status']}   default sources {', '.join(sessions['default_sources'])}   "
+            f"Orca {orca}   Claude sessions {directory(sessions['claude'])}   "
+            f"Codex sessions {directory(sessions['codex'], _CODEX_STATES)}   "
+            f"process census {sessions['census']['status']}")

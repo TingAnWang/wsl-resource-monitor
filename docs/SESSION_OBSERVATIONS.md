@@ -1,6 +1,6 @@
-# Observing existing Orca agents on WSL
+# Observing existing agents on WSL
 
-The Orca adapter maps local agents to process trees. For individual Linux processes without Orca, use [process discovery](PROCESSES.md). The two views can overlap. An exact-name label alone cannot establish Orca session identity.
+The Orca adapter maps local agents to process trees. From 0.9.0 the [local session sources](#local-session-sources) also find agents without Orca. For individual Linux processes, use [process discovery](PROCESSES.md). The views can overlap. An exact-name label alone cannot establish Orca session identity.
 
 From the extracted release directory, take a snapshot or compare successive samples. An installed copy can use the executable path printed by the installer.
 
@@ -28,6 +28,8 @@ The census and procfs reads are sequential. A process can start and finish betwe
 ## Snapshot contract
 
 `delta_resource.session_monitor.probe_sessions(previous=None, *, orca_cli=None, proc_root="/proc")` returns one JSON-safe dictionary. Use the preceding snapshot as `previous` without modifying it. `render_status(snapshot)` returns the table. The production CLI always uses local procfs. The alternate root supports offline fixtures.
+
+With a local session source, the session commands use `SessionObserver(sources=None, labels=(), *, orca_cli=None, claude_config_dir=None, codex_home=None, repeating=False)` instead; `observe()` returns the same envelope with two more fields and `render_sessions(snapshot)` the merged table. When Orca is off or not installed, the envelope has no rows and no warnings. `local_sessions` lists the local rows: `session_key`, `instance_key`, `agent`, `source`, `evidence`, `mapping_status`, `control_mode`, `root` (`pid`, `start_ticks`), `terminal`, `age_seconds`, `nested_agents`, `sessions_count`, `reasons`, `measured`, `metrics` (`cpu_percent_one_core`, `cpu_percent_machine`, `rss_bytes_sampled_sum`, `threads_count`, `process_count`, and the census interval `interval_start_monotonic_ns`, `interval_end_monotonic_ns`, `interval_seconds`), `missing`, and `labels` only with `--session-labels`. `session_discovery` gives the status, the state and row count of each source, root counts, reason codes, and the notes and failure sentences that the table prints.
 
 The envelope carries `schema="delta-resource/session-observation-v1"`, UTC `timestamp_utc`, integer `monotonic_ns`, `boot_id` or null, `sessions`, `coverage` and a list of bounded diagnostic `warnings`. Top-level coverage contains booleans `partial`, `truncated`, `metadata_complete`, `census_complete`, `overlap` and values `logical_cpus`, `clock_ticks_per_second`. No eligible local row means no process census. A first CPU baseline and expected absence of GPU attribution alone do not set `partial`.
 
@@ -68,3 +70,30 @@ Each process contributes its own user plus system ticks from `/proc/PID/stat`. T
 Dashboard frames can also show `metadata_stale`: the dashboard's cached Orca metadata was fetched less than 10 seconds after the agent process became an agent root (it started, or a shell `exec`ed it), so Orca may not have registered its session yet. The row waits for a refresh when the 10 seconds end. Session commands and recordings always use fresh metadata and never produce it.
 
 `member_changed` signals an unavailable branch during a single observation. `membership_changed` signals different member identities across endpoints. An empty result accompanied by a warning cannot establish that agents were idle.
+
+## Local session sources
+
+From 0.9.0 the dashboard, `sessions status` and `sessions monitor` also show agents without Orca (`--session-sources`, default `orca,claude,process-tree`). Each local row is one agent root process and its descendants, taken from the process census; no second scan of `/proc` is made. The session commands take their own census: `sessions status` observes twice, one second apart, so that its local rows have CPU rates. The [session guide](SESSIONS.md#observe-agents-without-orca) describes the commands. A root that the Orca path reports keeps its Orca row and gets no local row. Otherwise the row's session identity comes from the agent's own evidence, or the row shows the process tree alone. [Local session rows](DASHBOARD_API.md#local-session-rows) describes the fields, the order of the sources and the delays.
+
+### What "verified" means for a local row
+
+A local row is `verified` when the agent's own evidence names one session and that evidence was checked against the exact process instance: the same PID, the same start time (start ticks) and the same PID namespace as the root process, read while the root has run for at least 3 seconds. The row always names its `source` (`agent_file`) and `evidence` (`claude_session_file` or `codex_rollout_descriptor`).
+
+An agent record is the agent's own statement. It is in the same trust class as the Orca mapping: the checks hold against accidents (a reused PID, a stale file left by a crashed process, a record from another PID namespace or another machine), not against a process of the same user that wants to mislead. A process of your user can write a record or open a file that names any session. When a check fails, the row has less identity, never another identity: it shows the process tree with a fixed reason code (`agent_file_stale`, `pid_namespace_mismatch`, `agent_file_unreadable`, `agent_file_unsupported`, `agent_file_settling`). Two roots that claim one session are both `ambiguous` with `identity_conflict`; a process that serves several sessions is `ambiguous` with `multiple_sessions` and a count.
+
+Measurements are shown for every local row whose tree is intact, whatever its mapping status: the tree and its counters are kernel facts; the mapping status describes only the session identity.
+
+### What the local sources read
+
+The product code reads only these:
+
+- The census's own reads of `/proc` (see [process discovery](PROCESSES.md)); the local tiers add no read of their own for the tree.
+- Claude Code (source `claude`, on by default): `<claude config dir>/sessions/<PID>.json`, for a PID that is a live, recognised Claude root that has run for at least 3 seconds, opened by that name and never by listing the directory. The configuration directory and its `sessions` directory must belong to your user and must not be writable by group or others; the record must be a regular file of your user, at most 16 KiB. The record is parsed in memory and its PID, start time and PID domain are compared with the process; only the validated session ID and (with `--session-labels name`) the sanitised session name are kept. Everything else in it, including its working directory, is dropped at once. The directory comes from `--claude-config-dir`, else `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+- Codex (source `codex`, off by default): the entries of `/proc/<PID>/fd` and their `fdinfo` flags for a Codex root pinned by its `/proc/<PID>` directory, to find rollout files under `<codex home>/sessions/` that the process holds open for append. The thread ID is taken from the file name in the link; no file under the Codex home is opened. Resolving the configured path costs `lstat` and `readlink` of its components, at most every 30 seconds. The home comes from `--codex-home`, else `CODEX_HOME`, else `~/.codex`.
+- With `--session-labels directory` only: the `cwd` link of a root process, read relative to its pinned `/proc/<PID>` directory, after checking that the directory belongs to your user and that its start time matches before and after the read. Only the last path component is kept, sanitised (printable, at most 64 bytes, no slash or backslash, otherwise dropped), cached per process instance and read again at most every 30 seconds. With labels off, no working directory is read.
+
+The local sources never read: prompts, conversations or transcripts; any other file under the agents' directories (no listing of `sessions/`, no history, settings or credentials, no file named like a key or token); process environments or command lines (beyond what the census and your own agent rules already read); anything of another user's process. They run no child process and no thread.
+
+### What reaches a frame
+
+Without labels a local row carries enums, PIDs, `pts/N`, ages, counts and opaque IDs: the session ID from the record or the thread ID from the file name, and digests. Its generated name is the agent and either the first 12 characters of the session ID or the PID. With `--session-labels`, the `labels` object of a row carries the directory component and the session name; labels appear nowhere else, never in names, reason codes, events, warnings, logs or exception text. No path, prompt, title, token or environment value is put in a frame.

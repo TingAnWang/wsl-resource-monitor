@@ -80,25 +80,223 @@
   const confirming = "Waiting for current Orca metadata.";
   const confirmingNote = "Waiting for Orca to confirm this new or replaced agent, normally about 10 s after it starts.";
 
+  // Session rows from 0.9.0 say where they come from (source: orca,
+  // agent_file, process_tree), what was checked (evidence) and, for rows the
+  // monitor found itself, the root process, its terminal and age, sums with
+  // counts of members that lack a value, and opt-in labels. Frames from older
+  // servers lack these fields: every row then is an Orca row. Unchanged
+  // values share the previous frame's object, so the 180-frame history keeps
+  // one copy while a row stays the same.
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  // The server sends printable labels and fixed values, but the page does not
+  // rely on it: a control or format character, such as a bidirectional
+  // override, would reorder or hide the page's own words around the value. A
+  // value shown as a name or reading must be printable and not blank (the
+  // server's rule for labels), else it is left out; an unknown value named in
+  // a sentence loses those characters.
+  const unprintable = /\p{C}|[^\S ]/u;
+  const printable = (value, max) => validText(value) && value.trim() && !unprintable.test(value) ? value.slice(0, max) : null;
+  const visible = value => words(value.replace(/\p{C}/gu, ""));
+  const labelText = value => printable(value, 128);
+  function sessionDetail(row, prior) {
+    if (row.source === undefined && row.evidence === undefined) return null;
+    const labels = row.labels && typeof row.labels === "object" ? row.labels : {};
+    const missing = row.missing && typeof row.missing === "object" ? row.missing : {};
+    const detail = {
+      origin: validText(row.source) ? row.source : "unknown",
+      evidence: validText(row.evidence) ? row.evidence : null,
+      agent: printable(row.agent, 32),
+      rootPid: Number.isSafeInteger(row.root_pid) && row.root_pid > 0 ? row.root_pid : null,
+      terminal: printable(row.terminal, 32),
+      nested: count(row.nested_agents), sessions: count(row.sessions_count),
+      missingCpu: count(missing.cpu_percent_one_core), missingMemory: count(missing.memory_bytes),
+      missingTasks: count(missing.tasks),
+      labelName: labelText(labels.name), labelDirectory: labelText(labels.directory)
+    };
+    return prior && Object.keys(detail).every(key => prior[key] === detail[key]) ? prior : detail;
+  }
+  const codeList = (value, prior) => {
+    const codes = value.filter(validText).slice(0, 32);
+    if (!codes.length) return none;
+    return prior?.length === codes.length && prior.every((code, i) => code === codes[i]) ? prior : codes;
+  };
+  // Local rows publish their sums whenever the process tree is intact,
+  // whatever the session identity: the tree is a kernel fact.
+  const measured = metrics => Boolean(metrics) && typeof metrics === "object" &&
+    ["cpu_percent_one_core", "memory_bytes", "tasks", "processes"].some(field => known(metrics[field]));
+  function localState(row, detail) {
+    if (row.mapping_status === "verified") return "verified";
+    if (row.mapping_status === "ambiguous") {
+      return "ambiguous" + (detail.sessions ? ", " + detail.sessions + " sessions" : "");
+    }
+    if (detail.origin === "process_tree") return "no session ID";
+    return validText(row.mapping_status) ? visible(row.mapping_status) : "unknown";
+  }
+
+  // The inspector's sentences for a session row: what was checked (evidence)
+  // and, for each reason code the server sends, what it means for the reader
+  // and what they can do. Failures of the monitor (contract rule 13) are
+  // warnings; every other code is a neutral note. A code, source or evidence
+  // this page does not know gets a neutral sentence that names it.
+  const plural = (n, one, many = one + "s") => number(n) + " " + (n === 1 ? one : many);
+  const unknownCode = code => "“" + visible(code).slice(0, 48) + "”";
+  const trust = "A session record is the agent's own statement: the checks guard against accidents, such as " +
+    "a reused PID or a record left by a crashed process, not against a program of your user that wants to mislead.";
+  // Tables looked up by values from the frame have no prototype, so a value
+  // such as "constructor" or "valueOf" finds nothing instead of a built-in.
+  const evidenceText = { __proto__: null,
+    claude_session_file: "The session ID comes from Claude Code's own session record and was cross-checked " +
+      "against this exact process: the same PID, start time and PID namespace.",
+    codex_rollout_descriptor: "The session ID comes from the conversation file this Codex process keeps open " +
+      "and was cross-checked against this exact process: the same PID, start time and PID namespace.",
+    orca_pane_and_procfs: "Orca's mapping was verified: the agent in this Orca terminal pane is this exact " +
+      "process tree, checked in the kernel's process table.",
+    orca_terminal_and_procfs: "Orca's terminal was verified against this exact process tree. Orca gave no " +
+      "session ID, so the row is named after its terminal."
+  };
+  const reasonText = { __proto__: null,
+    no_session_identity: "No session ID: the monitor reads session records only from Claude Code and, when " +
+      "switched on, Codex, and has none for this process. The readings do not depend on it.",
+    agent_file_settling: "The agent has not written its session record yet. The session ID normally " +
+      "appears within a few seconds.",
+    agent_file_stale: "The agent's session record describes an earlier process with this PID, so it was not " +
+      "used and the row shows the process tree.",
+    agent_file_unreadable: "The agent's session record could not be read safely, so the row shows the process " +
+      "tree. Check that the agent's configuration directory belongs to you and is not writable by others.",
+    agent_file_unsupported: "The agent's session record has a format this monitor does not know, perhaps from " +
+      "a newer agent version, so the row shows the process tree. A monitor update may add support.",
+    multiple_sessions: row => "This process serves " + (row.detail?.sessions ? plural(row.detail.sessions, "session") :
+      "several sessions") + " at once, so their use cannot be told apart: the readings cover all of them and " +
+      "the row has no session ID.",
+    cpu_baseline: "CPU needs a second sample of this tree. It appears with the next observation.",
+    membership_changed: "Processes started or ended between the last two samples, so this interval has no " +
+      "comparable CPU rate. The next steady interval has one.",
+    member_changed: "A process in this tree changed or exited while it was read, so it is left out of this sample.",
+    cpu_reset: "A CPU counter went backwards, so this interval has no CPU rate. The next interval normally has one.",
+    cpu_count_unavailable: "The number of logical CPUs was unknown or changed, so the share of the whole " +
+      "machine is not shown.",
+    instance_changed: "This session now runs in a new process, so its charts start again here.",
+    partial_baseline: "The previous measurement of this tree was incomplete, so this interval has no CPU rate.",
+    missing_counters: "Some processes in this tree had no readable memory or thread counters, so those sums " +
+      "are incomplete.",
+    nested_overlap: "This process tree lies inside, or contains, another session's tree: the same processes " +
+      "count in both rows, so do not add them up.",
+    member_limit: "This tree has more processes than the monitor follows, so its totals are withheld.",
+    metadata_incomplete: "Orca's session lists were incomplete, so this session cannot be verified. Check that " +
+      "Orca is running.",
+    census_incomplete: "The process census was incomplete in this sample, so this tree has no totals. The next " +
+      "complete sample measures it again.",
+    no_local_root: "Orca lists this session, but no matching agent process runs on this machine. It may have " +
+      "ended or run elsewhere.",
+    identity_conflict: "Orca names this session, pane or terminal more than once, so it cannot be matched to " +
+      "one process.",
+    unreadable_identity: "The identity of this agent process could not be read, so it cannot be verified.",
+    terminal_inactive: "Orca reports this session's terminal as inactive, so no process is matched to it.",
+    pid_namespace_mismatch: "Part of this tree runs in another PID namespace and could not be followed.",
+    metadata_stale: confirmingNote
+  };
+  // The same codes on a row the monitor found itself can mean something narrower.
+  const localReasonText = { __proto__: null,
+    partial_baseline: row => (row.detail.missingCpu > 0 ? plural(row.detail.missingCpu, "process", "processes") +
+      " in this tree" : "Some processes in this tree") + (row.detail.missingCpu === 1 ? " has" : " have") +
+      " no CPU rate yet, so the CPU shown is a lower bound.",
+    missing_counters: "Some processes in this tree had no readable memory or thread counters, so those sums " +
+      "are lower bounds.",
+    pid_namespace_mismatch: "The agent's session record was written in another PID namespace, such as a " +
+      "container, so it cannot describe this process and was not used.",
+    identity_conflict: "Another agent process claims the same session ID, so neither row gets it. A copied or " +
+      "leftover session record can cause this.",
+    nested_overlap: "This process tree overlaps an Orca session's tree: the same processes count in both rows, " +
+      "so do not add them up.",
+    member_changed: "A process in this tree named a parent that started after it (a reused PID), so that " +
+      "branch is left out of this sample."
+  };
+  const failureReasons = new Set(["agent_file_unreadable", "agent_file_unsupported", "identity_conflict",
+    "census_incomplete", "member_limit", "missing_counters", "metadata_incomplete", "unreadable_identity",
+    "cpu_reset", "cpu_count_unavailable"]);
+  function evidenceSentence(row) {
+    const { origin, evidence } = row.detail;
+    const verified = row.state === "verified";
+    const unknown = "This page does not know how the session was checked (" + unknownCode(evidence || "none") +
+      "); a newer monitor may explain it.";
+    if (origin === "orca") {
+      if (!verified) return "Orca lists this session, but no process on this machine is verified for it in " +
+        "this observation, so it has no readings.";
+      return evidenceText[evidence] || unknown;
+    }
+    if (origin === "agent_file") {
+      // Ambiguous: several sessions in one process, or one session claimed by two processes.
+      if (!verified) return "The agent's own record was read, but it does not give this process exactly one " +
+        "session of its own, so the row has no session ID.";
+      return evidenceText[evidence] || unknown;
+    }
+    if (origin === "process_tree") return "Only the process tree is known: this agent process and everything " +
+      "it started, as the kernel lists them. The row has no session ID.";
+    return "This row comes from a source this page does not know (" + unknownCode(origin) +
+      "); a newer monitor may explain it.";
+  }
+  // failures: the codes the server counts as failures (session_discovery.failure_codes),
+  // or null. They class only codes that this page does not know.
+  function sessionNotes(row, failures) {
+    const detail = row.detail;
+    const quiet = [];
+    const warnings = [];
+    if (detail) quiet.push(evidenceSentence(row));
+    if (detail?.origin === "agent_file") quiet.push(trust);
+    const local = detail && detail.origin !== "orca";
+    for (const code of row.codes) {
+      const text = (local && localReasonText[code]) || reasonText[code];
+      const failure = code in reasonText ? failureReasons.has(code) : failures?.has(code) === true;
+      (failure ? warnings : quiet).push(typeof text === "function" ? text(row) : text ||
+        "The monitor reported " + unknownCode(code) + ", which this page does not know; a newer monitor may explain it.");
+    }
+    // A server's own sentence for a partial row without a code.
+    if (!row.codes.length) warnings.push(...row.coverage.map(words));
+    if (detail?.nested > 0) {
+      quiet.push("Includes " + plural(detail.nested, "other agent process", "other agent processes") +
+        " started inside it.");
+    }
+    return { quiet, warnings };
+  }
+  const originPhrase = detail => detail.origin === "orca" ? "Orca" : detail.origin === "process_tree" ?
+    "Process tree only" : detail.origin !== "agent_file" ? "Unknown " + unknownCode(detail.origin) :
+      detail.evidence === "claude_session_file" ? "Claude Code session record" :
+        detail.evidence === "codex_rollout_descriptor" ? "Codex conversation file" : "Agent record";
+  function duration(value) {
+    const minutes = Math.floor(value / 60);
+    if (minutes < 1) return Math.floor(value) + " s";
+    if (minutes < 60) return minutes + " min";
+    const hours = Math.floor(minutes / 60);
+    return hours < 48 ? hours + " h " + (minutes % 60) + " min" : Math.floor(hours / 24) + " d " + (hours % 24) + " h";
+  }
+
   // Normalize scopes separately. A session label is never evidence of job ownership.
-  function workload(row, job) {
+  function workload(row, job, prior) {
     const inconsistent = job && (row.record_consistent === false || row.status === "inconsistent");
     const archived = job && !inconsistent && (validText(row.outcome) ||
       ["finished", "completed", "succeeded", "failed", "oom", "timeout", "stopped",
         "cancelled", "launch_failed"].includes(row.status));
-    const active = !inconsistent && !archived && (job ?
-      ["running", "stopping"].includes(row.status) : row.mapping_status === "verified");
+    const detail = job ? null : sessionDetail(row, prior?.detail);
+    const local = Boolean(detail) && detail.origin !== "orca";
+    const active = !inconsistent && !archived && (job ? ["running", "stopping"].includes(row.status) :
+      row.mapping_status === "verified" || (local && measured(row.metrics)));
     const source = !inconsistent && job && (
       (row.limits_source === "verified_receipt" && archived && "Verified receipt") ||
       (row.limits_source === "live_kernel" && !archived && "Kernel limits"));
     const coverage = list(row.coverage).filter(validText);
     const waiting = !job && row.mapping_status === "unavailable" &&
       (Array.isArray(row.reasons) ? row.reasons.includes("metadata_stale") : coverage.includes(confirming));
+    const generated = row.name || row.id;
     return {
       key: (job ? "job/" : "session/") + row.id, job, active, archived, inconsistent,
-      id: row.id, name: row.name || row.id, session: job ? row.session_id : null,
+      // A label, when the dashboard was asked for labels, is the readable
+      // name: the session name first, as it tells apart sessions that share
+      // a directory; else the directory. The generated name stays otherwise.
+      id: row.id, name: detail?.labelName || detail?.labelDirectory || generated, generated,
+      session: job ? row.session_id : null, detail, codes: !job && Array.isArray(row.reasons) ?
+        codeList(row.reasons, prior?.codes) : null, age: local && known(row.age_seconds) ? row.age_seconds : null,
       instance: !job && validText(row.instance_key) && row.instance_key.trim() ? row.instance_key : null, source,
-      state: inconsistent ? "inconsistent" : waiting ? "waiting for confirmation" :
+      state: inconsistent ? "inconsistent" : waiting ? "waiting for confirmation" : local ? localState(row, detail) :
         words(job ? row.outcome || row.status : row.mapping_status),
       metrics: (active || archived) && row.metrics || {},
       limits: source && row.limits || {},
@@ -169,8 +367,12 @@
     for (const pid of duplicates) rows.delete(pid);
     const notes = list(info?.coverage).filter(validText);
     if (duplicates.size) notes.push("Duplicate PIDs omitted.");
+    // From 0.9.0 the server tells expected gaps (notes, expected_gaps) from
+    // failures (coverage). Without expected_gaps it did not classify them.
+    const gaps = info?.expected_gaps;
     return {
       rows, status, mode: info?.mode, scope: info?.scope, notes,
+      quiet: noteList(info?.notes), classified: Boolean(gaps) && typeof gaps === "object",
       seen: info?.total_seen, sampled: info?.sampled, returned: info?.returned,
       truncated: info?.truncated === true || raw.length > processCap,
       totals: processTotals(info?.totals), omitted: processTotals(info?.omitted)
@@ -220,8 +422,64 @@
     });
   }
 
-  function workloads(items, job) {
-    return list(items).filter(row => validText(row?.id)).map(row => workload(row, job));
+  function workloads(items, job, prior) {
+    const before = prior?.length ? new Map(prior.map(row => [row.key, row])) : null;
+    return list(items).filter(row => validText(row?.id)).map(row =>
+      workload(row, job, before?.get((job ? "job/" : "session/") + row.id)));
+  }
+
+  // session_discovery (0.9.0): which session sources are on and in what
+  // state, in words for someone who has never heard of Orca. Its notes are
+  // expected gaps (quiet); its coverage holds the failures, which the session
+  // status line already lists among its warnings. An unchanged block shares
+  // the previous frame's object.
+  const sourceNames = [["orca", "Orca"], ["claude", "Claude Code records"], ["codex", "Codex files"],
+    ["process_tree", "Process tree"]];
+  const saidBySources = new Set(["Orca is not installed.", "Waiting for the first Orca observation."]);
+  function discoverySample(value, previous) {
+    // A server before 0.9.0, or a block this page cannot read: Orca as before.
+    if (!value || typeof value !== "object" || !value.sources || typeof value.sources !== "object") return null;
+    const signature = JSON.stringify(value);
+    if (previous?.signature === signature) return previous;
+    const { sources } = value;
+    const names = new Map(sourceNames);
+    const keys = [...names.keys(), ...Object.keys(sources).filter(key => !names.has(key)).slice(0, 8)];
+    const on = key => sources[key]?.enabled === true && sources[key].state !== "disabled";
+    const local = keys.some(key => key !== "orca" && on(key));
+    const items = [];
+    const off = [];
+    for (const key of keys) {
+      const entry = sources[key];
+      if (!entry || typeof entry !== "object") continue;
+      const label = names.get(key) || visible(key).slice(0, 40);
+      if (on(key)) items.push(sourceState(key, label, entry, local));
+      else off.push(label);
+    }
+    // Not one source this page can read: as from a server before 0.9.0.
+    if (!items.length && !off.length) return null;
+    const any = items.length > 0;
+    if (off.length) items.push({ text: "Off: " + off.join(", "), failing: false });
+    const roots = value.roots && typeof value.roots === "object" ? value.roots : {};
+    // The durations the server applies before a new agent gets a row (settle)
+    // and while Orca may still report it (hold); the contract's 3 and 30 s
+    // for a server that does not send them.
+    const span = (field, fallback) => known(value[field]) ? value[field] : fallback;
+    return {
+      signature, local, any, items, orcaAbsent: sources.orca?.state === "absent",
+      notes: noteList(value.notes).filter(note => !saidBySources.has(note)).map(visible), coverage: noteList(value.coverage),
+      settling: count(roots.settling) || 0, held: count(roots.held) || 0, hidden: count(roots.hidden) || 0,
+      settle: span("settle_seconds", 3), hold: span("hold_seconds", 30),
+      failures: Array.isArray(value.failure_codes) ? new Set(value.failure_codes.filter(validText).slice(0, 256)) : null
+    };
+  }
+  function sourceState(key, label, entry, local) {
+    const rows = count(entry.rows) || 0;
+    const { state } = entry;
+    const text = state === "working" ? (rows ? plural(rows, key === "process_tree" ? "agent" : "session") : "on") :
+      state === "idle" ? "on, none to check" : state === "waiting" ? "starting" : state === "failing" ? "failing" :
+        state !== "absent" ? "state unknown" : key === "orca" ? "not installed" + (local ? ", which is fine" : "") :
+          key === "claude" ? "no records on this machine" : key === "codex" ? "none on this machine" : "not found";
+    return { text: label + ": " + text, failing: state === "failing" };
   }
 
   // Attempts can span several host samples. Freeze age and retry countdown
@@ -259,7 +517,11 @@
       warnings: list(info?.warnings).filter(validText)
     };
     if (name === "session") {
-      source.rows = !usable ? [] : same && previous.usable ? previous.rows : workloads(data.sessions, false);
+      source.rows = !usable ? [] : same && previous.usable ? previous.rows :
+        workloads(data.sessions, false, previous?.rows);
+      // With a local source on, session_sampling describes the merged list.
+      source.discovery = discoverySample(data.session_discovery, previous?.discovery);
+      source.heading = source.discovery?.local ? "Sessions" : "Orca";
       // Orca metadata has its own age, which keeps growing between polls.
       const metaAge = info?.metadata_age_seconds;
       let metaAt = known(metaAge) ? now - metaAge * 1000 : null;
@@ -367,7 +629,7 @@
     unknown: ["Age unknown", "Sample freshness is unknown."]
   };
 
-  function sourceHealth(name, label) {
+  function sourceHealth(name) {
     const source = (live.paused || live)[name];
     const note = $(name + "Sampling");
     note.hidden = !source;
@@ -379,7 +641,10 @@
     }
     const age = live.paused || source.sampleAt === null ? source.age : (performance.now() - source.sampleAt) / 1000;
     const stale = source.usable && known(age) && age > Math.max(5, 2 * source.interval);
-    const parts = [label + " · " + source.status];
+    // With a local session source the line describes the merged list; Orca
+    // keeps its own metadata, named as such.
+    const parts = [(name === "gpu" ? "GPU" : source.heading) + " · " + source.status];
+    const orca = name === "session" && source.heading !== "Orca" ? "Orca " : "";
     if (source.cached && source.usable) parts.push("cached");
     if (stale) parts.push("stale");
     if (!["waiting", "disabled"].includes(source.status)) {
@@ -394,10 +659,10 @@
         (performance.now() - source.metadataAt) / 1000;
       // The server warns past twice the metadata interval. Keep that colour as the age grows here.
       outdated = known(meta) && source.metadataInterval > 0 && meta > 2 * source.metadataInterval;
-      if (known(meta)) parts.push("metadata " + Math.floor(meta) + " s old" + (live.paused ? " at read" : ""));
-      else if (source.metadataStatus === "waiting") parts.push("metadata pending");
+      if (known(meta)) parts.push(orca + "metadata " + Math.floor(meta) + " s old" + (live.paused ? " at read" : ""));
+      else if (source.metadataStatus === "waiting") parts.push(orca + "metadata pending");
       if (source.usable && ["unavailable", "error"].includes(source.metadataStatus)) {
-        parts.push("last metadata refresh failed");
+        parts.push("last " + orca + "metadata refresh failed");
       }
     }
     if (name === "gpu" && source.mode) parts.push(source.mode === "stream" ? "stream mode" : "one-shot mode");
@@ -414,7 +679,12 @@
       const budget = known(source.timeout) && source.timeout > 0 ? " (" + seconds(source.timeout) + " budget)" : "";
       parts.push(probe + " in progress" + (live.paused ? " at read" : "") + budget);
     }
-    note.dataset.warning = String(stale || outdated || ["partial", "error", "unavailable"].includes(source.status));
+    // An optional Orca that is not installed is an expected gap (contract
+    // rule 13), also when it is the only session source: the server reports
+    // that state only when its one warning is the optional CLI's absence.
+    const absent = name === "session" && source.discovery?.orcaAbsent && !source.discovery.local;
+    note.dataset.warning = String(stale || outdated ||
+      (!absent && ["partial", "error", "unavailable"].includes(source.status)));
     if (name === "gpu") {
       note.title = source.mode === "stream" ? "One long-running nvidia-smi reports every interval." :
         source.mode === "oneshot" ? "One nvidia-smi query per reading after the stream failed. The stream is retried later." : "";
@@ -425,8 +695,8 @@
   function health() {
     if (document.hidden) return;
     if (!simulating) {
-      sourceHealth("session", "Orca");
-      sourceHealth("gpu", "GPU");
+      sourceHealth("session");
+      sourceHealth("gpu");
     }
     const now = performance.now();
     const age = live.sampleAt === null ? null : (now - live.sampleAt) / 1000;
@@ -944,20 +1214,29 @@
       shown.textContent = line;
       if (sums) shown.append(node("span", "totals", sums));
     }
+    // Warnings (amber) are failures only. Expected gaps are quiet notes
+    // (contract rule 13): once the server classifies its census, a table
+    // that stops at its row cap while the totals cover every sampled process
+    // is a count. A server that does not classify keeps the earlier warning.
     const notes = [];
+    const quiet = discovery.quiet.map(words);
     if (discovery.status === "partial") notes.push("Partial coverage.");
     if (discovery.status === "unavailable") notes.push("Process discovery unavailable.");
     const unlisted = usable && omitted?.count > 0;
-    if (discovery.truncated) notes.push("Truncated list." + (unlisted ? "" : " Some processes are missing."));
+    if (discovery.truncated && !discovery.classified) {
+      notes.push("Truncated list." + (unlisted ? "" : " Some processes are missing."));
+    }
     if (unlisted) {
-      notes.push(number(omitted.count) + (omitted.count === 1 ? " process" : " processes") + " not listed: " +
-        totalParts(omitted).join(" · ") + ".");
+      (discovery.classified ? quiet : notes).push(number(omitted.count) +
+        (omitted.count === 1 ? " process" : " processes") + " not listed: " + totalParts(omitted).join(" · ") + ".");
     } else if (usable && omitted === null && (discovery.truncated || discovery.returned < discovery.sampled)) {
       notes.push("Totals for unlisted processes unavailable.");
     }
     notes.push(...discovery.notes.map(words));
-    $("processNotice").textContent = notes.join(" ");
+    setText($("processNotice"), notes.join(" "));
     $("processNotice").hidden = !notes.length;
+    setText($("processNotes"), quiet.join(" "));
+    $("processNotes").hidden = !quiet.length;
 
     const matches = Array.from(discovery.rows.values()).filter(matchesProcess);
     matches.sort((a, b) => {
@@ -991,6 +1270,50 @@
     if (row.recognition === "ambiguous") return "Ambiguous match";
     if (row.recognition === "unavailable") return "Match unknown";
     return "";
+  }
+
+  // The list names where a session row comes from in a few words; the
+  // inspector says what was checked. A row that has only its process tree is
+  // an ordinary row, not a warning: some agents never name a session.
+  const originWords = { __proto__: null, orca: "Orca", agent_file: "Agent record", process_tree: "Process tree only" };
+  function sessionCaption(row) {
+    const detail = row.detail;
+    const caption = node("small");
+    if (!detail) {
+      // A server before 0.9.0 lists Orca rows only: as the 0.8.0 page showed them.
+      caption.textContent = "Orca · Observe only · " + row.state;
+      return caption;
+    }
+    // A label replaces the generated name, which held the agent and an ID
+    // or PID: keep the agent, the directory beside a session name, and the
+    // root PID to tell apart rows with the same label.
+    const labelled = row.name !== row.generated;
+    if (labelled) {
+      caption.append(detail.agent || "agent");
+      if (detail.labelName && detail.labelDirectory) caption.append(" in ", node("bdi", "", detail.labelDirectory));
+      caption.append(" · ");
+    }
+    const parts = [originWords[detail.origin] || "Other source", row.state];
+    if (detail.terminal) parts.push(detail.terminal);
+    if (labelled && detail.rootPid) parts.push("PID " + detail.rootPid);
+    caption.append(parts.join(" · "));
+    return caption;
+  }
+
+  // Everything sessionCaption reads, as one string.
+  const captionKey = row => !row.detail ? "" : [row.generated, row.detail.origin, row.detail.agent,
+    row.detail.terminal, row.detail.rootPid, row.detail.labelName, row.detail.labelDirectory].join("\n");
+
+  // Sums of a local row over members of which some lack a value are lower
+  // bounds (missing counts; partial_baseline for CPU without counts).
+  const noBounds = Object.freeze({ cpu: false, memory: false, tasks: false });
+  function lowerBounds(row) {
+    const detail = row.detail;
+    if (!detail || detail.origin === "orca") return noBounds;
+    return {
+      cpu: detail.missingCpu > 0 || (detail.missingCpu === null && row.codes?.includes("partial_baseline") === true),
+      memory: detail.missingMemory > 0, tasks: detail.missingTasks > 0
+    };
   }
 
   // Keep row buttons mounted across polls so keyboard focus survives live updates.
@@ -1043,23 +1366,40 @@
       if (table.children[index] !== tr) table.insertBefore(tr, table.children[index] || null);
       if (!reuse || (tr.className === "selected") !== (row === selected)) markSelected(tr, row === selected);
       if (reuse) return;
-      const button = tr.cells[0].firstChild;
-      const title = node("span");
-      const scope = row.archived ? "Job record" : row.job ? "Controlled" : "Orca · Observe only";
-      const caption = row.process ? "PID " + row.pid : scope + " · " + row.state;
-      title.append(node("strong", "", row.name), node("small", "", caption));
-      if (row.process) {
-        const badge = processBadge(row);
-        if (badge) title.append(node("small", "ruleLabel", badge));
-        button.replaceChildren(title);
-        button.title = [row.name, caption, badge].filter(Boolean).join(" · ");
-      } else {
-        button.replaceChildren(icon(row.job ? "job" : "terminal"), title);
-        button.title = row.id;
+      const session = !row.process && !row.job;
+      // Readings change every frame, names and captions rarely: rebuild the
+      // button's text only when what it shows changes.
+      const shown = row.process ? row.name + "\n" + row.pid + "\n" + processBadge(row) :
+        row.name + "\n" + row.id + "\n" + row.state + "\n" + (row.job ? row.archived : captionKey(row));
+      if (tr.shown !== shown) {
+        tr.shown = shown;
+        const button = tr.cells[0].firstChild;
+        const title = node("span");
+        const caption = session ? sessionCaption(row) : node("small", "", row.process ? "PID " + row.pid :
+          (row.archived ? "Job record" : "Controlled") + " · " + row.state);
+        const name = node("strong", "", row.name);
+        title.append(name, caption);
+        if (row.process) {
+          const badge = processBadge(row);
+          if (badge) title.append(node("small", "ruleLabel", badge));
+          button.replaceChildren(title);
+          button.title = [row.name, caption.textContent, badge].filter(Boolean).join(" · ");
+        } else {
+          button.replaceChildren(icon(row.job ? "job" : "terminal"), title);
+          // The button's title is its accessible description, read after its
+          // text: the ID, as before. A long label is cut in the list: the
+          // whole text is in the name's own tooltip, in the accessible name
+          // and, on keyboard focus, in the row itself.
+          button.title = row.id;
+          if (row.name !== row.generated) name.title = row.name;
+        }
       }
-      // A final reading isn't comparable with current interval rates.
-      tr.cells[1].textContent = row.archived ? "Past" : percent(row.metrics.cpu_percent_one_core);
-      tr.cells[2].textContent = row.archived ? dash : bytes(row.metrics.memory_bytes);
+      // A final reading isn't comparable with current interval rates. A sum
+      // over members of which some have no value yet is a lower bound.
+      const bounds = session ? lowerBounds(row) : noBounds;
+      const cpu = row.metrics.cpu_percent_one_core, memory = row.metrics.memory_bytes;
+      tr.cells[1].textContent = row.archived ? "Past" : (bounds.cpu && known(cpu) ? "≥ " : "") + percent(cpu);
+      tr.cells[2].textContent = row.archived ? dash : (bounds.memory && known(memory) ? "≥ " : "") + bytes(memory);
       if (row.process) {
         tr.cells[1].append(node("small", "", "Read " + rate(row.metrics.read_bytes_per_second)));
         tr.cells[2].append(node("small", "", "Write " + rate(row.metrics.write_bytes_per_second)));
@@ -1100,6 +1440,7 @@
     $("jobCount").textContent = jobs.length;
     $("sessionCount").textContent = rows.length - jobs.length;
     $("processCount").textContent = discovery?.status === "unavailable" ? dash : discovery?.rows.size || 0;
+    renderSources(source, frame && !processes && live.filter !== "jobs");
     if (processes) {
       $("scopeNote").textContent = "Rule matches suggest agents without verifying identity. Shared RSS may overlap. " +
         "Storage I/O rates can differ from physical disk activity. After a parent waits for a child, " +
@@ -1111,15 +1452,90 @@
       (discovery?.status === "disabled" ? " Process discovery is off." : "");
     const visible = rows.filter(row => live.filter === "all" || row.job === (live.filter === "jobs"));
     const selected = visible.find(row => row.key === live.selected) ||
-      (live.paused && live.selected ? null : visible[0]);
+      (!live.paused && successor(frame, visible)) || (live.paused && live.selected ? null : visible[0]);
     if (selected) live.selected = selected.key;
     const empty = !frame ? "No live samples loaded yet." : live.filter === "jobs" ?
       "No controlled jobs in this sample. Jobs launched with wsl-resource run appear here." :
-      live.filter === "sessions" && discovery?.mode === "process" ? "Orca discovery is off in process mode." :
-      live.filter === "sessions" && source && !source.usable ? "No current Orca readings." :
-      live.filter === "sessions" ? "No Orca sessions in this sample. Check the CLI connection if you expected one." :
+      live.filter === "sessions" ? noSessions(source, discovery) :
       "No sessions or jobs in this sample. Workloads appear here when detected.";
     return renderRows(visible, selected, empty, sameFrame);
+  }
+
+  // A session row gets a new key when its root process gets its identity from
+  // another source (process tree, agent record, Orca). Keep the selection on
+  // that process, not on the first row: the selected row of the previous
+  // sample is gone and exactly one new row has its root PID, started when that
+  // row's root started (ages and sample times), or before the previous sample
+  // when only the new row has an age. Orca rows carry no age: Orca verifies a
+  // root only after it has known it for 10 seconds, so a PID reused since the
+  // previous sample cannot be one. A local row without an age is not followed.
+  function successor(frame, visible) {
+    const before = live.frames.at(-2);
+    const last = frame === live.frames.at(-1) && before?.rows.get(live.selected);
+    const pid = last?.detail?.rootPid;
+    if (!pid) return null;
+    const found = visible.filter(row => row.detail?.rootPid === pid && !before.rows.has(row.key));
+    if (found.length !== 1) return null;
+    const [next] = found;
+    if (next.age === null) return next.detail.origin === "orca" ? next : null;
+    const start = frame.stamp - next.age * 1000;
+    const same = last.age === null ? start <= before.stamp + 1000 :
+      Math.abs(start - (before.stamp - last.age * 1000)) <= 2000;
+    return same ? next : null;
+  }
+
+  // The session sources under the status line: one line of sources and
+  // states, then neutral notes, then failures not already in the status line.
+  let sourcesShown = null;
+  function renderSources(source, show) {
+    const target = $("sessionSources");
+    const info = show ? source?.discovery : null;
+    target.hidden = !info;
+    if (!info) return;
+    const coverage = info.coverage.filter(text => !source.warnings.includes(text));
+    const signature = info.signature + "\n" + coverage.join("\n");
+    if (sourcesShown === signature) return;
+    sourcesShown = signature;
+    const line = node("p");
+    info.items.forEach((item, i) => line.append(i ? " · " : "", item.failing ? node("span", "failing", item.text) : item.text));
+    const parts = [line];
+    if (info.notes.length) parts.push(node("p", "quiet", info.notes.map(words).join(" ")));
+    if (coverage.length) parts.push(node("p", "failing", coverage.map(words).join(" ")));
+    target.replaceChildren(...parts);
+  }
+
+  // An empty session list says why: no agent, sources off, or agents that
+  // are starting or waiting for Orca (a count, not an alarm).
+  function noSessions(source, discovery) {
+    const info = source?.discovery;
+    if (!info) { // A server before 0.9.0: Orca is the only session source.
+      return discovery?.mode === "process" ? "Orca discovery is off in process mode." :
+        source && !source.usable ? "No current Orca readings." :
+          "No Orca sessions in this sample. Check the CLI connection if you expected one.";
+    }
+    if (!info.any) return "Every session source is off.";
+    if (!info.local && info.orcaAbsent) return "Orca is not installed and the other session sources are off, " +
+      "so no sessions are listed.";
+    if (source && !source.usable) return "No current session readings. The status line above says why.";
+    const { settling, held, hidden } = info;
+    // The server's notes, in the box above, state these counts: say them
+    // once (sessions contract, section 12, decision 3). The page states them
+    // only for a server that sends counts without notes.
+    if ((settling || held || hidden) && info.notes.length) {
+      return "No sessions to show" + (settling || held ? " yet" : "") + "; the note above says why.";
+    }
+    const settle = plural(info.settle, "second"), hold = plural(info.hold, "second");
+    const parts = [];
+    if (settling) parts.push(settling === 1 ? "1 agent is starting; its row appears once it has run for " + settle + "." :
+      number(settling) + " agents are starting; their rows appear once each has run for " + settle + ".");
+    if (held) parts.push(held === 1 ? "1 new agent is waiting for Orca to report it, for at most " + hold + "." :
+      number(held) + " new agents are waiting for Orca to report them, for at most " + hold + ".");
+    if (hidden) parts.push(hidden === 1 ? "1 agent has no session ID and is not listed while the process-tree " +
+      "source is off." : number(hidden) + " agents have no session ID and are not listed while the process-tree " +
+      "source is off.");
+    if (parts.length) return parts.join(" ");
+    return info.local ? "No agent is running. Agents appear here about " + settle + " after they start." :
+      "No Orca sessions in this sample. Check the CLI connection if you expected one.";
   }
 
   // Share parsed times and lazy labels across plots. Check the actual neighbor
@@ -1259,8 +1675,10 @@
       add("Throttled time", seconds(m.throttled_seconds));
       add("OOM kills", number(m.oom_kills));
     } else {
-      add("Threads", number(m.tasks));
+      add("Threads", (lowerBounds(row).tasks && known(m.tasks) ? "≥ " : "") + number(m.tasks));
       add("Processes", number(m.processes));
+      if (row.detail?.rootPid) add("Root PID", identifier(row.detail.rootPid));
+      if (row.detail?.terminal) add("Terminal", row.detail.terminal);
     }
     if (row.job || known(m.cpu_usage_seconds)) add("CPU time", seconds(m.cpu_usage_seconds));
     $("metrics").replaceChildren(...fields);
@@ -1295,6 +1713,7 @@
     }
     if (!row) {
       for (const id of ["name", "control", "context", "metrics", "coverage", "ids"]) $(id).replaceChildren();
+      paragraphs($("explain"), none);
       const [heading, hint] = live.filter === "processes" ? processMessage(frames[index]) :
         [live.paused && live.selected ? "Workload absent from this sample" : "No workload selected",
           "Select a session or job to inspect it here. Try Simulation to explore the limits with illustrative data."];
@@ -1318,30 +1737,48 @@
         row.source || "No verified limits");
       if (row.archived) context.push("Last sample and totals");
     } else {
-      context.push("Mapping · " + row.state, "Sampled process tree");
+      context.push("Mapping · " + row.state, row.detail ? "Source · " + originPhrase(row.detail) : "Sampled process tree");
+      if (row.age !== null) context.push("Running " + duration(row.age));
       const source = live.paused ? live.paused.session : live.session;
-      if (source) context.push("Orca " + (source.cached ? "cached · " : "") + time(source.timestamp));
+      if (source) context.push(source.heading + " " + (source.cached ? "cached · " : "") + time(source.timestamp));
     }
     $("context").textContent = context.join("  /  ");
     if (row.active) {
+      const bounds = row.job || row.process ? noBounds : lowerBounds(row);
       chart($("cpuChart"), points, index, "cpu_percent_one_core", "CPU / one core", percent,
-        percent(row.metrics.cpu_percent_machine) + " of machine");
+        (bounds.cpu ? "Lower bound · " : "") + percent(row.metrics.cpu_percent_machine) + " of machine");
       chart($("memoryChart"), points, index, "memory_bytes", row.job ? "Memory charge" : "Sampled RSS", bytes,
-        row.job ? "Cgroup, including cache" : "Shared pages may overlap");
+        row.job ? "Cgroup, including cache" : (bounds.memory ? "Lower bound · " : "") + "Shared pages may overlap");
       if (row.process) {
         chart($("readChart"), points, index, "read_bytes_per_second", "Storage read", rate, "");
         chart($("writeChart"), points, index, "write_bytes_per_second", "Storage write", rate, "");
       }
     }
     metrics(row);
-    const notes = row.coverage.map(words);
+    let notes = row.coverage.map(words);
+    let quiet = none;
     if (row.process) {
       if (!row.instance) notes.unshift("Unverified instance. Only this sample is shown.");
       else if (frames.some(frame => {
         const prior = frame.discovery?.rows.get(row.pid);
         return prior?.instance && prior.instance !== row.instance;
       })) notes.unshift("The recorded identity changed for this PID. Charts follow only the selected instance.");
+      // A process row's notes describe its own readings (a first CPU sample,
+      // counters the kernel withholds). Census failures are the section's
+      // status and warning, so these stay neutral (contract rule 13).
+      // A census the server did not classify (before 0.9.0) keeps its warning.
+      if (frames[index]?.discovery?.classified) {
+        if (notes.length) quiet = [notes.join(" · ")];
+        notes = [];
+      }
+    } else if (row.detail && row.codes) {
+      // Sentences by reason code: what was checked, then each reason; only
+      // failures of the monitor are warnings. A row of a server before 0.9.0
+      // (no source) keeps the server's sentences, as the 0.8.0 page showed them.
+      const source = live.paused ? live.paused.session : live.session;
+      ({ quiet, warnings: notes } = sessionNotes(row, source?.discovery?.failures));
     }
+    paragraphs($("explain"), quiet);
     $("coverage").textContent = notes.join(" · ");
     $("identity").hidden = simulating;
     if (row.process) {
@@ -1349,8 +1786,9 @@
         ". CPU, RSS and thread count describe this process. The monitor does not sum child processes recursively. " +
         "A recognition rule cannot verify ownership or grant control.";
     } else {
-      $("ids").textContent = simulating ? "" : (row.job ? "Job " : "Session ") + row.id +
-        (row.session ? " · Declared session " + row.session : "");
+      // A row without a session ID is keyed by its process tree.
+      $("ids").textContent = simulating ? "" : (row.job ? "Job " : row.detail && row.detail.origin !== "orca" &&
+        row.state !== "verified" ? "Row " : "Session ") + row.id + (row.session ? " · Declared session " + row.session : "");
     }
   }
 
@@ -1361,7 +1799,8 @@
     const shown = items.slice(-50).reverse();
     setText($("eventTitle"), simulating ? "Simulation events" : "Controller events");
     setText($("eventNote"), simulating ? "Illustrative only" :
-      items.length > shown.length ? "Latest 50 · Local time" : "Orca and jobs · Local time");
+      items.length > shown.length ? "Latest 50 · Local time" :
+        ((live.paused || live).session?.heading || "Orca") + " and jobs · Local time");
     const previous = eventNodes;
     eventNodes = new Map();
     const entries = shown.map(e => {
@@ -1437,8 +1876,8 @@
     const { frames, index } = liveWindow();
     live.sequences = frames.map(f => f.sequence);
     const frame = frames[index];
-    sourceHealth("session", "Orca");
-    sourceHealth("gpu", "GPU");
+    sourceHealth("session");
+    sourceHealth("gpu");
     $("freeze").disabled = !frame;
     $("freeze").replaceChildren(icon(live.paused ? "play" : "pause"), live.paused ? "Resume view" : "Pause view");
     $("overallFreeze").disabled = !frame;
@@ -1605,6 +2044,13 @@
   const readable = value => validText(value) ? value.slice(0, 400) : "";
   function setText(el, text) {
     if (el.textContent !== text) el.textContent = text;
+  }
+  // One paragraph per sentence, rebuilt only when the sentences change.
+  function paragraphs(el, items) {
+    const text = items.join("\n");
+    if (el.shownText === text) return;
+    el.shownText = text;
+    el.replaceChildren(...items.map(item => node("p", "", item)));
   }
 
   function validTestStatus(data) {

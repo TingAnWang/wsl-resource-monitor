@@ -46,7 +46,7 @@ At the same sample, selecting a row, searching, filtering, sorting or changing p
 
 CPU, RSS and thread count describe the selected process. The monitor does not recursively sum its children. Storage rates come from Linux `/proc/PID/io` byte counters and can differ from physical disk activity. After a parent waits for a child, Linux can include the child’s I/O in the parent’s counters. Adding the parent’s readings to earlier readings from the child’s row can count the same bytes twice.
 
-The scope line reports how many processes the probe saw, sampled and returned. The probe inspects at most 4,096 candidates and returns at most 512 rows. Check coverage notes for unreadable counters, a partial census or truncation. A second line sums CPU, RSS and threads over every sampled process. When rows are left out, the notice says how many sampled processes are not listed and sums them the same way. A sum reads **at least** when some processes have no reading yet, with their count beside it; a process seen for the first time has no CPU rate. **unavailable** means no sum, never zero. An absent process may have exited or fallen outside a sample.
+The scope line reports how many processes the probe saw, sampled and returned. The probe inspects at most 4,096 candidates and returns at most 512 rows. Check coverage notes for unreadable counters, a partial census or truncation. Expected gaps do not make the header **Partial** (from 0.9.0): the table stopping at 512 rows while the sums cover every sampled process, a process that exited during the scan, and readings the kernel does not let your user read (for example the executable and storage counters of a process your user may not trace) are reported as counts instead. A capped PID listing or a file that should have been readable still makes it partial. A second line sums CPU, RSS and threads over every sampled process. When rows are left out, the notice says how many sampled processes are not listed and sums them the same way. A sum reads **at least** when some processes have no reading yet, with their count beside it; a process seen for the first time has no CPU rate. **unavailable** means no sum, never zero. An absent process may have exited or fallen outside a sample.
 
 If the recorded identity changes for a PID, the inspector keeps the histories separate. Linux may have reused the PID, or the monitor’s access to namespace information may have changed. Select the current row to inspect its readings.
 
@@ -54,14 +54,17 @@ If the recorded identity changes for a PID, the inspector keeps the histories se
 
 | Dashboard option | Effect |
 | --- | --- |
-| `--discovery auto` | Default. Include individual processes and available Orca observations. |
-| `--discovery process` | Observe individual processes without calling Orca. |
-| `--discovery orca` | Skip generic process discovery. **All** lists Orca sessions and controlled jobs. |
+| `--discovery auto` | Default. Include individual processes, the agent sessions found without Orca and available Orca observations. |
+| `--discovery process` | Observe individual processes without calling Orca. **Sessions** still lists the agents found without Orca. |
+| `--discovery orca` | Skip generic process discovery and the sessions found without Orca. **All** lists Orca sessions and controlled jobs. Orca not installed is a normal state here too, unless `--orca-cli` names a CLI. |
 | `--interval SECONDS` | Base target for host, jobs and enabled process sampling. Defaults to 2 seconds. |
 | `--session-interval SECONDS` | Requested interval for Orca session trees. Defaults to 6 seconds and cannot make Orca run faster than the base sampler. |
 | `--session-metadata-interval SECONDS` | Target age before Orca agent and terminal metadata is refreshed while a browser is open. Defaults to 30 seconds and never falls below the Orca interval. |
 | `--process-scope all-readable` | Include readable Linux processes belonging to other users. The default is `user`. |
 | `--agent-rules PATH` | Load agent recognition rules from a TOML file when the dashboard starts. |
+| `--session-sources LIST` | Where session rows come from: a comma-separated list of `orca`, `claude`, `codex`, `process-tree`. Defaults to `orca,claude,process-tree`; with `--discovery orca` only `orca` applies, with `--discovery process` `orca` is dropped. Naming a source the discovery mode excludes is refused. |
+| `--session-labels LIST` | Opt-in row labels: `directory` (the last part of the agent's working directory), `name` (the session name Claude Code records), or `none` (default). |
+| `--claude-config-dir PATH`, `--codex-home PATH` | The agents' own directories, when not `CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or `~/.codex`. |
 
 For example, to inspect readable Linux processes without Orca, start the dashboard with the following options.
 
@@ -69,7 +72,25 @@ For example, to inspect readable Linux processes without Orca, start the dashboa
 "$HOME/.local/bin/wsl-resource" dashboard --discovery process --process-scope all-readable
 ```
 
+### Agent sessions without Orca
+
+From 0.9.0 the session list also shows agents that run outside Orca. Each row is one agent process and everything it started. Without Orca the dashboard learns the session from the agent itself: Claude Code's own session record, or the conversation file a Codex process keeps open (`--session-sources` with `codex`). A row with a session ID is **verified**; a process that serves several sessions, or two processes that claim one session, is **ambiguous**; a process with no session evidence is shown as its process tree (**unmapped**), still with its CPU, memory and task readings. An agent that Orca reports keeps its Orca row and gets no second row; a new agent in an Orca terminal waits until Orca has had a chance to confirm it (at most 30 seconds), so it does not appear twice. Every new row waits until its agent has run for 3 seconds. An agent started by another agent counts in the outer row.
+
+The startup output names the session sources in effect. When Orca is not installed, the dashboard notes it and stays healthy; when Orca is installed but fails, its warning appears and the header shows **Partial**. Labels are off by default; with `--session-labels directory` a row also carries the last part of the agent's working directory, which the page of version 0.8.0 does not show. See [local session rows](DASHBOARD_API.md#local-session-rows) for the fields and [session observations](SESSION_OBSERVATIONS.md#local-session-sources) for what is read.
+
 The [process guide](PROCESSES.md) covers exact matching, built-in names, optional interpreter rules and terminal commands. The default matching rules do not read command lines. A custom `argv_basename` rule opts into a bounded read for current-user candidates. The dashboard receives normalized names and recognition results. It does not show command lines or environment contents.
+
+### Read the session list
+
+Under **Workloads**, **Sessions** lists the agent sessions and **All** adds the controlled jobs. Below the session status line, a summary names each session source and its state, for example "Orca: not installed, which is fine · Claude Code records: 1 session · Process tree: 1 agent · Off: Codex files". Only **failing** is a failure and appears in amber; **starting** and **on, none to check** are normal. Grey notes below it are counts that need no action, such as agents that are still starting, waiting for Orca or running inside another agent. A failure that the status line does not already list appears in the amber notice style.
+
+The second line of each row says where the row comes from: **Orca**, **Agent record** (the agent's own session record) or **Process tree only**. It then gives the state and the terminal, such as **verified · pts/3**, **ambiguous, 3 sessions** or **no session ID**. A process-tree row is an ordinary row: it measures the agent and everything it started, without a session ID. Without labels a row is named after its session ID, or after its agent and root PID when it has none.
+
+With `--session-labels`, the session name becomes the row's name because it tells apart sessions started in the same directory. The directory follows the agent in the second line, or becomes the name when the session has none. A labelled row also shows its root PID. A long label is cut in the list; hover over the name or move the keyboard focus to the row to read all of it. A **≥** before CPU or RSS marks a lower bound: some processes in the tree have no reading yet.
+
+Select a row to see in the inspector how its session was checked, one sentence for each reason the server gives and, where there is one, what you can do. For a session taken from an agent's own record, the inspector adds that the record is the agent's own statement: the checks catch accidents such as a reused PID or a record left by a crashed process, not a program of your user that wants to mislead. Only failures of the monitor appear in amber. For local rows these are an unreadable or unsupported record, two processes claiming one session, an incomplete census, a tree too large to follow and missing counters. For Orca rows they are incomplete Orca metadata, an unreadable identity and counter problems. Several sessions in one process, a missing session ID or a record from another PID namespace are explained in grey. The readings add the root PID and terminal. The line above the charts names the source and how long the agent has been running, and a chart subtitle starting with **Lower bound** means the same as **≥**.
+
+An empty list says why: no agent is running, every source is off, agents are still starting or waiting for Orca, or agents without a session ID are not listed because `process-tree` is off. Pages of version 0.8.0 show the merged list under an "Orca" label.
 
 ## Orca sampling and freshness
 
@@ -81,7 +102,7 @@ The dashboard can check individual processes more often than Orca sessions. With
 
 The effective Orca interval is the larger of the two settings. To request an Orca observation on every two-second cycle, use `--interval 2 --session-interval 2`. With `--interval 10 --session-interval 6`, the Orca target is ten seconds. A slow probe or the wait for the next base cycle can make the gap longer. `--discovery process` disables Orca entirely. These options leave the separate [sessions monitor command](SESSIONS.md) unchanged.
 
-Each Orca observation reads the process trees again but reuses cached Orca metadata. A background worker refreshes the metadata every 30 seconds while a browser is open, sooner when agent processes start, stop or lose verification, and only as needed to keep it usable when nobody is watching (about every 84 seconds with the defaults). Changes that exist only in Orca, such as a new session ID after `/clear`, can take up to that interval to appear. The Orca status line shows how old the cached metadata is and turns amber once it is older than twice the metadata interval. A new or replaced agent shows **waiting for confirmation** for about 10 seconds after it starts, until metadata fetched after its start confirms it. See [Orca source metadata](DASHBOARD_API.md#orca-source-metadata).
+Each Orca observation reads the process trees again but reuses cached Orca metadata. A background worker refreshes the metadata every 30 seconds while a browser is open, sooner when agent processes start, stop or lose verification, and only as needed to keep it usable when nobody is watching (about every 84 seconds with the defaults). Changes that exist only in Orca, such as a new session ID after `/clear`, can take up to that interval to appear. The session status line shows how old the cached Orca metadata is and turns amber once it is older than twice the metadata interval. With a local session source on, the line is labelled **Sessions**, describes the merged list and calls the metadata **Orca metadata**. A new or replaced agent shows **waiting for confirmation** for about 10 seconds after it starts, until metadata fetched after its start confirms it. See [Orca source metadata](DASHBOARD_API.md#orca-source-metadata).
 
 To start the Orca CLI faster, the dashboard gives it a private Node compile cache at `$XDG_CACHE_HOME/wsl-resource/orca-cli`, or `~/.cache/wsl-resource/orca-cli` when `XDG_CACHE_HOME` is unset or relative. The dashboard creates the directory with mode 0700 and uses it only if it is a real directory owned by you, below a base directory that is yours and that others cannot write. Otherwise the CLI runs without a cache. The dashboard checks these directories before every refresh and then passes the path to the CLI, so the directories above the base are trusted, like the rest of your home directory: only you or root can rename them. Set `WSL_RESOURCE_ORCA_COMPILE_CACHE=0` to turn the cache off. Session commands never use it. The uninstaller removes it.
 
@@ -105,10 +126,10 @@ During a wait the dashboard skips that source. A gap gives no evidence of zero u
 
 Host cards show Linux-visible CPU, RAM, swap and available shared GPU readings. The shared controlled slice shows the aggregate budget for wrapped jobs when its measurements are available. Discovery mode leaves host, GPU and job monitoring enabled.
 
-- **Orca** shows observed session process trees and sampled RSS memory. Their existing controls are unchanged. RSS can count shared pages more than once, and nested trees can overlap.
+- **Sessions** shows observed session process trees and sampled RSS memory, from Orca and, from 0.9.0, from the [local session sources](#read-the-session-list). Their existing controls are unchanged. RSS can count shared pages more than once, and nested trees can overlap.
 - **Jobs** show cgroup usage and verified limits for commands started with `wsl-resource run`. [Live observations](MONITOR.md#observing-several-live-jobs) can share reads within a single snapshot. Each job still requires its own identity and counter checks. Completed jobs show historical outcomes and totals. The server can [reuse a summary](RECORDS.md#completed-job-history-in-the-dashboard) after validating current log bytes. A tighter parent limit can also affect a job.
 - **CPU / core** uses 100% for one fully occupied logical CPU. This differs from the host card's percentage across all logical CPUs. Short samples can exceed a quota line.
-- **Controller events** describe Orca and controlled-job status changes and increases in throttling or OOM counters. The first reading establishes a baseline. Generic process discovery does not generate start or exit events.
+- **Controller events** describe session and controlled-job status changes and increases in throttling or OOM counters. The first reading establishes a baseline. Generic process discovery does not generate start or exit events.
 
 Keep process RSS, session RSS, cgroup memory and shared-slice memory separate. The same activity may appear in multiple views. Task counts and limits are available for verified jobs, but live task-limit hit counts are currently unavailable.
 

@@ -1,12 +1,13 @@
 # Session records and reporting
 
-Use `bin/wsl-resource` from the tool directory. The first command below saves observations of existing local Orca sessions. The remaining commands read saved evidence without launching jobs or running discovery. Substitute a key from your own report. Generic `processes` observations are separate and are not saved in this history.
+Use `bin/wsl-resource` from the tool directory. The first command below saves observations of existing local agent sessions: Orca sessions and, from 0.9.0, the [local session rows](#local-session-rows). The remaining commands read saved evidence without launching jobs or running discovery. Substitute a key from your own report. Generic `processes` observations are separate and are not saved in this history.
 
 ```sh
 bin/wsl-resource sessions monitor --interval 2 --duration 10 --record
 bin/wsl-resource sessions report
 bin/wsl-resource sessions report declared:review-42 --json
 bin/wsl-resource sessions report orca:ID --json
+bin/wsl-resource sessions report claude:ID
 ```
 
 **Read the two histories separately.** A controlled command may already be a descendant in one or more sampled trees. Adding those measurements would count the same CPU time twice. There is no grand total. JSON `null` and the text `unknown` mean a measurement could not be established. A measured zero remains zero.
@@ -14,7 +15,7 @@ bin/wsl-resource sessions report orca:ID --json
 | Report collection | Key and evidence |
 |---|---|
 | `declared_sessions` | `declared:ID` groups [registered jobs](SESSIONS.md) by the local session ID supplied at launch. Each attempt retains its own job ID, declaration, parent reference, lifecycle, outcome, issues and accounting decision. |
-| `observed_sessions` | `orca:ID` uses an actual Orca session ID. `terminal:HANDLE` identifies a potentially reused terminal. Each `unmapped:INDEX` is a placeholder for one snapshot only. Repeated indexes produce separate rows. See [mapping and scope](SESSION_OBSERVATIONS.md). |
+| `observed_sessions` | `orca:ID` uses an actual Orca session ID. `terminal:HANDLE` identifies a potentially reused terminal. Each `unmapped:INDEX` is a placeholder for one snapshot only. Repeated indexes produce separate rows. See [mapping and scope](SESSION_OBSERVATIONS.md). From 0.9.0 the local keys `claude:ID`, `codex:ID` and `tree:AGENT:DIGEST` appear here too, and each group's `sources` names where its rows came from (`orca`, `agent_file` or `process_tree`). |
 | `unassigned_jobs` | The unfiltered report includes legacy jobs and jobs with invalid declarations. These acquire no session label. |
 
 A filter compares the entire key as data. Even identical suffixes, terminal references or declared Orca IDs cannot join the two histories. Session keys have no filesystem or control role. Only the existing owned-job stop path can request termination. Monitoring and reporting cannot take control of a discovered PID.
@@ -56,11 +57,38 @@ For example, two jobs lasting four and six seconds with two seconds of overlap c
 - `gap_seconds` covers uncovered time between the earliest and latest retained rows for the key on each known boot. It cannot measure the time before or after those rows, across boots or across omitted history. Check the counts of missing CPU, invalid, duplicate, conflicting and overlapping intervals, membership changes, resets and coverage reasons. A session's absence from discovery establishes no job outcome.
 - Peak sampled RSS is the largest validated sum of reported member RSS within one sample. Shared pages may appear repeatedly. Process and thread maxima are independent. Sampling can miss short-lived or reparented children. Nested trees are inclusive and may overlap. GPU ownership remains unknown.
 
+## Local session rows
+
+From 0.9.0, `sessions monitor --record` with a local source also saves the local rows of each observation. The [session guide](SESSIONS.md#observe-agents-without-orca) shows the commands.
+
+A saved local row contains only these fields: the session key, an instance key (a digest of the boot, the root process, the key and the source), the agent, the source, the evidence, the mapping status, `observe_only`, the root's PID and start ticks, the terminal as `pts/N` or null, the root's age, the number of nested agents, the number of sessions of an ambiguous row, fixed reason codes, whether the tree was measured, the tree's CPU percentages, sampled RSS, process and thread counts, the census interval of the CPU rate, and the number of members whose CPU, RSS or threads were missing. The snapshot also keeps `session_discovery`: the state and row count of each source, the counts of agent roots by outcome (shown, settling, held, nested and so on) and fixed reason codes.
+
+A saved row never contains a prompt, title, path, working directory, command line, environment value, Claude session name, note or warning sentence, or exception text. The only exception is a recording made with `--session-labels`: see [Labels](#labels).
+
+The report groups local rows by their exact key, as it groups Orca rows.
+
+- `cpu_seconds` adds, for each interval, the CPU rate at its end times the interval, in one-core seconds. An interval counts only when the same instance was recorded at both ends and its tree was measured at the end. `cpu_seconds_lower_bound` is always true: the census rate leaves out processes that started or ended inside the interval, and members whose rate was missing.
+- `coverage` counts `measured_intervals`, `intervals_with_unmeasured_members` (counted, with members missing), `unpaired_intervals` (the instance was not recorded at the interval's start, for example the first row of a new process or of a new key), `samples_without_cpu` (rows without a rate, such as a monitor's first sample), `gaps` and `gap_seconds`, and `overlapping_intervals`. Two recordings at once never count an interval twice: as for Orca rows, the first whole interval is kept and an overlapping one is skipped.
+- `roots` lists the root processes (PID and start ticks) and `terminals` the terminals of the key, at most eight of each.
+- A new key is a new session; the report never links two keys. When Claude Code starts a new session in the same process, for example after `/clear`, the report shows two groups with the same root PID. A row that showed the process tree (`tree:…`) and later names its session continues under the `claude:` or `codex:` key, as a separate group.
+
+### Labels
+
+With `--session-labels directory`, `name` or both, `sessions monitor --record` writes to `.session-observations/labelled-observations.jsonl` instead of `observations.jsonl`. The first line of that file is a header whose `notice` says: "This file contains session labels (the last part of an agent's working directory and Claude's own session name) because it was recorded with --session-labels." In that file, and only there, a local row can carry `labels`: the last part of the working directory and, on a verified Claude row, Claude's own session name, both sanitised (printable, at most 64 bytes, no slash or backslash). The writer refuses a row with labels for `observations.jsonl`, and the reader counts such a line as malformed.
+
+`sessions report` reads both files. A report that contains labels starts with the sentence "This report contains session labels (the last part of an agent's working directory and Claude's own session name) recorded with --session-labels." JSON gives the same sentence as `label_notice`, otherwise null. Each group then lists its distinct labels, at most eight of each kind. A labelled file whose first line is not the expected header is neither read nor extended; `coverage.labelled_observation_log.unsupported` is true.
+
+Without `--session-labels`, no label is read, held or written.
+
+### Format and compatibility
+
+A 0.9.0 snapshot keeps the schema `delta-resource/session-observation-v1` and adds two fields, `local_sessions` and `session_discovery`. When Orca is off or not installed, the Orca part is an empty snapshot without rows or warnings. Version 0.8.0 copies only the fields it knows. It reads the Orca rows of a 0.9.0 log as before, never sees a local row and counts a snapshot without Orca as an empty one. It never opens the labelled file. Version 0.9.0 reads every 0.8.0 line unchanged. The tests run the 0.8.0 recorder in both directions.
+
 ## Storage, retention and failure handling
 
 Only `sessions monitor --record` requests observation persistence. Ordinary jobs still create their existing manifests, events and receipts. Choose the private Linux state root with `$WSL_RESOURCE_STATE_DIR`; the legacy `$DELTA_RESOURCE_STATE_DIR` remains supported. Without either, a new store uses `$XDG_STATE_HOME/wsl-resource` or `~/.local/state/wsl-resource`. A sole legacy default continues in place. Conflicting explicit settings or two existing defaults require an explicit choice; nothing is moved or merged. See [state selection](INSTALL_WSL.md#choose-a-record-directory).
 
-The fixed relative path is `.session-observations/observations.jsonl`. New directories use mode `0700` and the log uses `0600`. The store checks ownership and private permissions, walks directories without following links, rejects nonregular or multiply linked files, and rechecks the path after locking. Separate writers serialize on the observation file. Readers copy a bounded view under a shared file lock and release it before parsing. Ordinary job reads and stops never acquire this lock. Each job is read under its own existing lock, so a report can span concurrent updates.
+The fixed relative path is `.session-observations/observations.jsonl`, and `.session-observations/labelled-observations.jsonl` for recordings with labels. The rules below apply to each file. New directories use mode `0700` and the log uses `0600`. The store checks ownership and private permissions, walks directories without following links, rejects nonregular or multiply linked files, and rechecks the path after locking. Separate writers serialize on the observation file. Readers copy a bounded view under a shared file lock and release it before parsing. Ordinary job reads and stops never acquire this lock. Each job is read under its own existing lock, so a report can span concurrent updates.
 
 Each line is one allowlisted `delta-resource/session-observation-v1` snapshot. The log retains typed IDs, bounded member counters, metrics, fixed coverage reasons and a warning count. It drops free-form warning text, raw metadata, previews, command lines, arguments and environments. Keep credentials and private content out of identity fields. The file contains sensitive operational identifiers. The owner can modify it, and consistency checks cannot authenticate its history.
 
@@ -72,10 +100,10 @@ Each line is one allowlisted `delta-resource/session-observation-v1` snapshot. T
 | Invalid or interrupted JSONL | Skip malformed lines, including duplicate keys at any nesting depth, and count them in `coverage.observation_log.malformed_lines`. Preserve the original bytes. A torn last line blocks further appends. |
 | Storage or sync error | Report the failure and attempt to restore the prior length on a short write or file sync error. The CLI exits 125 on recording failure. Inspect the log before retrying. |
 
-For a full or torn log, stop recording in all terminals and preserve the original file in a private archive before starting a fresh log. Reporting reads only the active file. Save the prior report separately if needed. The next recording starts with a new baseline. Store-wide coverage still reports the active log's snapshot, warning, partial, truncation, corruption and full-marker counts when a key filter is used.
+For a full or torn log, stop recording in all terminals and preserve the original file in a private archive before starting a fresh log. Reporting reads only the two active files. Save the prior report separately if needed. The next recording starts with a new baseline. Store-wide coverage still reports the active log's snapshot, warning, partial, truncation, corruption and full-marker counts when a key filter is used.
 
 ## Python entry points
 
-`delta_resource.session_records.append_observation(state_dir, snapshot)` returns the log `Path` on success and raises `ValueError` or `OSError` on refusal. `summarize(state_dir, session_key=None)` returns the JSON-safe `delta-resource/session-report-v1` object. `render_summary(summary)` returns the corresponding text. A read of a missing store creates nothing.
+`delta_resource.session_records.append_observation(state_dir, snapshot, *, labels=False)` returns the log `Path` on success and raises `ValueError` or `OSError` on refusal. `labels=True` writes to the labelled file. `summarize(state_dir, session_key=None)` returns the JSON-safe `delta-resource/session-report-v1` object. `render_summary(summary)` returns the corresponding text. A read of a missing store creates nothing.
 
 Session reporting covers local Linux evidence only. Provider inference and billing, Windows or external services, GPU quotas, pressure-triggered intervention, checkpoints and automatic agent restarts remain outside its scope.

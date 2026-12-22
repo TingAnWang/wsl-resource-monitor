@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 SOURCE = Path(__file__).absolute().parent
 RUNTIME = (
     "bin/wsl-resource",
@@ -31,6 +31,7 @@ RUNTIME = (
     "delta_resource/__main__.py",
     "delta_resource/_gate.py",
     "delta_resource/_limit_payload.py",
+    "delta_resource/agent_evidence.py",
     "delta_resource/backend.py",
     "delta_resource/capabilities.py",
     "delta_resource/cli.py",
@@ -38,6 +39,7 @@ RUNTIME = (
     "delta_resource/dashboard.py",
     "delta_resource/gpu_stream.py",
     "delta_resource/limit_tests.py",
+    "delta_resource/local_sessions.py",
     "delta_resource/monitor.py",
     "delta_resource/process_monitor.py",
     "delta_resource/records.py",
@@ -47,6 +49,7 @@ RUNTIME = (
     "delta_resource/session_identity.py",
     "delta_resource/session_monitor.py",
     "delta_resource/session_records.py",
+    "delta_resource/session_sources.py",
     "delta_resource/static/app.js",
     "delta_resource/static/index.html",
     "delta_resource/static/style.css",

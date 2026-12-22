@@ -5,10 +5,10 @@ Run from the extracted release directory in WSL, or substitute your installed ex
 | Scope | Commands | What gets measured |
 | --- | --- | --- |
 | Individual processes | `processes status`, `processes monitor` | Per-process CPU, sampled RSS, threads and storage read/write rates where available |
-| Orca sessions | `sessions status`, `sessions monitor` | Inclusive observations of mapped local agent trees |
+| Agent sessions | `sessions status`, `sessions monitor` | Inclusive observations of local agent trees: Orca sessions, sessions named by the agent's own records, and process trees |
 | Controlled jobs | `status`, `monitor` | Host resources and the job cgroups recorded by the launcher |
 
-For [individual processes](PROCESSES.md), repeated samples let you compare CPU and storage I/O rates. A first reading lacks the earlier counters needed for a rate. Read and write rates describe the process counters available in Linux. They cannot establish physical disk utilization. Per-process RSS can count shared pages more than once. An [Orca tree](SESSION_OBSERVATIONS.md) can overlap those processes and a job cgroup. Avoid adding the three views together.
+For [individual processes](PROCESSES.md), repeated samples let you compare CPU and storage I/O rates. A first reading lacks the earlier counters needed for a rate. Read and write rates describe the process counters available in Linux. They cannot establish physical disk utilization. Per-process RSS can count shared pages more than once. A [session's process tree](SESSION_OBSERVATIONS.md), from Orca or found without it, can overlap those processes and a job cgroup. Avoid adding the three views together.
 
 ## Host and controlled-job snapshots
 

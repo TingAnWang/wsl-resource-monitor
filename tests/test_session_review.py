@@ -37,7 +37,7 @@ class SessionReview(SessionFixture):
 
         with patch.object(session_monitor, "probe_sessions", side_effect=sample):
             out, err = self.command("sessions", "monitor", "--interval", "2", "--duration", "8",
-                                    "--record", "--json")
+                                    "--record", "--json", "--session-sources", "orca")
         self.assertEqual(len(frames), 4)
         for frame in frames:
             rows = frame["sessions"]

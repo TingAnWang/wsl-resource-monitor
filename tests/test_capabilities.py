@@ -1,10 +1,11 @@
 """Offline doctor checks. All system, driver, manager and Orca inputs are fixtures."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import io
 import json
 import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 import tempfile
@@ -13,9 +14,59 @@ from unittest import mock
 
 from delta_resource import backend, capabilities, cli, dashboard, monitor, records, session_monitor
 
+# This machine's agent directories, under the account's home whatever HOME says.
+AGENT_DIRECTORIES = tuple(os.path.join(pwd.getpwuid(os.getuid()).pw_dir, name) for name in (".claude", ".codex", ".orca"))
+
+
+@contextmanager
+def agent_directory_guard(*, proc_scans=False):
+    """Refuse any open, stat, lstat, access, readlink, listdir or scandir of this machine's agent
+    directories or anything below them (doctor and the session commands look there by default;
+    tests use fixtures), and fail the test at the end of the block even when the code under test
+    caught the refusal. With proc_scans, a listing of the real /proc is refused too: a census meant
+    to run over a fixture. Paths are compared as text after resolving dir_fd and descriptor
+    arguments, so the guard itself never looks inside those directories."""
+    readlink, originals, refused = os.readlink, {}, []
+
+    def location(path, dir_fd=None):
+        try:
+            if isinstance(path, int):
+                return readlink(f"/proc/self/fd/{path}")
+            path = os.fsdecode(os.fspath(path))
+            if not os.path.isabs(path):
+                base = readlink(f"/proc/self/fd/{dir_fd}") if dir_fd is not None else os.getcwd()
+                path = os.path.join(base, path)
+            return os.path.normpath(path)
+        except (OSError, TypeError):
+            return None
+
+    def wrap(name):
+        original = originals[name] = getattr(os, name)
+
+        def guarded(path=".", *args, **kwargs):
+            target = location(path, kwargs.get("dir_fd"))
+            for item in AGENT_DIRECTORIES:
+                if target is not None and (target == item or target.startswith(item + "/")):
+                    refused.append(f"this machine's {os.path.basename(item)} directory")
+                    raise AssertionError("a test reached " + refused[-1])
+            if proc_scans and name in ("listdir", "scandir") and target == "/proc":
+                refused.append("a listing of this machine's /proc")
+                raise AssertionError("a test reached " + refused[-1])
+            return original(path, *args, **kwargs)
+
+        return guarded
+
+    with ExitStack() as stack:
+        for name in ("open", "stat", "lstat", "access", "readlink", "listdir", "scandir"):
+            stack.enter_context(mock.patch.object(os, name, wrap(name)))
+        yield
+    if refused:
+        raise AssertionError("a test reached " + ", ".join(sorted(set(refused))))
+
 
 class DoctorTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(agent_directory_guard())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state = self.root / "new state"
         self.runtime = self.root / "runtime"
@@ -32,8 +83,11 @@ class DoctorTests(unittest.TestCase):
         self.install = self.root / "space in prefix"
         self.install.mkdir()
         (self.install / "_gate.py").touch()
+        # Agent directories are fixtures too: doctor never looks at this machine's.
+        self.claude, self.codex = self.root / "agents/claude", self.root / "agents/codex"
         self.enterContext(mock.patch.dict(os.environ, WSL_RESOURCE_STATE_DIR="", DELTA_RESOURCE_STATE_DIR=str(self.state),
-                                          ORCA_CLI_COMMAND=str(self.root / "missing-orca")))
+                                          ORCA_CLI_COMMAND=str(self.root / "missing-orca"),
+                                          CLAUDE_CONFIG_DIR=str(self.claude), CODEX_HOME=str(self.codex)))
         self.enterContext(mock.patch.multiple(
             backend, CGROUP=self.root / "cgroup", RUNTIME=self.runtime,
             __file__=str(self.install / "backend.py"),
@@ -92,7 +146,7 @@ class DoctorTests(unittest.TestCase):
         features = data["capabilities"]
         self.assertEqual(features["dashboard"]["status"], "ready")
         for key in ("orca", "nvidia"):
-            self.assertEqual(features[key]["status"], "unavailable")
+            self.assertEqual(features[key]["status"], "unavailable")  # Orca: shown as "not installed"
             self.assertTrue(features[key]["next_steps"])
         self.show.assert_called_once_with()
         self.probe.assert_called_once_with()
@@ -262,6 +316,116 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(self.command(0)["capabilities"]["orca"]["status"], "unavailable")
         with mock.patch.object(session_monitor, "_executable", side_effect=RuntimeError("private preview")):
             self.assertNotIn("private preview", self.command(0, human=True))
+
+    def test_session_discovery_is_reported_and_never_changes_the_exit_code(self):
+        # Without /proc/self/ns/pid the census cannot place agents: unavailable, still exit 0.
+        sessions = self.command(0)["capabilities"]["sessions"]
+        self.assertEqual((sessions["status"], sessions["orca"], sessions["census"]["status"]),
+                         ("unavailable", "not_installed", "unavailable"))
+        self.assertEqual(sessions["default_sources"], ["orca", "claude", "process-tree"])
+        self.assertIn("/proc/self/ns/pid", sessions["next_steps"][0])
+        # A working census, no agent directory and no Orca: ready, two neutral absences.
+        proc = monitor._PROC
+        for name in ("self/stat", "sys/kernel/random/boot_id"):
+            (proc / name).parent.mkdir(parents=True, exist_ok=True)
+            (proc / name).write_text("fixture\n")
+        (proc / "self/ns").mkdir()
+        (proc / "self/ns/pid").symlink_to("pid:[4026531836]")
+        (proc / "self/fd").mkdir()
+        with mock.patch("delta_resource.agent_evidence.machine_id", return_value="0" * 32):
+            data = self.command(0)
+            text = self.command(0, human=True)
+        sessions = data["capabilities"]["sessions"]
+        self.assertEqual(sessions["status"], "ready")
+        self.assertEqual({key: sessions["claude"][key] for key in ("enabled_by_default", "origin", "state", "found")},
+                         {"enabled_by_default": True, "origin": "environment", "state": "missing", "found": False})
+        self.assertEqual((sessions["codex"]["enabled_by_default"], sessions["codex"]["state"]), (False, "missing"))
+        self.assertIn("Orca (optional) not installed", text)
+        self.assertIn("Sessions ready   default sources orca, claude, process-tree   Orca not installed   "
+                      "Claude sessions not found (from its variable)   "
+                      "Codex sessions not found (from its variable), source off by default   process census ready",
+                      text)
+        self.assertNotIn("Warning", text)
+        # Found and safe; then unsafe: partial with a next step, the exit code unchanged.
+        (self.claude / "sessions").mkdir(parents=True, mode=0o700)
+        self.claude.chmod(0o700)
+        with mock.patch("delta_resource.agent_evidence.machine_id", return_value="0" * 32):
+            claude = self.command(0)["capabilities"]["sessions"]["claude"]
+            self.assertEqual((claude["state"], claude["found"], claude["safe"], claude["readable"]),
+                             ("ok", True, True, True))
+            (self.claude / "sessions").chmod(0o777)
+            sessions = self.command(0)["capabilities"]["sessions"]
+            text = self.command(0, human=True)
+        self.assertEqual((sessions["status"], sessions["claude"]["state"]), ("partial", "unsafe"))
+        self.assertIn("Claude sessions found, unsafe", text)
+        self.assertIn("Claude session records are not used", text)
+        self.assertNotIn(str(self.root), json.dumps(sessions) + text)
+        # Nothing inside an agent directory is listed or read.
+        (self.claude / "sessions" / "123.json").write_text("{}")
+        with mock.patch.object(os, "scandir", side_effect=AssertionError("listed")), \
+                mock.patch.object(os, "listdir", side_effect=AssertionError("listed")):
+            self.command(0)
+
+    def test_codex_line_says_what_was_checked(self):
+        # Doctor only runs stat on <codex home>/sessions and opens this process's own descriptor
+        # table (the adapter reads the link targets of a Codex process's descriptors). It never
+        # searches the Codex directory, so the line must not say it did.
+        proc = monitor._PROC
+        (proc / "self/ns").mkdir(parents=True)
+        (proc / "self/ns/pid").symlink_to("pid:[4026531836]")
+        (self.codex / "sessions").mkdir(parents=True, mode=0o700)
+        self.codex.chmod(0o700)
+        lines = []
+        for readable in (False, True):
+            if readable:
+                (proc / "self/fd").mkdir()
+            codex = self.command(0)["capabilities"]["sessions"]["codex"]
+            self.assertEqual((codex["found"], codex["safe"], codex["readable"]), (True, True, readable))
+            line, = [line for line in self.command(0, human=True).splitlines() if line.startswith("Sessions")]
+            lines.append(line.partition("Codex sessions ")[2])
+        self.assertEqual(lines, [
+            "found, safe, own descriptor table not readable (from its variable), source off by default   "
+            "process census unavailable",
+            "found, safe, own descriptor table readable (from its variable), source off by default   "
+            "process census unavailable"])
+        self.assertNotIn("searchable", " ".join(lines))
+
+    def test_census_needs_the_pid_namespace_and_claude_needs_machine_and_namespace(self):
+        # Found by mutation testing (review): neither rule was checked on its own.
+        proc = monitor._PROC
+        for name in ("self/stat", "sys/kernel/random/boot_id"):
+            (proc / name).parent.mkdir(parents=True, exist_ok=True)
+            (proc / name).write_text("fixture\n")
+        (proc / "self/fd").mkdir()
+        (self.claude / "sessions").mkdir(parents=True, mode=0o700)
+        self.claude.chmod(0o700)
+        with mock.patch("delta_resource.agent_evidence.machine_id", return_value="0" * 32):
+            data = self.command(0)
+        sessions = data["capabilities"]["sessions"]
+        # Process discovery is ready, but without /proc/self/ns/pid the census cannot place agents.
+        self.assertEqual((data["capabilities"]["processes"]["status"], sessions["census"]["status"],
+                          sessions["status"]), ("ready", "unavailable", "unavailable"))
+        (proc / "self/ns").mkdir()
+        (proc / "self/ns/pid").symlink_to("pid:[4026531836]")
+        with mock.patch("delta_resource.agent_evidence.machine_id", return_value=None):
+            sessions = self.command(0)["capabilities"]["sessions"]
+        self.assertEqual((sessions["census"]["status"], sessions["claude"]["state"], sessions["status"]),
+                         ("ready", "ok", "partial"))
+        self.assertIn("/etc/machine-id", sessions["next_steps"][0])
+
+    def test_directory_that_could_not_be_checked_is_not_called_found(self):
+        # When an adapter cannot even resolve its directory (HOME without a password entry, a
+        # relative variable with a removed working directory), nothing was found or checked.
+        from delta_resource import agent_evidence
+        with mock.patch.object(agent_evidence.ClaudeRecords, "describe", side_effect=OSError), \
+                mock.patch.object(agent_evidence.CodexDescriptors, "describe", side_effect=RuntimeError):
+            sessions = self.command(0)["capabilities"]["sessions"]
+            text = self.command(0, human=True)
+        self.assertEqual([(sessions[name]["state"], sessions[name]["found"]) for name in ("claude", "codex")],
+                         [("unreadable", None), ("unreadable", None)])
+        line, = [line for line in text.splitlines() if line.startswith("Sessions")]
+        self.assertIn("Claude sessions could not be checked   Codex sessions could not be checked, "
+                      "source off by default", line)
 
     def test_device_data_distinguishes_missing_partial_and_zero(self):
         self.which.return_value = "/usr/lib/wsl/lib/nvidia-smi"

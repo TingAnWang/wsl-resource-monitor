@@ -260,6 +260,13 @@ dd span { color: var(--muted); font-size: 13px; font-weight: 450; }
 #sessionSampling { margin: -4px var(--pad) 12px; }
 #gpuSampling { margin: 8px 0 0; }
 :is(#sessionSampling, #gpuSampling)[data-warning=true] { color: var(--amber); }
+/* Session sources: states in muted text, expected gaps as quiet notes, failures in the warning colours. */
+#sessionSources { margin: -6px var(--pad) 12px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+#sessionSources p + p { margin-top: 6px; }
+#sessionSources .quiet, #sessionSources p.failing { border-radius: 7px; padding: 7px 9px; }
+#sessionSources .quiet { background: var(--wash); }
+#sessionSources .failing { color: var(--amber); }
+#sessionSources p.failing { color: #785119; background: #fff6e3; }
 #processScope .totals { display: block; }
 #processes { flex-grow: 1.45; }
 #processTools { padding: 0 var(--pad) 7px; font-size: 12px; color: var(--muted); }
@@ -282,6 +289,8 @@ dd span { color: var(--muted); font-size: 13px; font-weight: 450; }
 .agentFilter { color: var(--ink); cursor: pointer; gap: 6px; font-weight: 550; }
 #agentsOnly { width: 16px; height: 16px; accent-color: var(--teal); }
 #processNotice { color: #785119; background: #fff6e3; border-radius: 7px; padding: 7px 9px; margin-top: 7px; overflow-wrap: anywhere; }
+/* Expected gaps (contract rule 13): counts and neutral notes, never the warning colour. */
+#processNotes { background: var(--wash); border-radius: 7px; padding: 7px 9px; margin-top: 7px; overflow-wrap: anywhere; }
 #processPages { padding: 10px var(--pad) 0; color: var(--muted); flex-wrap: wrap; font-size: 12px; gap: 5px; }
 #processResults { margin-right: auto; }
 #processPages button { padding: 6px 8px; border: 1px solid var(--line); color: var(--teal); }
@@ -301,6 +310,9 @@ td button svg { color: var(--muted); }
 td button span { min-width: 0; }
 td strong { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-size: 14px; font-weight: 620; }
 td small { display: block; color: var(--muted); font-weight: 450; font-size: 11px; line-height: 1.4; }
+/* A session label is text of any direction; a long one is cut, and shown whole on keyboard focus. */
+td strong { unicode-bidi: isolate; }
+td button:focus-visible strong { white-space: normal; overflow-wrap: anywhere; }
 .processTable :is(th, td):first-child { width: 40%; }
 .processTable :is(th, td):last-child { width: 32%; }
 .processTable td { vertical-align: top; }
@@ -366,6 +378,8 @@ input[type=range] { width: 100%; min-height: 23px; accent-color: var(--teal); }
 #metrics { padding-top: 14px; border-top: 1px solid var(--line); }
 #metrics:has(> :last-child:nth-child(3)) { grid-template-columns: repeat(3, 1fr); }
 #coverage:not(:empty) { margin: 13px 0 0; font-size: 12px; }
+#explain:not(:empty) { margin-top: 13px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; unicode-bidi: isolate; }
+#explain p + p { margin-top: 5px; }
 summary { cursor: pointer; font-size: 13px; font-weight: 600; }
 summary:hover { color: var(--teal); }
 summary::marker { color: #7c91a6; font-size: 11px; }

@@ -361,6 +361,24 @@ class MetadataTests(Fixture):
             self.unknown("pane_unmatched")
             scan.assert_not_called()
 
+    def test_fresh_metadata_with_a_roots_ledger_changes_only_the_ledger(self):
+        # sessions monitor with local sources passes a ledger: Orca's census then also runs
+        # without an eligible row, and the snapshot is that of the same observation without it.
+        def probe(**options):
+            with patch.object(monitor, "_boot_ticks", return_value=5000):
+                result = monitor.probe_sessions(None, proc_root=self.proc, orca_cli=sys.executable, **options)
+            result.pop("timestamp_utc")
+            return result
+
+        roots = monitor.Roots()
+        self.assertEqual(probe(roots=roots), probe())
+        self.assertEqual((roots.became, roots.ticks, roots.waiting), ({(50, 30, "term_main", "codex"): 30}, 5000, {}))
+        self.agents[0]["state"] = "sleeping"
+        with patch.object(monitor, "_census", wraps=monitor._census) as scan:
+            self.assertEqual(probe(roots=roots), probe())
+        scan.assert_called_once()
+        self.assertEqual(roots.became, {(50, 30, "term_main", "codex"): 30})
+
     def test_handle_in_streamed_environment_and_oversize(self):
         path = self.proc / "50/environ"
         path.write_bytes(b"FILLER=" + b"x" * 4080 + b"\0" + path.read_bytes())

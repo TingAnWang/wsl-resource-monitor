@@ -2,11 +2,114 @@
 
 Find out which Linux processes are using CPU, memory and storage I/O in WSL 2. Open a local dashboard or compare samples in a terminal. You can also run new commands with verified resource limits and inspect their recorded outcomes.
 
-**Version 0.8.0** makes the dashboard much cheaper to run and keeps controlled jobs working when many start or stop at once. It is still pure Python using only the standard library, and it ships no compiled parts. [What is new in 0.8.0](#what-is-new-in-080) lists the measured gains and every change a user or script can notice, including changed exit codes.
+**Version 0.9.0** shows your agent sessions without Orca. The dashboard's **Sessions** list, the `sessions` commands and the session records now work on a machine without Orca, and on a machine with Orca they also show agents started outside it. Controlled jobs are unchanged from 0.8.0. It is still pure Python using only the standard library, and it ships no compiled parts. [What is new in 0.9.0](#what-is-new-in-090) lists what you get and every change a user or script can notice, including statuses that no longer read `partial`. If you upgrade from 0.7.1 or earlier, also read [what was new in 0.8.0](#what-was-new-in-080): it lists changed exit codes.
 
-For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.7.1](docs/INSTALL_WSL.md#upgrade-from-071), [0.7.0](docs/INSTALL_WSL.md#upgrade-from-070), [0.6.0](docs/INSTALL_WSL.md#upgrade-from-060), [0.5.0](docs/INSTALL_WSL.md#upgrade-from-050), [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), finish or stop your controlled jobs, [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.8.0. Keep your record directory settings.
+For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.8.0](docs/INSTALL_WSL.md#upgrade-from-080), [0.7.1](docs/INSTALL_WSL.md#upgrade-from-071), [0.7.0](docs/INSTALL_WSL.md#upgrade-from-070), [0.6.0](docs/INSTALL_WSL.md#upgrade-from-060), [0.5.0](docs/INSTALL_WSL.md#upgrade-from-050), [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), finish or stop your controlled jobs, [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.9.0. Keep your record directory settings.
 
-## What is new in 0.8.0
+## What is new in 0.9.0
+
+### Sessions without Orca
+
+The dashboard's session list, now called **Sessions**, works on a machine without Orca. So do `sessions status`, `sessions monitor`, `sessions report` and session recording. On a machine with Orca, they also show agents that were started outside it.
+
+Each row is one agent process and the processes below it. The row shows their CPU, memory, threads and number of processes, taken from the process scan that the monitor already runs. The monitor recognises Claude Code, Codex, Gemini CLI, opencode and, new in 0.9.0, the Antigravity CLI (`agy`). It also recognises processes that match your own [agent rules](docs/PROCESSES.md#label-agent-candidates). An agent started by another agent counts in the outer agent's row.
+
+A row's session ID comes from the first of these that applies:
+
+- **Orca.** An agent that Orca has verified, or is still confirming, keeps its Orca row, as in 0.8.0. It gets no second row.
+- **Claude Code's own session record.** The monitor accepts the session ID only when the record names the same process ID, the same process start time and the same PID namespace as the running process, and was written on this machine. The row then reads **Agent record · verified**.
+- **The process tree alone.** Other agents get a row without a session ID, which reads **Process tree only**. It still measures the agent and everything it started.
+
+Codex session IDs, taken from the conversation file that a Codex process keeps open, are built but off by default. They have not yet been checked against a running Codex. To switch them on, use `--session-sources orca,claude,codex,process-tree`.
+
+Each row found without Orca names its source, its terminal (`pts/N`) and its root process ID. The dashboard also shows how long the agent has been running.
+
+Names are opt-in. `--session-labels directory` adds the last part of the agent's working directory, `--session-labels name` adds Claude Code's own name for the session, and `--session-labels directory,name` adds both. They are off by default. When they are on, they appear in dashboard frames and in session recordings. Such a recording goes to a separate file whose first line says that it contains labels.
+
+`dashboard`, `sessions status` and `sessions monitor` take four new options: `--session-sources`, `--session-labels`, `--claude-config-dir` and `--codex-home`. `doctor` has a new Sessions line. See [agent sessions without Orca](docs/DASHBOARD.md#agent-sessions-without-orca) for the dashboard and [observe agents without Orca](docs/SESSIONS.md#observe-agents-without-orca) for the commands.
+
+**What the monitor reads.** For a running Claude Code process it reads one file, `<Claude configuration directory>/sessions/<PID>.json`, opened by that name. It never lists that directory, and it never opens a transcript, a prompt, a credential or a database. With the Codex source on, it looks only at which files a Codex process holds open and opens none of them. With `--session-labels directory`, it reads the working-directory link of each agent process. [What the local sources read](docs/SESSION_OBSERVATIONS.md#what-the-local-sources-read) lists every read. A session record is the agent's own statement. The checks guard against accidents, such as a reused process ID or a record left behind by a crashed process. They do not guard against a program of your own user that wants to mislead.
+
+**Limits.**
+
+- The monitor sees only processes in its own WSL distribution and PID namespace: no containers and no Windows programs.
+- One process is one row. Subagents that run inside one agent process are not shown separately.
+- Whether an agent is busy or idle is not shown.
+- Rows found without Orca have no storage I/O rate.
+- When Orca lists an agent but cannot verify it, for example in a row that reads unavailable, the same agent can also appear in a row found without Orca.
+
+### Cost
+
+All figures come from one 16-CPU WSL 2 laptop. They describe that machine and are not guarantees.
+
+Each scenario ran a dashboard from the 0.8.0 and the 0.9.0 source with default settings (two-second interval, the default session sources, Orca and GPU available) and one client polling every two seconds. Each run measured 120 seconds after a 12-second warm-up. Each scenario ran three times for each version, alternating which version went first. CPU is the dashboard server plus its child processes, in milliseconds of CPU per second of wall time: 10 ms/s is 1% of one logical CPU. Ranges span the three runs.
+
+| Scenario | 0.8.0 CPU, ms/s | 0.9.0 CPU, ms/s | Mean, 0.8.0 → 0.9.0 | 0.9.0 sampling cycle, median |
+| --- | ---: | ---: | ---: | ---: |
+| Idle, about 45 own processes | 9.5–10.7 | 10.1–10.8 | 10.1 → 10.6 | 3.6–4.1 ms |
+| 1,000 extra idle processes | 23.2–26.0 | 23.8–25.9 | 24.4 → 24.9 | 27.5–30.5 ms |
+| 3,500 extra idle processes | 48.1–50.8 | 51.2–53.1 | 49.3 → 52.4 | 71.5–78.0 ms |
+| 16 CPU-bound processes on 16 CPUs | 13.7–16.3 | 15.2–15.8 | 14.9 → 15.5 | 8.8–14.0 ms |
+| 1,000 extra processes and 16 CPU-bound ones | 33.7–43.6 | 33.2–47.7 | 39.3 → 40.8 | 72.3–107.9 ms |
+
+Only with 3,500 extra processes is the difference larger than the spread between runs of one version: 0.9.0 used about 3 ms/s more, or 6%, all of it in the server. To find agents and build their process trees, 0.9.0 looks at every sampled process at every sample. In the other four scenarios the means differ by 0.4 to 1.5 ms/s (2 to 4%), which is less than the runs of one version differ from each other.
+
+Child processes cost the same in both versions (6.2–7.5 ms/s without CPU-bound load): 0.9.0 starts no new program and makes no extra Orca query. The server's resident memory was 25.7–25.9 MiB idle for 0.8.0 and 26.4–26.7 MiB for 0.9.0, with one 0.9.0 run at 29.9 MiB. With 3,500 extra processes it was 38.7–38.9 MiB for 0.8.0 and 40.3 MiB for 0.9.0.
+
+Every run with extra load delivered 60 distinct samples in 60 polls. In the idle runs of both versions the test client, which polls at a fixed rate, happened to ask at the moment a sample was published and received 57 to 60. The two versions' statuses differed only as described under [Statuses](#changes-you-or-your-scripts-can-notice) below.
+
+The page costs about what the 0.8.0 page cost. With the largest frame (64 session rows and 512 process rows) and the session list open, its main-thread time per poll in headless Chromium was 20.5 ms on a development build, against 21.8 ms for the 0.8.0 page. It has no new timer and makes no new request.
+
+The cost of the `sessions` commands with the new sources is in the [session guide](docs/SESSIONS.md#observe-agents-without-orca).
+
+### Changes you or your scripts can notice
+
+**Statuses.**
+
+- The dashboard no longer reports `partial` for gaps that are not failures. In 0.8.0 each of these made `process_discovery.status` and `sampling.status` read `partial` and the page header read **Live · Partial**: readings that the kernel does not let your user read (for example the storage counters of a process that your user may not trace), a process that exited during the scan, the process table stopping at its 512-row limit while the totals cover every sampled process, and a rate that is not available yet because a PID now belongs to a new process or a counter has just become readable. In 0.9.0 the status stays `ok`. The gaps are reported in `process_discovery.expected_gaps` (`readings_withheld`, `exited_during_scan`, `not_returned`, `rate_pending`) and described in `process_discovery.notes`. A script that waited for `partial` in these cases must read these fields instead.
+- Real failures still read `partial`: for example a capped PID listing, a process file that should have been readable, or missing counters. A late sampler still reads `error`. The coverage that `processes status` and `processes monitor` report is unchanged.
+- Orca rows whose reasons are all expected ones no longer add the warning "Session observations are incomplete." or make the frame `partial`. The [table of expected gaps and failures](docs/DASHBOARD_API.md#expected-gaps-and-failures) lists every case.
+- Orca not installed is a normal state. `session_discovery.sources.orca.state` reads `absent`, and `session_discovery.notes` says "Orca is not installed." With `--discovery orca` and no Orca installed, 0.8.0 showed a warning and `partial`. 0.9.0 shows `session_discovery.status` and `session_sampling.status` as `unavailable` with that note, and the frame stays `ok`. An Orca CLI named with `--orca-cli` that is missing is still a failure.
+
+**Dashboard frames.** The schema stays `delta-resource/dashboard-v1`. Fields are added, none is removed.
+
+- Every session row gains `source` (`orca`, `agent_file` or `process_tree`), `evidence` and `root_pid`. Rows found without Orca also carry `terminal`, `age_seconds`, `nested_agents`, `missing` and always an `instance_key`. When they apply, they carry `sessions_count` and `labels`.
+- New row IDs: `claude:<session ID>`, `codex:<thread ID>` and `tree:<agent>:<digest>`. Orca rows keep theirs. A row's `agent` can be `agy`, or `unknown` for an agent matched by your own rules.
+- A new top-level object, `session_discovery`, gives each source's state and row count, the counts of agent processes by outcome, notes, failure sentences, `settle_seconds`, `hold_seconds` and `failure_codes`.
+- `process_discovery` gains `notes` and `expected_gaps`.
+- With a source other than Orca on, as by default, `session_sampling` describes the whole session list: its `sequence` advances at every tick and `interval_seconds` is the base interval. Its `metadata_*` fields still describe Orca. With Orca as the only source, `session_sampling` is as in 0.8.0.
+- A new agent gets its row once it has run for 3 seconds. An agent that Orca may still report is held back for up to 30 seconds, so that it does not appear first as one row and then as another.
+- After the link, the dashboard prints a second line that names the session sources and labels in effect, for example `Session sources: orca, claude, process-tree; labels: none`.
+
+**Session commands.**
+
+- With the default sources, `sessions status` observes the processes twice, one second apart, so that its rows show CPU rates. It can take up to about a second longer than in 0.8.0.
+- With the default sources, `sessions monitor` also runs the monitor's process scan at every observation. The [session guide](docs/SESSIONS.md#observe-agents-without-orca) gives its cost.
+- With a source other than Orca on, the text table has a new layout with a `SOURCE` column, and `--json` snapshots gain `local_sessions` and `session_discovery`. Without Orca installed, the commands print `Orca is not installed.` and no warning.
+- With a source other than Orca on, these commands keep up to two descriptors open per process while they run and can raise their soft open-file limit, as the dashboard and `processes monitor` have done since 0.8.0.
+- With `--session-sources orca`, `sessions status` and `sessions monitor` behave, print and record exactly as in 0.8.0, at the same cost.
+
+**Session records.**
+
+- The schema version stays 1 and the file stays the same. Observations gain `local_sessions` and `session_discovery`.
+- 0.8.0 reads a log written by 0.9.0: it shows the Orca sessions and ignores the rest. 0.9.0 reads a log written by 0.8.0.
+- A recording made with `--session-labels` goes to `.session-observations/labelled-observations.jsonl`, whose first line says that it contains labels. 0.8.0 does not read that file.
+- `sessions report` accepts the new keys (`claude:…`, `codex:…`, `tree:…`) and states each session's source. A report that contains labels starts with a sentence that says so.
+
+**Exit codes.** Unchanged. There are new causes: 125 when session options contradict each other (for example `--session-labels name` without the `claude` source, or a source that the dashboard's `--discovery` mode excludes), and 2 for an unknown source or label name.
+
+**Process list.**
+
+- `agy` is a built-in agent name, in the dashboard and in `processes`. If your own rules already match `agy` and keep the built-in names, such a process now matches two rules and reads `ambiguous`. The rule ID `builtin.agy` is reserved, so a rules file that uses it is refused.
+- A process that marks itself non-dumpable, which hides some of its files even from your own user, now gets its PID namespace from its `status` file when it is in the monitor's own namespace. Its row loses the reason `namespace_unavailable`, and its `process_key` differs from the one 0.8.0 gave it.
+
+**Page.** The session list is called **Sessions** (0.8.0: **Orca**). Its status line reads **Sessions** when a source other than Orca is on. Each row's second line names its source. Notes that are not failures are grey; only failures are amber. The 0.8.0 page can read 0.9.0 frames: it shows the whole list under its **Orca** label and shows no labels.
+
+**doctor.** A new Sessions line, and `capabilities.sessions` in `doctor --json`. It never changes the exit code. Without an Orca CLI, the Orca line reads `not installed` instead of `unavailable`. To fill the Sessions line, `doctor` opens the Claude Code configuration directory and its `sessions` directory and runs `stat` on the Codex `sessions` directory. It lists neither and reads no session record.
+
+**Installing and upgrading.** The installer works as in 0.8.0. Like every older version, a 0.8.0 installation must be removed with its own uninstaller first, and that uninstaller refuses while controlled jobs are running. See [upgrade from 0.8.0](docs/INSTALL_WSL.md#upgrade-from-080).
+
+## What was new in 0.8.0
 
 ### Measured gains
 
@@ -79,16 +182,16 @@ Most of the saving is in child processes: 71.2–111.7 ms/s for 0.7.1 and 6.7–
 Use Python 3.12 or newer in your WSL distribution. Copy the archive and checksum to a fresh directory on the Linux filesystem. Run the following commands there as your normal user, stopping if a check fails.
 
 ```sh
-sha256sum -c wsl-resource-0.8.0.tar.gz.sha256
-tar -xzf wsl-resource-0.8.0.tar.gz
-cd wsl-resource-0.8.0
+sha256sum -c wsl-resource-0.9.0.tar.gz.sha256
+tar -xzf wsl-resource-0.9.0.tar.gz
+cd wsl-resource-0.9.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 "$HOME/.local/bin/wsl-resource" doctor
 ```
 
-Check that the installed command prints `0.8.0`. The checksums detect changed files. Obtain the release from a trusted source. The installer needs no sudo, pip, network connection, Node or shell profile changes. The launcher uses the Python interpreter that ran the installer. Keep that interpreter and the extracted release for later use. For an alternate location, use `python3 install.py --prefix "$HOME/WSL Tools"` and the executable path printed by the installer.
+Check that the installed command prints `0.9.0`. The checksums detect changed files. Obtain the release from a trusted source. The installer needs no sudo, pip, network connection, Node or shell profile changes. The launcher uses the Python interpreter that ran the installer. Keep that interpreter and the extracted release for later use. For an alternate location, use `python3 install.py --prefix "$HOME/WSL Tools"` and the executable path printed by the installer.
 
 The tested baseline is Ubuntu 24.04 on WSL 2 with Python 3.12 and systemd 255. `doctor` reports each feature separately. Its exit code reflects controlled-job readiness. A blocked control preflight can still leave process and host monitoring available. See [WSL setup](docs/INSTALL_WSL.md) for filesystem and systemd requirements.
 
@@ -105,9 +208,9 @@ Compare [Overall WSL usage](docs/DASHBOARD.md#overall-wsl-usage) with a selected
 
 The default process view covers your Linux user. In the dashboard, filter by name or PID and sort by CPU, RSS or read/write rate. For a shorter terminal view, try `processes monitor --sort memory --limit 10` or add `--agents-only` for recognized candidates. Rate columns need two samples of the same process. Missing measurements appear as gaps. Check the coverage indicator before concluding that a process is absent. `--scope all-readable` explicitly broadens the CLI view to other readable processes. Use `--process-scope all-readable` on the dashboard.
 
-The dashboard's default `auto` mode includes available Orca IDE observations. Choose `dashboard --discovery process` for a process view that never invokes Orca, or `dashboard --discovery orca` for Orca session trees without the generic process list. Jobs, host monitoring and optional shared NVIDIA readings are separate from discovery mode.
+The dashboard's default `auto` mode shows individual processes and the **Sessions** list: agents found through their own session records and process trees and, when the Orca IDE is installed, Orca's sessions. Without Orca the dashboard notes that Orca is not installed and stays healthy. Choose `dashboard --discovery process` for a view that never invokes Orca; its Sessions list still shows the agents found without Orca. Choose `dashboard --discovery orca` for Orca session trees only, without the generic process list and without the sessions found without Orca. `--session-sources` chooses the session sources directly. Jobs, host monitoring and optional shared NVIDIA readings are separate from discovery mode.
 
-The defaults are `dashboard --interval 2 --session-interval 6`. The Orca target uses the larger of these two intervals. Between healthy Orca checks, newer frames can reuse the last reading without adding another session chart point. Check the [source age and retry countdown](docs/DASHBOARD.md#when-gpu-or-orca-readings-fail) before comparing readings. Repeated GPU or Orca failures delay only that source's next attempt. The missing observations leave gaps. The dashboard never fills them with zeros or reconstructs them later.
+The defaults are `dashboard --interval 2 --session-interval 6`. Sessions found without Orca are refreshed at every base interval. The Orca target uses the larger of these two intervals. Between healthy Orca checks, newer frames can reuse the last reading without adding another session chart point. Check the [source age and retry countdown](docs/DASHBOARD.md#when-gpu-or-orca-readings-fail) before comparing readings. Repeated GPU or Orca failures delay only that source's next attempt. The missing observations leave gaps. The dashboard never fills them with zeros or reconstructs them later.
 
 Candidate agent labels are hints from exact-name matching. They cannot establish a provider identity or grant control. From the extracted release, try the [example rules](examples/agents.toml).
 
@@ -116,6 +219,15 @@ Candidate agent labels are hints from exact-name matching. They cannot establish
 ```
 
 Rules using `argv_basename` opt into bounded command-line reads for your own processes. The output omits argument contents. See [process discovery](docs/PROCESSES.md) for rule syntax, privacy and sampling limits, and the [dashboard guide](docs/DASHBOARD.md) for charts and simulations.
+
+## See your agent sessions
+
+```sh
+"$HOME/.local/bin/wsl-resource" sessions status
+"$HOME/.local/bin/wsl-resource" sessions monitor --interval 2 --duration 10
+```
+
+Each row is one agent process, such as Claude Code or Codex, and every process it started. The row names its source: Orca, the agent's own session record, or the process tree alone. Orca is optional: without it the commands print `Orca is not installed.` and list the agents they find. A new agent gets its row once it has run for 3 seconds. `sessions status` observes twice, one second apart, so that its rows show CPU rates. Add `--record` to `sessions monitor` to save the observations for `sessions report`. See [sessions](docs/SESSIONS.md#observe-agents-without-orca) and [what the monitor reads](docs/SESSION_OBSERVATIONS.md#what-the-local-sources-read).
 
 ## Check resource limits in Simulation
 
@@ -134,12 +246,12 @@ Controlled jobs need a working systemd user manager and delegated cgroup-v2 CPU,
 "$HOME/.local/bin/wsl-resource" sessions report declared:example-session
 ```
 
-Use `run --help` for CPU, memory, swap, task and wall-time settings. Only a verified owned job can be stopped with `stop JOB_ID`. Existing Linux processes and mapped Orca agents remain observation-only. Their rows can overlap job and session measurements. Avoid summing these scopes. Shared GPU readings cannot identify per-agent usage or enforce GPU quotas. See [sessions](docs/SESSIONS.md) and [measurement details](docs/MONITOR.md).
+Use `run --help` for CPU, memory, swap, task and wall-time settings. Only a verified owned job can be stopped with `stop JOB_ID`. Existing Linux processes and observed agent sessions remain observation-only. Their rows can overlap job and session measurements. Avoid summing these scopes. Shared GPU readings cannot identify per-agent usage or enforce GPU quotas. See [sessions](docs/SESSIONS.md) and [measurement details](docs/MONITOR.md).
 
 ## History and removal
 
 The browser keeps up to 180 live samples in memory. The separate [completed-job cache](docs/RECORDS.md#completed-job-history-in-the-dashboard) belongs to the dashboard server. Closing the server clears its summaries and leaves saved jobs intact. Process discovery does not record history automatically. Dashboard test results last only for that server's lifetime. Test jobs use temporary private storage. See the [runbook](docs/RUNBOOK.md#real-limit-tests-for-humans-and-ai-operators) if cleanup is unverified.
 
-Jobs started with `wsl-resource run` save records, and `sessions monitor --record` explicitly saves Orca observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. A sole legacy `delta-resource` store is reused in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
+Jobs started with `wsl-resource run` save records, and `sessions monitor --record` explicitly saves session observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. A sole legacy `delta-resource` store is reused in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
 
-After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.8.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files. It also deletes the dashboard's Orca CLI compile cache.
+After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.9.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files. It also deletes the dashboard's Orca CLI compile cache.

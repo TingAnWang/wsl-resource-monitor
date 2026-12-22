@@ -39,6 +39,41 @@ def _orca_path(value):
     return value
 
 
+def _session_sources(value):
+    from . import session_sources
+    try:
+        return session_sources.parse_sources(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error).partition(" takes ")[2]) from None
+
+
+def _session_labels(value):
+    from . import session_sources
+    try:
+        return session_sources.parse_labels(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error).partition(" takes ")[2] + ", or none") from None
+
+
+def _directory_option(value):
+    if not value or not value.isprintable():
+        raise argparse.ArgumentTypeError("provide a directory path")
+    return value
+
+
+def _session_source_options(command):
+    """The dashboard's session source settings, with the same parsing and defaults."""
+    command.add_argument("--session-sources", type=_session_sources, metavar="LIST",
+                         help="session sources, comma-separated from orca, claude, codex, process-tree; "
+                              "default orca,claude,process-tree")
+    command.add_argument("--session-labels", type=_session_labels, default=(), metavar="LIST",
+                         help="opt-in row labels, comma-separated from directory, name; default none")
+    command.add_argument("--claude-config-dir", type=_directory_option, metavar="PATH",
+                         help="Claude Code configuration directory, default $CLAUDE_CONFIG_DIR or ~/.claude")
+    command.add_argument("--codex-home", type=_directory_option, metavar="PATH",
+                         help="Codex home directory, default $CODEX_HOME or ~/.codex")
+
+
 def _timing_options(command):
     command.add_argument("--duration", type=seconds, help="seconds, default until interrupted")
     command.add_argument("--interval", type=seconds, default=2.0, help="seconds between snapshots")
@@ -55,9 +90,11 @@ def _session_commands(commands):
         command.add_argument("--json", action="store_true", help="one JSON object per result")
         if name == "report":
             command.add_argument("session_key", nargs="?", metavar="SESSION_KEY",
-                                 help="exact key such as declared:review or orca:ID")
+                                 help="exact key such as declared:review, orca:ID, claude:ID, codex:ID "
+                                      "or tree:AGENT:DIGEST")
         else:
             command.add_argument("--orca-cli", metavar="PATH", help="path to the Orca IDE CLI")
+            _session_source_options(command)
         if name == "monitor":
             _timing_options(command)
             command.add_argument("--record", action="store_true",
@@ -136,6 +173,16 @@ def parser():
     dashboard.add_argument("--process-scope", choices=("user", "all-readable"), default="user",
                            help="scope of generic process observations, default current user")
     dashboard.add_argument("--agent-rules", metavar="PATH", help="exact-match agent rules in TOML")
+    dashboard.add_argument("--session-sources", type=_session_sources, metavar="LIST",
+                           help="session sources, comma-separated from orca, claude, codex, process-tree; "
+                                "default orca,claude,process-tree (the local ones need auto or process "
+                                "discovery, orca needs auto or orca discovery)")
+    dashboard.add_argument("--session-labels", type=_session_labels, default=(), metavar="LIST",
+                           help="opt-in row labels, comma-separated from directory, name; default none")
+    dashboard.add_argument("--claude-config-dir", type=_directory_option, metavar="PATH",
+                           help="Claude Code configuration directory, default $CLAUDE_CONFIG_DIR or ~/.claude")
+    dashboard.add_argument("--codex-home", type=_directory_option, metavar="PATH",
+                           help="Codex home directory, default $CODEX_HOME or ~/.codex")
     commands.add_parser("stop", help="stop a verified owned service").add_argument("job_id")
     commands.add_parser("report", help="read the completed Markdown report").add_argument("job_id")
     return root
@@ -310,25 +357,45 @@ def sessions(args, state_dir):
         print(json.dumps(summary, allow_nan=False) if args.json else session_records.render_summary(summary))
         return
 
-    from . import session_monitor
-    previous = None
-    for _ in _ticks(args):
-        current = session_monitor.probe_sessions(previous, orca_cli=args.orca_cli)
-        if args.session_action == "monitor" and args.record:
-            from . import session_records
-            try:
-                path = session_records.append_observation(state_dir, current)
-            except (OSError, ValueError) as error:
-                raise ControlError(f"could not record session observation: {error}") from error
-            if previous is None:
-                print(f"wsl-resource recording observations in {path}", file=sys.stderr)
-        if args.json:
-            print(json.dumps(current, allow_nan=False), flush=True)
-        else:
-            if args.session_action == "monitor" and sys.stdout.isatty():
-                print("\033[H\033[2J", end="")
-            print(session_monitor.render_status(current), flush=True)
-        previous = current
+    from . import session_monitor, session_sources
+    sources, labels = session_sources.resolve(
+        "auto", args.session_sources, args.session_labels, claude_config_dir=args.claude_config_dir,
+        codex_home=args.codex_home)
+    if not set(sources) & set(session_sources.LOCAL_SOURCES):
+        # The Orca source alone: the 0.8.0 commands, observations and records, unchanged.
+        previous = None
+        for _ in _ticks(args):
+            current = session_monitor.probe_sessions(previous, orca_cli=args.orca_cli)
+            _session_output(args, state_dir, current, session_monitor.render_status, previous is None)
+            previous = current
+        return
+    # Local sources: a process census for the command's lifetime, closed on every exit path.
+    with session_monitor.SessionObserver(
+            sources, labels, orca_cli=args.orca_cli, claude_config_dir=args.claude_config_dir,
+            codex_home=args.codex_home, repeating=args.session_action == "monitor") as observer:
+        first = True
+        for _ in _ticks(args):
+            current = observer.observe()
+            _session_output(args, state_dir, current, session_monitor.render_sessions, first,
+                            labels=bool(observer.labels))
+            first = False
+
+
+def _session_output(args, state_dir, current, render, first, **record):
+    if args.session_action == "monitor" and args.record:
+        from . import session_records
+        try:
+            path = session_records.append_observation(state_dir, current, **record)
+        except (OSError, ValueError) as error:
+            raise ControlError(f"could not record session observation: {error}") from error
+        if first:
+            print(f"wsl-resource recording observations in {path}", file=sys.stderr)
+    if args.json:
+        print(json.dumps(current, allow_nan=False), flush=True)
+    else:
+        if args.session_action == "monitor" and sys.stdout.isatty():
+            print("\033[H\033[2J", end="")
+        print(render(current), flush=True)
 
 
 def _render_processes(data, args):
@@ -488,7 +555,9 @@ def main(argv=None):
             dashboard.serve(state_dir, port=args.port, interval=args.interval,
                             session_interval=args.session_interval, orca_cli=args.orca_cli,
                             discovery=args.discovery, process_scope=args.process_scope, agent_rules=args.agent_rules,
-                            metadata_interval=args.session_metadata_interval)
+                            metadata_interval=args.session_metadata_interval, session_sources=args.session_sources,
+                            session_labels=args.session_labels, claude_config_dir=args.claude_config_dir,
+                            codex_home=args.codex_home)
         elif args.action == "sessions":
             sessions(args, state_dir)
         elif args.action == "stop":

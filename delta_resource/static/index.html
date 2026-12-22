@@ -164,10 +164,11 @@
         <div class="filters" role="group" aria-label="Filter workloads">
           <button id="all" aria-pressed="true">All <span id="allCount"></span></button>
           <button id="processes" aria-pressed="false" hidden>Processes <span id="processCount"></span></button>
-          <button id="sessions" aria-pressed="false" title="Orca sessions">Orca <span id="sessionCount"></span></button>
+          <button id="sessions" aria-pressed="false" title="Agent sessions from Orca, the agents' own records and the process tree">Sessions <span id="sessionCount"></span></button>
           <button id="jobs" aria-pressed="false">Jobs <span id="jobCount"></span></button>
         </div>
         <p id="sessionSampling" hidden></p>
+        <div id="sessionSources" hidden></div>
         <div id="processTools" hidden>
           <div class="processFilters">
             <input type="search" id="processSearch" placeholder="Name, label or PID" aria-label="Search processes by name, candidate label or PID" autocomplete="off" spellcheck="false" maxlength="128">
@@ -185,6 +186,7 @@
           </div>
           <div id="processScope"></div>
           <div id="processNotice" hidden></div>
+          <div id="processNotes" hidden></div>
         </div>
         <div class="scroller" id="workloadScroll">
           <table id="table" aria-label="Select a workload">
@@ -241,6 +243,7 @@
         </div>
         <div id="readings">
           <dl id="metrics"></dl>
+          <div id="explain"></div>
           <div id="coverage"></div>
           <details id="identity"><summary>Workload identity</summary><div id="ids"></div></details>
         </div>

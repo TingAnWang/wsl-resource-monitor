@@ -18,6 +18,7 @@ import time
 from . import backend, cli, limit_tests, monitor, records, session_identity, session_monitor, session_records
 from .sampling import GpuProbe, Source
 from . import session_cache
+from . import session_sources as local_sources
 from .gpu_stream import GpuStream
 
 SCHEMA = "delta-resource/dashboard-v1"
@@ -52,7 +53,47 @@ _REASONS = {
     "terminal_inactive": "Terminal inactive.",
     "pid_namespace_mismatch": "Process namespace changed.",
     "metadata_stale": "Waiting for current Orca metadata.",
+    # Local rows (0.9.0): the session identity under the source hierarchy.
+    "no_session_identity": "No session identity; showing the process tree.",
+    "agent_file_settling": "Waiting for the agent to register its session.",
+    "agent_file_stale": "The agent's session record describes an earlier process.",
+    "agent_file_unreadable": "The agent's session record could not be read safely.",
+    "agent_file_unsupported": "The agent's session record has an unsupported format.",
+    "multiple_sessions": "This process serves several sessions; their use cannot be separated.",
 }
+# The same codes on a local row can mean something narrower than on an Orca row.
+_LOCAL_REASONS = {
+    "partial_baseline": "Some processes have no CPU rate yet; CPU is a lower bound.",
+    "pid_namespace_mismatch": "The agent's session record belongs to another PID namespace.",
+    "identity_conflict": "Another agent process claims the same session.",
+    "nested_overlap": "This process tree overlaps an Orca session's tree.",
+    "member_changed": "A process link changed during sampling.",
+}
+_AGENTS = ("codex", "claude", "gemini", "opencode", "agy")
+_LOCAL = ("agent_file", "process_tree")
+# Rule 13 (sessions contract): Orca row reasons that are real failures of the monitor. The others
+# (waiting for confirmation, an Orca session with no local process, an inactive or remote
+# terminal, a process that changed during the scan, a first CPU interval, nesting) are expected.
+_ORCA_FAILURES = frozenset((
+    "metadata_incomplete", "identity_conflict", "multiple_roots", "unreadable_identity",
+    "census_incomplete", "boot_unavailable", "member_limit", "missing_counters", "cpu_reset",
+    "invalid_interval", "cpu_count_unavailable"))
+# session_discovery.failure_codes: every row reason code a frame can carry (_REASONS) that this server
+# counts as a failure, on Orca and local rows alike. A client shows a code it does not know as a
+# failure exactly when it is listed.
+_FAILURE_CODES = tuple(sorted((_ORCA_FAILURES | local_sources.FAILURES) & _REASONS.keys()))
+# Census issue codes that are expected gaps: the published table stopping at its row cap while
+# the totals cover every sampled process, a process that exited during the scan, and rows with
+# gaps (each classified below). Any other issue is a failure.
+_PROCESS_EXPECTED = frozenset(("row_limit", "process_changed", "partial_samples"))
+# Per-process gaps that are expected: readings the kernel withholds from this user (the
+# executable and namespace links and storage counters of a process it may not trace, the
+# arguments of another user's process), a name that is not text, and rates missing because the
+# process, this instance of it or one of its counters was seen for the first time.
+_WITHHELD = frozenset(("exe_unavailable", "namespace_unavailable", "read_bytes_unavailable",
+                       "write_bytes_unavailable", "comm_unavailable", "argv_unavailable"))
+_FIRST_SIGHT = frozenset(("baseline", "instance_changed", "cpu_ticks_baseline_missing",
+                          "read_bytes_baseline_missing", "write_bytes_baseline_missing"))
 
 
 def _mapping(value):
@@ -368,13 +409,17 @@ def _sessions(observation, warnings):
     available = flags.get("metadata_complete") is True and bool(clean["boot_id"])
     if flags.get("truncated"):
         warnings.add("Orca session or process discovery was truncated.")
-    if flags.get("partial") or clean["warning_count"]:
+    # Rule 13: only a diagnostic warning or a failure reason makes the observation incomplete.
+    if clean["warning_count"] or any(set(row["coverage"]["reasons"]) & _ORCA_FAILURES for row in rows):
         warnings.add("Session observations are incomplete.")
     if flags.get("metadata_complete") is not True:
         warnings.add("Local Orca metadata unavailable or incomplete.")
     if not clean["boot_id"]:
         warnings.add("Session boot identity is unavailable.")
-    if flags.get("census_complete") is not True and rows:
+    # The census runs for rows that need it. Without such a row it is not complete, by design.
+    if flags.get("census_complete") is not True and any(
+            row["mapping_status"] == "verified"
+            or {"census_incomplete", "unreadable_identity"} & set(row["coverage"]["reasons"]) for row in rows):
         warnings.add("A complete local process census was unavailable.")
     counts = Counter(row["session_key"] for row in rows)
     sessions = []
@@ -387,7 +432,7 @@ def _sessions(observation, warnings):
         if counts[key] != 1:
             warnings.add("Duplicate session identities were omitted.")
             continue
-        agent = row["agent"] if row["agent"] in ("codex", "claude", "gemini", "opencode") else "unknown"
+        agent = row["agent"] if row["agent"] in _AGENTS else "unknown"
         coverage = row["coverage"]
         notes = [_REASONS[r] for r in coverage["reasons"] if r in _REASONS]
         # The same reasons as codes, for clients that branch on them. Only
@@ -411,8 +456,76 @@ def _sessions(observation, warnings):
             "agent": agent, "name": f"{agent} {key.partition(':')[2][:12]}",
             "mapping_status": status, "control_mode": "observe_only",
             "metrics": metrics, "coverage": notes[:6], "reasons": reasons,
+            # 0.9.0, additive: the row's source, its evidence (the Orca mapping source) and,
+            # for a verified row, the root process.
+            "source": "orca", "evidence": row["mapping_source"],
+            "root_pid": row["root"]["pid"] if status == "verified" and row["root"] else None,
         })
     return sessions, clean if available else None
+
+
+def _local_row(row):
+    """Project one session_sources.LocalRow. Every field an Orca row has, plus the local fields."""
+    metrics = dict.fromkeys(_METRICS)
+    if row.measured:
+        metrics.update(cpu_percent_one_core=row.cpu_percent_one_core,
+                       cpu_percent_machine=row.cpu_percent_machine, memory_bytes=row.rss_bytes,
+                       tasks=row.threads_count, processes=row.process_count)
+    reasons = [code for code in _REASONS if code in row.reasons]
+    agent = row.agent if row.agent in _AGENTS else "unknown"
+    # The generated name holds no path and no label: a session ID prefix or the root PID.
+    name = f"{agent} {row.session_id[:12]}" if row.session_id else f"{agent} pid {row.pid}"
+    projected = {
+        "id": row.key, "instance_key": row.instance_key, "agent": agent, "name": name,
+        "mapping_status": row.mapping_status, "control_mode": "observe_only", "metrics": metrics,
+        "coverage": [_LOCAL_REASONS.get(code, _REASONS[code]) for code in reasons][:6], "reasons": reasons,
+        "source": row.source, "evidence": row.evidence, "root_pid": row.pid, "terminal": row.terminal,
+        "age_seconds": None if row.age_seconds is None else round(row.age_seconds, 1),
+        "nested_agents": row.nested_agents,
+        "missing": {"cpu_percent_one_core": row.missing.cpu_percent_one_core,
+                    "memory_bytes": row.missing.rss_bytes, "tasks": row.missing.threads_count}
+        if row.measured else None,
+    }
+    if row.sessions_count is not None:
+        projected["sessions_count"] = row.sessions_count
+    if row.labels:
+        projected["labels"] = {kind: row.labels[kind] for kind in ("directory", "name") if row.labels.get(kind)}
+    return projected
+
+
+# Failures of the local tiers (rule 13), as fixed sentences.
+_LOCAL_FAILURES = {
+    "failed": "Local session discovery failed.",
+    "census_unavailable": "The process census was unavailable; local sessions are not shown.",
+    "census_incomplete": "The process census was incomplete; local sessions may be missing.",
+    "row_limit": "More agent processes than the 64-row session limit; the oldest are shown.",
+    "member_limit": "An agent process tree reached its member limit.",
+    "evidence_failed": "Reading agent session evidence failed; rows show process trees.",
+    "invalid_root": "An agent process had an unusable identity.",
+    "agent_file_unreadable": "A session record of a running agent could not be read safely.",
+    "agent_file_unsupported": "A session record of a running agent has an unsupported format.",
+    "identity_conflict": "Two agent processes claim the same session.",
+    "missing_counters": "Some agent processes had no readable memory or task counters.",
+}
+
+
+def _local_failures(local):
+    if local is None:
+        return {_LOCAL_FAILURES["failed"]}
+    return {_LOCAL_FAILURES[code] for code in local.failures if code in _LOCAL_FAILURES}
+
+
+def _overlapping(rows, keys):
+    """Orca rows whose process tree overlaps a local row gain nested_overlap, as nested Orca rows do."""
+    if not keys:
+        return rows
+    marked = []
+    for row in rows:
+        if row["id"] in keys and "nested_overlap" not in row["reasons"]:
+            reasons = [code for code in _REASONS if code in row["reasons"] or code == "nested_overlap"]
+            row = {**row, "reasons": reasons, "coverage": (row["coverage"] + [_REASONS["nested_overlap"]])[:6]}
+        marked.append(row)
+    return marked
 
 
 def _same_interval(before, after):
@@ -424,9 +537,11 @@ def _same_interval(before, after):
 
 
 def _process_discovery(mode, scope, status="disabled"):
+    # coverage: fixed failure sentences. notes and expected_gaps (0.9.0, additive): expected gaps
+    # under rule 13, as neutral sentences and counts; they never make the status partial.
     return {"mode": mode, "scope": scope, "status": status, "total_seen": None,
             "sampled": None, "returned": 0, "truncated": False, "coverage": [],
-            "totals": None, "omitted": None}
+            "totals": None, "omitted": None, "notes": [], "expected_gaps": None}
 
 
 def _process_totals(raw):
@@ -464,12 +579,30 @@ def _processes(raw, mode, scope, warnings):
     for name in ("totals", "omitted"):
         if isinstance(flags.get(name), dict):
             discovery[name] = _process_totals(flags[name])
-    partial = flags.get("partial") is True or discovery["truncated"]
-    if flags.get("census_complete") is not True:
-        partial = True
-        discovery["coverage"].append("A complete process census was unavailable.")
-    if discovery["truncated"]:
-        discovery["coverage"].append("Process discovery reached its bounded sampling limit.")
+    issues = (frozenset(reasons) if isinstance(reasons, list) and all(isinstance(r, str) for r in reasons)
+              else None)
+    gaps = {"not_returned": 0, "exited_during_scan": False, "readings_withheld": 0, "rate_pending": 0}
+    if issues is None:
+        # A snapshot without issue codes (an older or hand-made one): every flag is a failure.
+        partial = flags.get("partial") is True or discovery["truncated"]
+        if flags.get("census_complete") is not True:
+            partial = True
+            discovery["coverage"].append("A complete process census was unavailable.")
+        if discovery["truncated"]:
+            discovery["coverage"].append("Process discovery reached its bounded sampling limit.")
+    else:
+        # Rule 13. The table stopping at its row cap is a count (the totals cover every sampled
+        # process), as is a process that exited during the scan. A capped PID listing, a process
+        # that could not be read and any unknown issue stay failures.
+        failures = issues - _PROCESS_EXPECTED
+        partial = bool(failures)
+        if failures & {"pid_limit", "directory_limit"}:
+            discovery["coverage"].append("Process discovery reached its bounded sampling limit.")
+        if failures - {"pid_limit", "directory_limit"}:
+            discovery["coverage"].append("A complete process census was unavailable.")
+        if "row_limit" in issues and discovery["sampled"] is not None:
+            gaps["not_returned"] = max(0, discovery["sampled"] - len(raw["processes"]))
+        gaps["exited_during_scan"] = "process_changed" in issues
     rows = raw["processes"]
     pids = Counter(_uint(_mapping(row).get("pid")) for row in rows)
     identities = Counter(_mapping(row).get("process_key")
@@ -507,9 +640,18 @@ def _processes(raw, mode, scope, warnings):
             notes.append("CPU rate unavailable; two comparable process samples are needed.")
         if None in (metrics["read_bytes_per_second"], metrics["write_bytes_per_second"]):
             notes.append("Storage I/O rates need readable counters and two comparable samples.")
-        if _mapping(row.get("coverage")).get("partial"):
+        row_flags = _mapping(row.get("coverage"))
+        codes = row_flags.get("reasons")
+        codes = set(codes) if isinstance(codes, list) and all(isinstance(c, str) for c in codes) else None
+        if codes is not None and codes & _FIRST_SIGHT and metrics["cpu_percent_one_core"] is None:
+            gaps["rate_pending"] += 1
+        if row_flags.get("partial"):
             notes.append("Some process identity or counter readings were unavailable.")
-            partial = True
+            # Readings the kernel withholds from this user and first-sight rates are expected.
+            if codes is None or codes - _WITHHELD - _FIRST_SIGHT:
+                partial = True
+            if codes is not None and codes & _WITHHELD:
+                gaps["readings_withheld"] += 1
         if status == "ambiguous":
             notes.append("Several agent rules matched; no agent label was selected.")
         elif status == "unavailable":
@@ -523,6 +665,26 @@ def _processes(raw, mode, scope, warnings):
     discovery["returned"] = len(output)
     if len(output) != len(rows):
         discovery["coverage"].append("Ambiguous or invalid process identities were omitted.")
+    if issues is not None:
+        discovery["expected_gaps"] = gaps
+        if gaps["not_returned"]:
+            sampled = discovery["sampled"]
+            discovery["notes"].append(f"Showing {len(output)} of {sampled} sampled "
+                                      f"{'process' if sampled == 1 else 'processes'}; the totals cover all of them.")
+        if gaps["exited_during_scan"]:
+            discovery["notes"].append("Some processes exited during the scan.")
+        withheld = gaps["readings_withheld"]
+        if withheld == 1:
+            discovery["notes"].append("1 listed process has readings that the kernel does not let this user read.")
+        elif withheld:
+            discovery["notes"].append(f"{withheld} listed processes have readings that the kernel does not let "
+                                      "this user read.")
+        pending = gaps["rate_pending"]
+        if pending == 1:
+            discovery["notes"].append("1 listed process was seen for the first time and has no CPU rate yet.")
+        elif pending:
+            discovery["notes"].append(f"{pending} listed processes were seen for the first time and have no "
+                                      "CPU rate yet.")
     if partial:
         discovery["status"] = "partial"
         warnings.add("Generic process observations are incomplete.")
@@ -555,6 +717,9 @@ def _changes(old, new, before, after):
                 change = f"{last[status]} → {state}" if last else f"First observed as {state}"
                 severity = ("error" if state in ("failed", "oom", "timeout", "launch_failed", "inconsistent")
                             else "info" if state in ("running", "verified", "succeeded") else "warning")
+                if row.get("source") in _LOCAL:
+                    # Rule 13: a local row without session identity is expected, not a warning.
+                    severity = "warning" if set(row["reasons"]) & local_sources.FAILURES else "info"
                 yield key, status, change, severity
             elif field == "sessions" and row["instance_key"] != last["instance_key"]:
                 yield key, "instance", "A different process instance was observed.", "info"
@@ -605,7 +770,8 @@ class Sampler:
     """A single writer publishes immutable frames. Readers never wait for probes."""
 
     def __init__(self, state_dir, interval, orca_cli=None, *, session_interval=6.0, discovery="orca",
-                 process_scope="user", agent_rules=None, metadata_interval=30.0):
+                 process_scope="user", agent_rules=None, metadata_interval=30.0, session_sources=None,
+                 session_labels=(), claude_config_dir=None, codex_home=None):
         if discovery not in ("auto", "process", "orca") or process_scope not in ("user", "all-readable"):
             raise ValueError("unsupported process discovery mode or scope")
         if not cli.valid_interval(interval) or not cli.valid_interval(session_interval):
@@ -618,6 +784,14 @@ class Sampler:
         self.orca_cli = orca_cli
         self.discovery = discovery
         self.process_scope = process_scope
+        if discovery == "orca" and agent_rules is not None:
+            raise ValueError("--agent-rules requires auto or process discovery")
+        # Session sources in effect (session_sources.resolve): Orca needs auto or orca discovery,
+        # the local sources the process census of auto or process discovery.
+        self.session_sources, self.session_labels = local_sources.resolve(
+            discovery, session_sources, session_labels, claude_config_dir=claude_config_dir,
+            codex_home=codex_home)
+        orca = "orca" in self.session_sources
         self._process_census = None
         self._process_rules = None
         self._process_observed = None
@@ -626,18 +800,27 @@ class Sampler:
             self._process_rules = process_monitor.load_rules(agent_rules)
             # Keeps per-process descriptors and rate baselines between ticks.
             self._process_census = process_monitor.Census(rules=self._process_rules, scope=process_scope)
-        elif agent_rules is not None:
-            raise ValueError("--agent-rules requires auto or process discovery")
         self._lock = threading.Lock()
         self._created = time.monotonic()
         self._sampled = None
-        self._session_source = Source(self.session_interval, "disabled" if discovery == "process" else "waiting")
+        self._session_source = Source(self.session_interval, "waiting" if orca else "disabled")
         # Orca metadata refreshes in the background. Local trees are observed on the sampler thread.
         self.metadata_interval = max(self.session_interval, metadata_interval)
-        self._metadata = None if discovery == "process" else session_cache.MetadataCache(
-            orca_cli, discovery == "auto", self.session_interval, self.metadata_interval, session_cache.clock)
-        self._metadata_status = session_cache.Status(
-            self.metadata_interval, "disabled" if discovery == "process" else "waiting")
+        # The default Orca CLI is optional in every mode: when it is not installed, Orca is absent, a
+        # normal state (contract section 12, decision 4). A configured CLI is required in orca mode.
+        self._metadata = None if not orca else session_cache.MetadataCache(
+            orca_cli, discovery == "auto" or orca_cli is None, self.session_interval, self.metadata_interval,
+            session_cache.clock)
+        self._metadata_status = session_cache.Status(self.metadata_interval, "waiting" if orca else "disabled")
+        # Local session rows, every tick from that tick's census. With a local source, session_sampling
+        # describes the merged session list (_merged); without one it is the Orca source, as in 0.8.0.
+        self._local = self._merged = None
+        if set(self.session_sources) & set(local_sources.LOCAL_SOURCES):
+            self._local = local_sources.SessionSources(
+                self.session_sources, labels=self.session_labels, claude_config_dir=claude_config_dir,
+                codex_home=codex_home)
+            self._merged = Source(interval)
+        self._orca_rows, self._orca_claims = [], None
         self._gpu_source = Source(interval)
         self._gpu_probe = GpuStream(self._gpu_source, time.monotonic, _gpu_devices, interval)
         self._gpu_in_flight = False
@@ -651,17 +834,66 @@ class Sampler:
         self._frame = {
             "schema": SCHEMA, "sequence": 0, "timestamp_utc": None, "interval_seconds": interval,
             "sampling": {"status": "waiting", "warnings": []}, "host": _host({}, set()),
-            "session_sampling": self._session_source.report(self._created),
+            "session_sampling": (self._merged or self._session_source).report(self._created),
+            "session_discovery": self._discovery_report(None, self._session_source, initial=True),
             "jobs": [], "sessions": [], "aggregate": None, "events": [],
             "processes": [], "process_discovery": _process_discovery(
                 discovery, process_scope, "disabled" if discovery == "orca" else "unavailable"),
             "monitor": None,
         }
 
+    def _discovery_report(self, local, source, sessions=(), failures=(), *, initial=False):
+        """session_discovery: the state of each session source and what the merge did."""
+        orca = ("disabled" if self._metadata is None else "waiting" if source.status == "waiting"
+                else "working" if source.status in ("ok", "partial")
+                else "absent" if _OPTIONAL_ORCA_MISSING in source.warnings else "failing")
+        enabled = {"orca": self._metadata is not None, "claude": "claude" in self.session_sources,
+                   "codex": "codex" in self.session_sources,
+                   "process_tree": "process-tree" in self.session_sources}
+        states = {"orca": orca}
+        if self._local is None:
+            states.update(claude="disabled", codex="disabled", process_tree="disabled")
+        elif local is None:
+            states.update({name: ("waiting" if initial else "failing") if enabled[name] else "disabled"
+                           for name in ("claude", "codex", "process_tree")})
+        else:
+            states.update(local.states)
+        counts = Counter()
+        for row in sessions:
+            counts[row.get("source") if row.get("source") != "agent_file" else
+                   "codex" if row.get("evidence") == "codex_rollout_descriptor" else "claude"] += 1
+        notes, coverage = [], sorted(set(failures) | (set(source.warnings) - {_OPTIONAL_ORCA_MISSING}))
+        if orca == "absent":
+            notes.append("Orca is not installed.")
+        elif orca == "waiting":
+            notes.append("Waiting for the first Orca observation.")
+        roots = None if self._local is None or local is None else {**local.roots}
+        notes.extend(local_sources.root_notes(roots))
+        if initial or source.status == "waiting" and self._local is None:
+            status = "waiting"
+        elif self._local is None:
+            status = source.status
+        elif local is None or not local.available:
+            status = "partial" if orca == "working" else "unavailable"
+        else:
+            status = "partial" if coverage else "ok"
+        report = {
+            "status": status,
+            "sources": {name: {"enabled": enabled[name], "state": states[name],
+                               "rows": counts["orca" if name == "orca" else name]}
+                        for name in ("orca", "claude", "codex", "process_tree")},
+            "rows": len(sessions), "roots": roots, "labels": list(self.session_labels),
+            "notes": notes, "coverage": coverage, "failure_codes": list(_FAILURE_CODES),
+        }
+        if self._local is not None:
+            # The durations the merge applies, for clients' sentences (contract section 12).
+            report.update(settle_seconds=local_sources.SETTLE_SECONDS, hold_seconds=local_sources.ORCA_HOLD_SECONDS)
+        return report
+
     def read(self):
         with self._lock:
             frame, sampled = self._frame, self._sampled
-            session, gpu, in_flight = self._session_source, self._gpu_source, self._gpu_in_flight
+            session, gpu, in_flight = self._merged or self._session_source, self._gpu_source, self._gpu_in_flight
             metadata = self._metadata_status
             mode = self._gpu_mode
         now = time.monotonic()
@@ -687,7 +919,7 @@ class Sampler:
         if bundle is None:
             if status == "waiting":
                 return None  # The first refresh is still running.
-            if status == "unavailable" and self.discovery == "auto":
+            if status == "unavailable" and (self.discovery == "auto" or self.orca_cli is None):
                 message = (_OPTIONAL_ORCA_MISSING if self.orca_cli is None else
                            "The configured Orca CLI is unavailable. Generic process discovery continues.")
                 return [], None, "unavailable", [message]
@@ -698,6 +930,8 @@ class Sampler:
             raw = session_monitor.probe_sessions(self._observed, metadata=bundle, roots=self._metadata.roots)
             sessions, observed = _sessions(raw, warnings)
             self._metadata.observed(raw, sessions, now)
+            # The roots this observation reports, for the local tiers (session_sources).
+            self._orca_claims = local_sources.orca_claims(raw, self._metadata.roots)
         except Exception:
             return [], None, "error", ["Orca session probe failed."]
         warnings.update(self._metadata.warnings(now))
@@ -708,7 +942,7 @@ class Sampler:
     def sample(self):
         started = time.monotonic()
         stamp = datetime.now(UTC).isoformat(timespec="milliseconds")
-        source, sessions, observed = self._session_source, self._frame["sessions"], self._observed
+        source, sessions, observed = self._session_source, self._orca_rows, self._observed
         # Start a due observation at the tick boundary. Variable host probe
         # duration must not push a six-second target into an extra base tick.
         # New Orca metadata, or metadata fetched for a local change, is observed at once.
@@ -753,6 +987,33 @@ class Sampler:
                 process_discovery["status"] = "unavailable"
                 # A failed observation drops every baseline: rates never bridge it.
                 self._process_census.reset()
+        orca_rows, merged = sessions, None
+        local, local_failures = None, set()
+        if self._local is not None:
+            # The roots Orca reports, its pending first result, or nothing when it is off or failing.
+            claims = (None if self._metadata is None else local_sources.WAITING if source.status == "waiting"
+                      else self._orca_claims if source.status in ("ok", "partial") else None)
+            try:
+                local = self._local.observe_census(self._process_census, claims, started)
+                if local.request_orca and self._metadata is not None:
+                    self._metadata.urgent = True  # Orca looks at a new root at the next tick.
+            except Exception:  # never forward exception text
+                local = None
+            local_failures = _local_failures(local)
+            warnings.update(local_failures)
+            # Orca rows only while the Orca source is usable (the 0.8.0 page shows none otherwise).
+            usable = source.status in ("ok", "partial")
+            sessions = sessions if usable else []
+            if local is not None:
+                sessions = _overlapping(sessions, local.overlaps) + [_local_row(row) for row in local.rows]
+            failed = local is None or not local.available
+            orca_warnings = set(source.warnings) - {_OPTIONAL_ORCA_MISSING}
+            status = (("partial" if usable else "error") if failed
+                      else "partial" if local_failures or orca_warnings else "ok")
+            merged = Source(self.interval, status, self._merged.sequence + 1, stamp, started,
+                            tuple(sorted(local_failures | orca_warnings)),
+                            min(self._merged.failures + 1, 2**31 - 1) if status == "error" else 0, None)
+        discovery = self._discovery_report(local, source, sessions, local_failures)
         # Publish at most one completion per frame. If the earlier collect
         # already took one, leave even a fast second result for the next tick.
         if gpu.source is self._gpu_source:
@@ -771,19 +1032,22 @@ class Sampler:
             old_host = self._frame["host"]
             if gpu.devices is not None:
                 old_host = {**old_host, "gpu": host["gpu"]}
+            self._orca_rows = orca_rows
             with self._lock:
                 self._session_source, self._gpu_source = source, gpu.source
+                self._merged = merged or self._merged
                 self._metadata_status = metadata
                 self._gpu_in_flight = gpu.in_flight
                 self._gpu_mode = gpu.mode
                 self._frame = {**self._frame, "host": old_host, "sessions": sessions,
-                               "session_sampling": source.report(started),
+                               "session_sampling": (merged or source).report(started),
+                               "session_discovery": discovery,
                                "sampling": {"status": "error", "warnings": sorted(warnings)}}
             return
         frame = {
             "schema": SCHEMA, "sequence": self._frame["sequence"] + 1,
             "timestamp_utc": stamp, "interval_seconds": self.interval,
-            "session_sampling": source.report(started),
+            "session_sampling": (merged or source).report(started), "session_discovery": discovery,
             "host": host, "aggregate": aggregate, "jobs": jobs, "sessions": sessions,
             "processes": processes, "process_discovery": process_discovery,
         }
@@ -802,8 +1066,10 @@ class Sampler:
         frame["monitor"] = _accounting(elapsed, live() if live else 0.0)
         self._jobs, self._observed = previous, observed
         self._process_observed = process_observed
+        self._orca_rows = orca_rows
         with self._lock:
             self._session_source, self._gpu_source = source, gpu.source
+            self._merged = merged or self._merged
             self._metadata_status = metadata
             self._gpu_in_flight = gpu.in_flight
             self._gpu_mode = gpu.mode
@@ -822,8 +1088,12 @@ class Sampler:
             try:
                 self._gpu_probe.close()
             finally:
-                if self._process_census is not None:
-                    self._process_census.close()
+                try:
+                    if self._local is not None:
+                        self._local.close()
+                finally:
+                    if self._process_census is not None:
+                        self._process_census.close()
 
     def run(self, stopped):
         try:
@@ -1070,10 +1340,13 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 def serve(state_dir, *, port=8765, interval=2.0, session_interval=6.0, orca_cli=None, discovery="auto",
-          process_scope="user", agent_rules=None, metadata_interval=30.0):
+          process_scope="user", agent_rules=None, metadata_interval=30.0, session_sources=None,
+          session_labels=(), claude_config_dir=None, codex_home=None):
     # The main sampler handles Ctrl-C and closes its GPU worker on unwind.
     sampler = Sampler(state_dir, interval, orca_cli, session_interval=session_interval, discovery=discovery,
-                      process_scope=process_scope, agent_rules=agent_rules, metadata_interval=metadata_interval)
+                      process_scope=process_scope, agent_rules=agent_rules, metadata_interval=metadata_interval,
+                      session_sources=session_sources, session_labels=session_labels,
+                      claude_config_dir=claude_config_dir, codex_home=codex_home)
     stopped = threading.Event()
     with DashboardServer(sampler, port) as server:
         def serve_http():
@@ -1091,6 +1364,8 @@ def serve(state_dir, *, port=8765, interval=2.0, session_interval=6.0, orca_cli=
                 # Follow Ctrl-C's unwind path. Do not take locks from a signal handler.
                 signal.signal(signal.SIGTERM, signal.default_int_handler)
             print(f"Open {server.url}", flush=True)
+            print(f"Session sources: {', '.join(sampler.session_sources)}; "
+                  f"labels: {', '.join(sampler.session_labels) or 'none'}", flush=True)
             sampler.run(stopped)
         finally:
             try:

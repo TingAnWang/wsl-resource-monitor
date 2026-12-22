@@ -296,6 +296,17 @@ class SessionRecordsTests(unittest.TestCase):
         self.assertIsNone(group["cpu_seconds"])
         self.assertEqual(group["coverage"]["invalid_intervals"], 2)
 
+    def test_agy_is_a_supported_agent(self):
+        # Antigravity CLI (agy) is a built-in agent name from 0.9.0; its verified rows count.
+        for second, previous, delta, ticks in ((10, None, None, 100), (12, 10, 0.5, 150)):
+            snapshot = _snapshot(second, previous=previous, delta=delta, ticks=ticks)
+            snapshot["sessions"][0]["agent"] = "agy"
+            append_observation(self.state, snapshot)
+        group, = summarize(self.state)["observed_sessions"]
+        self.assertEqual(group["agents"], ["agy"])
+        self.assertNotIn("unsupported_agent", group["coverage"]["reasons"])
+        self.assertEqual((group["coverage"]["verified_samples"], group["cpu_seconds"]), (2, 0.5))
+
     def test_instance_digest_cannot_override_changed_binding(self):
         cases = (("terminal_handle", "term_changed"), ("agent", "claude"),
                  ("terminal_incarnation_id", "new_incarnation"), ("terminal_incarnation_id", None),

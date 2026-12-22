@@ -13,12 +13,23 @@ import re
 import stat
 
 from . import records, session_identity
+from .agent_evidence import sanitise_label
+from .session_sources import AGENTS as LOCAL_AGENTS, LABELS, REASONS as LOCAL_REASONS
 
 
 MAX_LOG_BYTES = 16 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 512 * 1024
 _FOLDER = ".session-observations"  # Outside the run ID grammar.
 _LOG = "observations.jsonl"
+# Observations recorded with --session-labels go to a file of their own, which 0.8.0 never opens.
+# Its first line is a header that says, in one sentence, that the file contains labels.
+_LABELLED_LOG = "labelled-observations.jsonl"
+LABEL_NOTICE = ("This file contains session labels (the last part of an agent's working directory and "
+                "Claude's own session name) because it was recorded with --session-labels.")
+REPORT_LABEL_NOTICE = ("This report contains session labels (the last part of an agent's working directory "
+                       "and Claude's own session name) recorded with --session-labels.")
+_LABEL_HEADER = json.dumps({"schema": "delta-resource/session-log-labels-v1", "labels": list(LABELS),
+                            "notice": LABEL_NOTICE}, separators=(",", ":")).encode() + b"\n"
 _FULL = b'{"schema":"delta-resource/session-log-full-v1"}\n'
 _SCHEMA = "delta-resource/session-observation-v1"
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
@@ -42,6 +53,26 @@ _MAPPING_FAILURES = frozenset("""
 _COUNTS = ("rss_bytes_sampled_sum", "process_count", "threads_count",
            "interval_start_monotonic_ns", "interval_end_monotonic_ns")
 _RATES = ("cpu_percent_one_core", "cpu_percent_machine", "cpu_delta_seconds", "interval_seconds")
+# Local session rows (0.9.0) are additive fields of the same snapshot: local_sessions and
+# session_discovery. A 0.8.0 reader copies only the fields above, so it reads the Orca rows of a
+# 0.9.0 snapshot as before and never sees a local row.
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_LOCAL_KEY = re.compile(rf"(claude|codex):{_UUID}|tree:([a-z]{{1,16}}):[0-9a-f]{{32}}")
+_TERMINAL = re.compile(r"pts/[0-9]{1,7}")
+_LOCAL_EVIDENCE = {"claude": "claude_session_file", "codex": "codex_rollout_descriptor"}
+_LOCAL_COUNTS = ("interval_start_monotonic_ns", "interval_end_monotonic_ns", "rss_bytes_sampled_sum",
+                 "process_count", "threads_count")
+_LOCAL_RATES = ("cpu_percent_one_core", "cpu_percent_machine", "interval_seconds")
+_LOCAL_MEASURES = ("cpu_percent_one_core", "cpu_percent_machine", "rss_bytes_sampled_sum", "process_count",
+                   "threads_count")
+_LOCAL_MISSING = ("cpu_percent_one_core", "rss_bytes", "threads_count")
+_SOURCE_NAMES = ("orca", "claude", "codex", "process_tree")
+_SOURCE_STATES = frozenset(("disabled", "waiting", "working", "idle", "absent", "failing"))
+_ROOT_COUNTS = ("seen", "shown", "orca", "settling", "held", "hidden", "truncated", "invalid", "nested",
+                "excluded")
+_DISCOVERY_REASONS = ("census_unavailable", "census_incomplete", "row_limit", "member_limit", "evidence_failed",
+                      "invalid_root", "failed")
+_PID_MAX = 4194304
 
 
 def _uint(value):
@@ -138,7 +169,100 @@ def _observation(data):
     return row
 
 
-def _snapshot(snapshot, *, replay=False):
+def _codes(values, known, limit):
+    _require(isinstance(values, list) and len(values) <= limit)
+    return [code for code in known if code in values]
+
+
+def _local_observation(data, labelled):
+    """One local session row (session_monitor.local_row): its key, source, evidence, reasons and
+    measurements. Labels only in a file recorded with --session-labels."""
+    _require(isinstance(data, dict) and data.get("control_mode") == "observe_only")
+    key = data.get("session_key")
+    _require(isinstance(key, str) and len(key) <= 160)
+    match = _LOCAL_KEY.fullmatch(key)
+    agent, status = data.get("agent"), data.get("mapping_status")
+    source, evidence = data.get("source"), data.get("evidence")
+    _require(match and agent in LOCAL_AGENTS)
+    prefix = key.partition(":")[0]
+    if prefix == "tree":
+        # Ambiguous (the agent's evidence, several sessions or a conflict) or the tree alone.
+        _require(match[2] == agent and (
+            (status, source, evidence) == ("ambiguous", "agent_file", _LOCAL_EVIDENCE.get(agent))
+            or (status, source, evidence) == ("unmapped", "process_tree", "process_tree")))
+    else:
+        _require(agent == prefix and (status, source, evidence) == ("verified", "agent_file", _LOCAL_EVIDENCE[agent]))
+    root = data.get("root")
+    _require(isinstance(root, dict))
+    pid, start = root.get("pid"), root.get("start_ticks")
+    _require(type(pid) is int and 0 < pid <= _PID_MAX and _uint(start) and start > 0)
+    terminal = data.get("terminal")
+    _require(terminal is None or (isinstance(terminal, str) and _TERMINAL.fullmatch(terminal)))
+    age = data.get("age_seconds")
+    _require(age is None or (type(age) in (int, float) and 0 <= age < 2**64))
+    nested = data.get("nested_agents")
+    _require(_uint(nested) is not None and nested <= 1024)
+    reasons = _codes(data.get("reasons"), LOCAL_REASONS, 32)
+    count = data.get("sessions_count")
+    _require(count is None or (_uint(count) is not None and 2 <= count < 2**31 and "multiple_sessions" in reasons))
+    measured = data.get("measured")
+    _require(type(measured) is bool)
+    metrics = _numbers(data.get("metrics"), _LOCAL_COUNTS, _LOCAL_RATES)
+    begin, end, seconds = (metrics[k] for k in ("interval_start_monotonic_ns", "interval_end_monotonic_ns",
+                                                "interval_seconds"))
+    _require(end and (seconds is None if begin is None else
+                      0 < begin < end and seconds is not None and math.isclose((end - begin) / 1e9, seconds)))
+    missing = data.get("missing")
+    if measured:
+        _require(metrics["process_count"] and isinstance(missing, dict))
+        missing = _numbers(missing, _LOCAL_MISSING)
+        _require(None not in missing.values())
+    else:
+        _require(missing is None and all(metrics[k] is None for k in _LOCAL_MEASURES))
+    instance = _identifier(data.get("instance_key"), _DIGEST)
+    _require(instance)
+    row = {"session_key": key, "instance_key": instance, "agent": agent,
+           "source": source, "evidence": evidence, "mapping_status": status, "control_mode": "observe_only",
+           "root": {"pid": pid, "start_ticks": start}, "terminal": terminal, "age_seconds": age,
+           "nested_agents": nested, "sessions_count": count, "reasons": reasons, "measured": measured,
+           "metrics": metrics, "missing": missing}
+    if "labels" in data:
+        # Only in the labelled file. Claude's session name only on a verified Claude row.
+        labels = data["labels"]
+        _require(labelled and isinstance(labels, dict) and labels and set(labels) <= set(LABELS)
+                 and all(isinstance(value, str) and sanitise_label(value) == value for value in labels.values())
+                 and ("name" not in labels or (status, agent) == ("verified", "claude")))
+        row["labels"] = {kind: labels[kind] for kind in LABELS if kind in labels}
+    return row
+
+
+def _discovery(data, labelled):
+    """session_discovery without its sentences: the state of each source, the root counts and the
+    observation's codes, and the census interval of the local rows."""
+    _require(isinstance(data, dict) and data.get("status") in ("waiting", "ok", "partial", "unavailable"))
+    sources = data.get("sources")
+    _require(isinstance(sources, dict) and set(sources) == set(_SOURCE_NAMES))
+    states = {}
+    for name in _SOURCE_NAMES:
+        item = sources[name]
+        _require(isinstance(item, dict) and type(item.get("enabled")) is bool
+                 and item.get("state") in _SOURCE_STATES and _uint(item.get("rows")) is not None)
+        states[name] = {"enabled": item["enabled"], "state": item["state"], "rows": item["rows"]}
+    roots = data.get("roots")
+    if roots is not None:
+        _require(isinstance(roots, dict) and set(roots) == set(_ROOT_COUNTS))
+        roots = _numbers(roots, _ROOT_COUNTS)
+        _require(None not in roots.values())
+    labels = data.get("labels")
+    _require(isinstance(labels, list) and (labelled or not labels))
+    clocks = _numbers(data, ("census_monotonic_ns", "interval_start_monotonic_ns"))
+    _require(_uint(data.get("rows")) is not None)
+    return {"status": data["status"], "sources": states, "rows": data["rows"], "roots": roots,
+            "labels": _codes(labels, LABELS, 2), "reasons": _codes(data.get("reasons"), _DISCOVERY_REASONS, 16),
+            **clocks}
+
+
+def _snapshot(snapshot, *, replay=False, labelled=False):
     """Copy typed protocol fields only. No free-form diagnostics or raw metadata."""
     _require(isinstance(snapshot, dict) and snapshot.get("schema") == _SCHEMA)
     timestamp = _time(snapshot.get("timestamp_utc"))
@@ -154,9 +278,16 @@ def _snapshot(snapshot, *, replay=False):
     _require(count is not None)
     sessions = [_observation(row) for row in rows]
     _require(sum(len(row["members"]) for row in sessions) <= 1024)
-    return {"schema": _SCHEMA, "timestamp_utc": timestamp.isoformat(), "monotonic_ns": stamp,
-            "boot_id": _identifier(snapshot.get("boot_id")), "coverage": flags,
-            "warning_count": count, "sessions": sessions}
+    result = {"schema": _SCHEMA, "timestamp_utc": timestamp.isoformat(), "monotonic_ns": stamp,
+              "boot_id": _identifier(snapshot.get("boot_id")), "coverage": flags,
+              "warning_count": count, "sessions": sessions}
+    local, discovery = snapshot.get("local_sessions"), snapshot.get("session_discovery")
+    if local is not None or discovery is not None:
+        _require(isinstance(local, list) and len(local) <= 64)
+        result["session_discovery"] = _discovery(discovery, labelled)
+        result["local_sessions"] = [_local_observation(row, labelled) for row in local]
+        _require(len({row["session_key"] for row in result["local_sessions"]}) == len(local))
+    return result
 
 
 def _private(fd):
@@ -193,18 +324,18 @@ def _folder(state_dir, *, create=False):
 
 
 @contextmanager
-def _log(state_dir, *, write=False):
+def _log(state_dir, *, write=False, name=_LOG):
     """Lock only the observation file. Recheck its path after a possible wait."""
     with _folder(state_dir, create=write) as directory:
         mode = os.O_CREAT | os.O_APPEND | os.O_RDWR if write else os.O_RDONLY
-        fd = os.open(_LOG, mode | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+        fd = os.open(name, mode | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
         try:
             info = _private(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("expected a private observation file with one link")
             fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
             with _folder(state_dir) as current:
-                target = os.stat(_LOG, dir_fd=current, follow_symlinks=False)
+                target = os.stat(name, dir_fd=current, follow_symlinks=False)
                 if _private(fd).st_nlink != 1 or not os.path.samestat(info, target):
                     raise ValueError("observation file replaced")
             if write:
@@ -214,13 +345,21 @@ def _log(state_dir, *, write=False):
             os.close(fd)
 
 
-def append_observation(state_dir: Path, snapshot: dict) -> Path:
-    """Publish one allowlisted snapshot, signalling every refusal to the caller."""
-    data = json.dumps(_snapshot(snapshot), separators=(",", ":"), allow_nan=False).encode() + b"\n"
+def append_observation(state_dir: Path, snapshot: dict, *, labels: bool = False) -> Path:
+    """Publish one allowlisted snapshot, signalling every refusal to the caller.
+
+    labels: the observation was taken with --session-labels. It then goes to the labelled file,
+    whose first line says that it contains labels; otherwise a row with labels is refused."""
+    data = json.dumps(_snapshot(snapshot, labelled=labels), separators=(",", ":"), allow_nan=False).encode() + b"\n"
     if len(data) > MAX_SNAPSHOT_BYTES:
         raise ValueError("observation snapshot exceeds the per-snapshot limit")
-    with _log(state_dir, write=True) as fd:
+    name = _LABELLED_LOG if labels else _LOG
+    with _log(state_dir, write=True, name=name) as fd:
         size = os.fstat(fd).st_size
+        if labels and not size:
+            data = _LABEL_HEADER + data
+        elif labels and os.pread(fd, len(_LABEL_HEADER), 0) != _LABEL_HEADER:
+            raise ValueError("unsupported labelled session observation log")
         tail = os.pread(fd, len(_FULL), max(0, size - len(_FULL)))
         if size and not tail.endswith(b"\n"):
             raise ValueError("interrupted observation log, preserve it before resuming")
@@ -238,7 +377,7 @@ def append_observation(state_dir: Path, snapshot: dict) -> Path:
             raise
     if full:
         raise ValueError("session observation log full, snapshot not recorded")
-    return Path(state_dir).absolute() / _FOLDER / _LOG
+    return Path(state_dir).absolute() / _FOLDER / name
 
 
 def _dict(value):
@@ -473,17 +612,33 @@ def _unique_object(pairs):
 
 
 def _read_log(state_dir, session_key):
+    """Both observation files: (groups, coverage of observations.jsonl, coverage of the labelled
+    file). A labelled file without its header is not read (unsupported)."""
     groups = defaultdict(list)
+    coverage = _read_file(state_dir, session_key, groups, _LOG)
+    labelled = _read_file(state_dir, session_key, groups, _LABELLED_LOG)
+    return groups, coverage, labelled
+
+
+def _read_file(state_dir, session_key, groups, name):
+    labelled = name == _LABELLED_LOG
     coverage = dict(present=False, log_full=False, malformed_lines=0, snapshots=0,
                     truncated_snapshots=0, partial_snapshots=0, warnings=0)
+    if labelled:
+        coverage["unsupported"] = False
     try:
-        with _log(state_dir) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
+        with _log(state_dir, name=name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
             coverage["present"] = True
             raw = stream.read(MAX_LOG_BYTES + 1)
     except FileNotFoundError:
-        return groups, coverage
+        return coverage
     if len(raw) > MAX_LOG_BYTES:
         raise ValueError("oversized session observation log")
+    if labelled and raw:
+        if not raw.startswith(_LABEL_HEADER):
+            coverage["unsupported"] = True
+            return coverage
+        raw = raw[len(_LABEL_HEADER):]
     for line in io.BytesIO(raw):
         if line == _FULL:
             coverage["log_full"] = True
@@ -491,7 +646,7 @@ def _read_log(state_dir, session_key):
         try:
             _require(not coverage["log_full"] and len(line) <= MAX_SNAPSHOT_BYTES and line.endswith(b"\n"))
             obj = json.loads(line.decode("utf-8"), object_pairs_hook=_unique_object)
-            snapshot = _snapshot(obj, replay=True)
+            snapshot = _snapshot(obj, replay=True, labelled=labelled)
         except (ValueError, TypeError, RecursionError):
             coverage["malformed_lines"] += 1
             continue
@@ -500,12 +655,13 @@ def _read_log(state_dir, session_key):
         for flag in ("truncated", "partial"):
             coverage[flag + "_snapshots"] += snapshot["coverage"].get(flag, False)
         rows = snapshot.pop("sessions")
+        local = snapshot.pop("local_sessions", [])
         # Top-level truncation also aggregates member caps from unrelated trees.
         snapshot["row_truncation"] = any(row["coverage"].get("truncated") for row in rows)
-        for row in rows:
+        for row in (*rows, *local):
             if session_key is None or session_key == row["session_key"]:
                 groups[row["session_key"]].append((snapshot, row))
-    return groups, coverage
+    return coverage
 
 
 def _mapping_failure(snapshot, row):
@@ -521,7 +677,7 @@ def _mapping_failure(snapshot, row):
         return "unverified_tree_coverage"
     if not snapshot["boot_id"]:
         return "boot_unavailable"
-    if row["agent"] not in ("codex", "claude", "gemini", "opencode"):
+    if row["agent"] not in ("codex", "claude", "gemini", "opencode", "agy"):
         return "unsupported_agent"
     if row["coverage"].get("inclusive") is not True:
         return "unknown_scope"
@@ -657,7 +813,7 @@ def _observed(key, samples):
         reasons["instance_key_conflict"] += 1
     return {
         "session_key": key, "control_mode": "observe_only", "agents": sorted(agents),
-        "identity_scope": scope[key.partition(":")[0]],
+        "identity_scope": scope[key.partition(":")[0]], "sources": ["orca"],
         "first_sample_utc": min(snapshot["timestamp_utc"] for snapshot, _ in samples),
         "last_sample_utc": max(snapshot["timestamp_utc"] for snapshot, _ in samples),
         "instance_keys": digests,
@@ -682,6 +838,119 @@ def _observed(key, samples):
     }
 
 
+_LOCAL_SCOPES = {"claude": "claude_session", "codex": "codex_thread", "tree": "process_tree"}
+_SHOWN = 8  # distinct root processes, terminals and label values listed per session
+
+
+def _observed_local(key, samples):
+    """The history of one local session key.
+
+    CPU seconds: each recorded row carries its tree's CPU rate, a sum of the census's per-process
+    rates over the interval between two census observations. An interval counts when the same
+    instance (boot and instance key) was recorded at both of its ends and the tree was measured
+    at its end; it adds rate times interval. A process that started or ended inside an interval
+    has no rate for it, so the total is a lower bound. Intervals are taken in order within a boot;
+    one that overlaps an accepted one (a second recorder) is skipped, never prorated.
+    """
+    counts = Counter()
+    statuses, reasons = Counter(), Counter()
+    agents, sources, evidence, terminals, instances = set(), set(), set(), set(), set()
+    roots = set()
+    endpoints, intervals, pending = defaultdict(set), defaultdict(set), set()
+    by_boot = defaultdict(list)
+    rss, processes, threads = [], [], []
+    labels = defaultdict(set)
+    for snapshot, row in samples:
+        boot, metrics = snapshot["boot_id"], row["metrics"]
+        end = metrics["interval_end_monotonic_ns"]
+        for kind, value in row.get("labels", {}).items():
+            labels[kind].add(value)
+        statuses[row["mapping_status"]] += 1
+        reasons.update(row["reasons"])
+        agents.add(row["agent"])
+        sources.add(row["source"])
+        evidence.add(row["evidence"])
+        roots.add((row["root"]["pid"], row["root"]["start_ticks"]))
+        if row["terminal"]:
+            terminals.add(row["terminal"])
+        instance = (boot, row["instance_key"])
+        instances.add(instance)
+        counts["verified"] += row["mapping_status"] == "verified"
+        if boot:
+            by_boot[boot].append(end)
+            endpoints[instance].add(end)
+        if row["measured"]:
+            counts["measured"] += 1
+            for field, series in (("rss_bytes_sampled_sum", rss), ("process_count", processes),
+                                  ("threads_count", threads)):
+                if metrics[field] is not None:
+                    series.append(metrics[field])
+        start, rate = metrics["interval_start_monotonic_ns"], metrics["cpu_percent_one_core"]
+        if not boot or not row["measured"] or rate is None or start is None:
+            counts["missing_cpu"] += 1
+            continue
+        interval = (boot, row["instance_key"], start, end)
+        delta = rate / 100 * (end - start) / 1e9
+        counts["duplicate"] += delta in intervals[interval]
+        intervals[interval].add(delta)
+        if row["missing"]["cpu_percent_one_core"]:
+            pending.add(interval)
+
+    candidates = defaultdict(list)
+    for interval, values in intervals.items():
+        boot, instance, start, end = interval
+        if len(values) != 1:
+            counts["conflicting"] += 1
+        elif start not in endpoints[boot, instance]:
+            counts["unpaired"] += 1  # the instance was not recorded at the interval's start
+        else:
+            candidates[boot].append((start, end, next(iter(values)), interval in pending))
+    measured, covered_ns, gap_ns = [], 0, 0
+    for boot, times in by_boot.items():
+        cursor = min(times)
+        for start, end, delta, lower in sorted(candidates[boot]):
+            if start < cursor:
+                counts["overlapping"] += 1
+                continue
+            counts["gaps"] += start > cursor
+            gap_ns += start - cursor
+            covered_ns += end - start
+            measured.append(delta)
+            counts["pending"] += lower
+            cursor = end
+        counts["gaps"] += max(times) > cursor
+        gap_ns += max(times) - cursor
+    group = {
+        "session_key": key, "control_mode": "observe_only", "agents": sorted(agents),
+        "identity_scope": _LOCAL_SCOPES[key.partition(":")[0]],
+        "sources": sorted(sources), "evidence": sorted(evidence),
+        "first_sample_utc": min(snapshot["timestamp_utc"] for snapshot, _ in samples),
+        "last_sample_utc": max(snapshot["timestamp_utc"] for snapshot, _ in samples),
+        "instance_keys": sorted({instance for _, instance in instances}),
+        "roots": [{"pid": pid, "start_ticks": start} for pid, start in sorted(roots)[:_SHOWN]],
+        "terminals": sorted(terminals)[:_SHOWN],
+        "cpu_seconds": math.fsum(measured) if measured else None, "cpu_seconds_lower_bound": True,
+        "covered_interval_seconds": covered_ns / 1e9 if measured else None,
+        "max_sampled_rss_bytes": _present(rss, max),
+        "max_sampled_processes": _present(processes, max),
+        "max_sampled_threads": _present(threads, max), "gpu_memory_bytes": None,
+        "coverage": {
+            "samples": len(samples), "verified_samples": counts["verified"],
+            "measured_samples": counts["measured"], "samples_without_cpu": counts["missing_cpu"],
+            "mapping_statuses": dict(statuses), "reasons": dict(reasons),
+            "instances": len(instances), "identity_changed": len(instances) > 1, "root_processes": len(roots),
+            "measured_intervals": len(measured), "intervals_with_unmeasured_members": counts["pending"],
+            "unpaired_intervals": counts["unpaired"], "duplicate_intervals": counts["duplicate"],
+            "conflicting_intervals": counts["conflicting"], "overlapping_intervals": counts["overlapping"],
+            "gaps": counts["gaps"], "gap_seconds": gap_ns / 1e9 if gap_ns or covered_ns else None,
+        },
+    }
+    if labels:
+        # Recorded with --session-labels: the distinct values seen, at most _SHOWN of each kind.
+        group["labels"] = {kind: sorted(labels[kind])[:_SHOWN] for kind in LABELS if labels[kind]}
+    return group
+
+
 def summarize(state_dir: Path, session_key: str | None = None) -> dict:
     """Group existing evidence. Session labels are exact filters and confer no control."""
     evidence = {row["job_id"]: row for row in records.list_runs(state_dir)}
@@ -695,27 +964,33 @@ def summarize(state_dir: Path, session_key: str | None = None) -> dict:
             unassigned.append(job)
         elif session_key is None or key == session_key:
             groups[key].append(job)
-    observations, coverage = _read_log(state_dir, session_key)
+    observations, coverage, labelled = _read_log(state_dir, session_key)
     observed = []
     for key in sorted(observations):
         if key.startswith("unmapped:"):
             # A repeated list index has no identity across snapshots.
             observed.extend(_observed(key, [sample]) for sample in observations[key])
+        elif key.partition(":")[0] in _LOCAL_SCOPES:
+            observed.append(_observed_local(key, observations[key]))
         else:
             observed.append(_observed(key, observations[key]))
     return {
         "schema": "delta-resource/session-report-v1",
+        # 0.9.0, additive: one sentence when the report contains labels, else null.
+        "label_notice": REPORT_LABEL_NOTICE if any("labels" in group for group in observed) else None,
         "declared_sessions": [_declared(key, groups[key]) for key in sorted(groups)],
         "observed_sessions": observed,
         "unassigned_jobs": unassigned if session_key is None else [],
         "coverage": {"manifest_backed_jobs": len(jobs), "unassigned_jobs": len(unassigned),
-                     "observation_log": coverage},
+                     "observation_log": coverage, "labelled_observation_log": labelled},
         "limitations": [
             "Declarations do not verify the agent, provider, model or effort.",
             "Cgroup CPU is the last known counter. Wall spans run from payload start to closeout.",
             "Process samples cover retained intervals only. Nested trees can overlap each other and jobs.",
             "Keep cgroup charges, process observations and independent memory peaks separate.",
             "No provider inference, billing, Windows or external service accounting. Job limits apply per attempt.",
+            "Local session CPU adds census rates over recorded intervals and is a lower bound. "
+            "A new session key is a new session; keys are never joined.",
         ],
     }
 
@@ -724,9 +999,44 @@ def _show(value):
     return str(value) if value is not None and str(value).isprintable() else "unknown"
 
 
+def _rounded(value):
+    # Local CPU seconds are rates times intervals: three decimals in text, full precision in JSON.
+    return _show(None if value is None else round(value, 3))
+
+
+def _render_local(group):
+    c = group["coverage"]
+    roots = ", ".join(str(root["pid"]) for root in group["roots"])
+    if c["root_processes"] > len(group["roots"]):
+        roots += f" and {c['root_processes'] - len(group['roots'])} more"
+    lines = [
+        f"{group['session_key']}  {group['identity_scope']}  source {', '.join(group['sources'])} "
+        f"({', '.join(group['evidence'])})  instances {c['instances']}  "
+        f"{c['measured_samples']}/{c['samples']} measured samples  " + ", ".join(c["mapping_statuses"]),
+        f"  Observed {group['first_sample_utc']} to {group['last_sample_utc']}  root PIDs {roots}"
+        f"  terminals {', '.join(group['terminals']) or 'none'}  identity changed={c['identity_changed']}",
+        f"  CPU seconds {_rounded(group['cpu_seconds'])} (lower bound)  measured intervals {c['measured_intervals']}"
+        f"  covered seconds {_rounded(group['covered_interval_seconds'])}"
+        f"  gaps {c['gaps']} ({_show(c['gap_seconds'])} seconds)",
+        f"  Peak sampled RSS (bytes) {_show(group['max_sampled_rss_bytes'])}"
+        f"  peak processes {_show(group['max_sampled_processes'])}"
+        f"  peak threads {_show(group['max_sampled_threads'])}  GPU unknown",
+        f"  Samples without CPU {c['samples_without_cpu']}  intervals with unmeasured members "
+        f"{c['intervals_with_unmeasured_members']}",
+        f"  Skipped {c['duplicate_intervals']} duplicate, {c['unpaired_intervals']} unpaired, "
+        f"{c['conflicting_intervals']} conflicting, {c['overlapping_intervals']} overlapping intervals",
+    ]
+    if c["reasons"]:
+        lines.append("  " + ", ".join(sorted(c["reasons"])))
+    for kind, values in group.get("labels", {}).items():
+        lines.append(f"  Label {kind}: " + "; ".join(values))
+    return lines
+
+
 def render_summary(summary: dict) -> str:
     """Render known subtotals with their denominators and the boundaries of coverage."""
-    lines = ["Declared sessions | controlled Linux jobs | identity supplied by user"]
+    lines = [summary["label_notice"]] if summary.get("label_notice") else []
+    lines.append("Declared sessions | controlled Linux jobs | identity supplied by user")
     for group in summary["declared_sessions"]:
         coverage = group["coverage"]
         lines.append(f"{group['session_key']}  attempts {group['attempts']}  "
@@ -756,7 +1066,10 @@ def render_summary(summary: dict) -> str:
     lines.append("Observed sessions | read-only sampled processes | no stop authority")
     for group in summary["observed_sessions"]:
         c = group["coverage"]
-        lines.append(f"{group['session_key']}  {group['identity_scope']}  instances {c['instances']}  "
+        if group["identity_scope"] in _LOCAL_SCOPES.values():
+            lines.extend(_render_local(group))
+            continue
+        lines.append(f"{group['session_key']}  {group['identity_scope']}  source orca  instances {c['instances']}  "
                      f"{c['verified_samples']}/{c['samples']} mapped samples  "
                      + ", ".join(c["mapping_statuses"]))
         lines.append(f"  Observed {group['first_sample_utc']} to {group['last_sample_utc']}"
@@ -781,4 +1094,10 @@ def render_summary(summary: dict) -> str:
     lines.append(f"Observation log  present={log['present']}  snapshots {log['snapshots']}"
                  f"  partial {log['partial_snapshots']}  truncated {log['truncated_snapshots']}"
                  f"  malformed lines {log['malformed_lines']}  warnings {log['warnings']}  full={log['log_full']}")
+    labelled = summary["coverage"].get("labelled_observation_log")
+    if labelled and labelled["present"]:
+        lines.append(f"Labelled observation log  snapshots {labelled['snapshots']}"
+                     f"  partial {labelled['partial_snapshots']}  truncated {labelled['truncated_snapshots']}"
+                     f"  malformed lines {labelled['malformed_lines']}  warnings {labelled['warnings']}"
+                     f"  full={labelled['log_full']}  unsupported={labelled['unsupported']}")
     return "\n".join([*lines, *summary["limitations"]])

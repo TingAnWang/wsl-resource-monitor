@@ -11,8 +11,9 @@ import stat
 import threading
 import time
 import tomllib
+from collections import namedtuple
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -53,7 +54,7 @@ class _Rule:
 
 _BUILTINS = tuple(
     _Rule("builtin." + name, name, frozenset([name]), frozenset([name]), frozenset(), "builtin")
-    for name in ("codex", "claude", "gemini", "opencode")
+    for name in ("codex", "claude", "gemini", "opencode", "agy")
 )
 
 
@@ -256,27 +257,56 @@ def _uint(raw):
     return None
 
 
-def _uids(directory):
-    fields = [line.split()[1:] for line in _read(directory, "status", 16384).splitlines()
-              if line.startswith(b"Uid:")]
+def _status(directory):
+    """The four UIDs of one status read, and its NSpid values (see _levels)."""
+    raw = _read(directory, "status", 16384)
+    fields = [line.split()[1:] for line in raw.splitlines() if line.startswith(b"Uid:")]
     if len(fields) != 1 or len(fields[0]) != 4:
         raise ValueError("missing uid")
     ids = tuple(_uint(value) for value in fields[0])
     if any(uid is None or uid >= 2**32 for uid in ids):
         raise ValueError("invalid uid")
-    return ids
+    return ids, _levels(raw)
 
 
-def _namespace(directory):
+def _uids(directory):
+    return _status(directory)[0]
+
+
+def _levels(raw):
+    """The NSpid values of a status record: the task's PID in each PID namespace from the one
+    of this procfs down to its own. None when the line is missing, repeated or malformed.
+    (One scan of the bytes: the line-by-line pass costs more than the UID line's.)"""
+    parts = raw.split(b"\nNSpid:")
+    if len(parts) != 2:
+        return None
+    values = tuple(_uint(value) for value in parts[1].partition(b"\n")[0].split())
+    if not values or any(value is None or value >= 2**31 for value in values):
+        return None
+    return values
+
+
+def _namespace(directory, inferred=None):
+    """The inode of the ns/pid link, or None. When the kernel denies the link (EACCES or
+    EPERM, as for a non-dumpable process): inferred, which the caller sets to the monitor's
+    own namespace only when the NSpid lines place both processes in this procfs's namespace."""
     try:
         with _directory("ns", directory) as ns:
             link = os.readlink("pid", dir_fd=ns)
             match = re.fullmatch(r"pid:\[([0-9]{1,20})\]", link)
             if match and 0 < int(match[1]) < 2**64:
                 return int(match[1])
+    except PermissionError:
+        return inferred
     except OSError:
         pass
     return None
+
+
+def _inferred(host, levels, pid):
+    """host for a process whose NSpid line has exactly one value, equal to its PID: that
+    process is in the PID namespace of this procfs. Otherwise None."""
+    return host if levels == (pid,) else None
 
 
 def _executable(directory):
@@ -313,10 +343,11 @@ def _parse_stat(raw, pid):
     return name, fields, parent, start
 
 
-def _identity(directory, pid):
+def _identity(directory, pid, inferred=None):
     name, fields, parent, start = _parse_stat(_read(directory, "stat"), pid)
     comm = name.decode("utf-8", errors="surrogateescape")
-    identity = (start, comm if _text(comm, 64) else None, _namespace(directory), _executable(directory))
+    identity = (start, comm if _text(comm, 64) else None, _namespace(directory, inferred),
+                _executable(directory))
     return identity, parent, fields
 
 
@@ -370,12 +401,17 @@ def _usage(fields, page_size):
             threads if threads and threads < 2**32 else None)
 
 
-def _sample(root, directory, info, pid, snapshot, rules, page_size):
-    uids = _uids(directory)
+def _sample(root, directory, info, pid, snapshot, rules, page_size, host=None):
+    """One process by the reference checks: (row, gaps, facts). facts is (stat fields, own,
+    PID namespace) for the census; the reference path uses only the row and the gaps. host
+    is _host_namespace for this procfs."""
+    status = _status(directory)
+    uids = status[0]
     own = info.st_uid == os.getuid() and uids == (os.getuid(),) * 4
     if snapshot["scope"] == "user" and not own:
         raise PermissionError
-    identity, parent, fields = _identity(directory, pid)
+    inferred = _inferred(host, status[1], pid)
+    identity, parent, fields = _identity(directory, pid, inferred)
     start, comm, namespace, exe = identity
     gaps = set()
     label, recognition = _recognize(directory, rules, comm, exe, own, gaps)
@@ -383,7 +419,7 @@ def _sample(root, directory, info, pid, snapshot, rules, page_size):
 
     # The directory descriptor pins the original procfs entry. Also verify that
     # its name still resolves to this entry after collecting the optional data.
-    if (_identity(directory, pid)[0] != identity or _uids(directory) != uids
+    if (_identity(directory, pid, inferred)[0] != identity or _status(directory) != status
             or os.fstat(directory).st_uid != info.st_uid
             or not os.path.samestat(info, os.stat(str(pid), dir_fd=root, follow_symlinks=False))):
         raise ProcessLookupError
@@ -407,7 +443,7 @@ def _sample(root, directory, info, pid, snapshot, rules, page_size):
         "agent_label": label, "recognition": recognition, "control_mode": "observe_only",
         "counters": counters, "metrics": metrics,
     }
-    return row, gaps
+    return row, gaps, (fields, own, namespace)
 
 
 def _baseline(previous, snapshot):
@@ -487,6 +523,7 @@ def _samples(root, snapshot, previous, rules, issues):
     coverage = snapshot["coverage"]
     baseline = _baseline(previous, snapshot)
     page_size = _sysconf("SC_PAGE_SIZE")
+    host = _host_namespace(root, _own_namespace(root))
     for pid in _pids(root, issues):
         try:
             with _directory(str(pid), root) as directory:
@@ -494,7 +531,7 @@ def _samples(root, snapshot, previous, rules, issues):
                 if snapshot["scope"] == "user" and info.st_uid != os.getuid():
                     continue
                 coverage["total_seen"] += 1
-                row, gaps = _sample(root, directory, info, pid, snapshot, rules, page_size)
+                row, gaps, _ = _sample(root, directory, info, pid, snapshot, rules, page_size, host)
         except (ProcessLookupError, FileNotFoundError):
             issues.add("process_changed")
             continue
@@ -629,6 +666,100 @@ _REVALIDATE_SECONDS = 30
 _MEASURED_GAPS = frozenset(name + "_unavailable"
                            for name in ("rss", "threads", "cpu_ticks", "read_bytes", "write_bytes"))
 _REIDENTIFY = object()
+_PTS_MAJOR = 136  # UNIX98_PTY_SLAVE_MAJOR: every /dev/pts/N is device (136, N), N < 2**20
+_NS_LINK = re.compile(r"pid:\[([0-9]{1,20})\]")
+# Census issues that can leave a sampled tree without some of its processes. An exit during
+# the scan (process_changed) is not one: a process that is gone is no longer anyone's member.
+_VIEW_GAPS = frozenset(("directory_limit", "pid_limit", "process_unreadable"))
+
+ViewEntry = namedtuple("ViewEntry", (
+    "pid", "ppid", "start_ticks", "process_key", "user", "pid_namespace",
+    "agent_label", "recognition_status", "recognition_source",
+    "cpu_percent_one_core", "cpu_percent_machine", "rss_bytes", "threads_count",
+    "read_bytes", "write_bytes", "terminal"))
+ViewEntry.__doc__ = """One process as the census sampled it in one observation. Immutable.
+
+pid, ppid, start_ticks (stat field 22) and process_key are the census's identity of the
+instance. user: the process passed the user-scope rule (directory owner and all four UIDs
+are this user's; always true in user scope). pid_namespace: inode of its PID namespace, from
+its ns/pid link. When the kernel denies that link (EACCES or EPERM, as for a non-dumpable
+process), it is inferred from the NSpid line of the status record the identification reads:
+exactly one value, equal to the PID, while the monitor's own NSpid line also has exactly one
+value, gives the monitor's own namespace inode. None otherwise. agent_label,
+recognition_status (matched, ambiguous, unavailable, none) and recognition_source (builtin,
+custom or None) as in the published rows.
+cpu_percent_one_core and cpu_percent_machine: the census's per-process rates, None until
+two comparable readings exist. rss_bytes, threads_count, read_bytes and write_bytes (the
+cumulative storage counters of /proc/PID/io): None when unavailable. terminal: "pts/N" for
+a Unix 98 pseudo-terminal as the controlling terminal, otherwise None."""
+
+
+@dataclass(frozen=True, slots=True)
+class CensusView:
+    """Every process one census observation sampled, not only the published rows.
+
+    entries: ViewEntry tuples in ascending PID order. boot_id is None when the observation
+    failed (and entries is empty). monotonic_ns is the observation's snapshot clock;
+    boot_ns the CLOCK_BOOTTIME reading at the end of the scan, in nanoseconds (process start
+    ticks count on the same clock), or None. pid_namespace is the monitor's own PID
+    namespace inode, or None when unreadable. complete is False when the PID listing was
+    capped or a process of the scope could not be read, so some process may be missing;
+    reasons lists the census's issue codes for the observation.
+    """
+
+    boot_id: str | None
+    scope: str
+    monotonic_ns: int
+    boot_ns: int | None
+    clock_ticks_per_second: int | None
+    logical_cpus: int | None
+    pid_namespace: int | None
+    complete: bool
+    reasons: tuple
+    entries: tuple
+
+
+def _terminal(raw):
+    """stat field 7 (tty_nr, the kernel's new_encode_dev of the controlling terminal) as
+    "pts/N" for a Unix 98 pseudo-terminal slave; None for no terminal or any other device."""
+    if len(raw) <= 10 and raw.isdigit():
+        value = int(raw)
+    elif raw[:1] == b"-" and len(raw) <= 11 and raw[1:].isdigit():
+        value = 2**32 - int(raw[1:])  # printed as an int: minors from 2**19 up are negative
+    else:
+        return None
+    if not 0 < value < 2**32:
+        return None
+    major, minor = (value >> 8) & 0xFFF, (value & 0xFF) | ((value >> 12) & 0xFFF00)
+    return f"pts/{minor}" if major == _PTS_MAJOR else None
+
+
+def _own_namespace(root):
+    """The monitor's own PID namespace inode through the procfs root descriptor, or None."""
+    try:
+        match = _NS_LINK.fullmatch(os.readlink("self/ns/pid", dir_fd=root))
+    except OSError:
+        return None
+    return int(match[1]) if match and 0 < int(match[1]) < 2**64 else None
+
+
+def _host_namespace(root, own):
+    """own (the monitor's namespace inode) when the monitor's own status through the procfs
+    root shows exactly one NSpid value, so the monitor is in the PID namespace of this procfs;
+    otherwise None. The namespace given to a process whose ns/pid link the kernel denies and
+    whose own NSpid line places it in that namespace as well."""
+    try:
+        levels = _levels(_read(root, "self/status", 16384))
+    except (OSError, ValueError):
+        return None
+    return own if levels is not None and len(levels) == 1 else None
+
+
+def _boot_clock():
+    try:
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return None
 
 
 class _Exhausted(Exception):
@@ -687,11 +818,11 @@ class _Entry:
     __slots__ = (
         # identity, fixed between re-identifications
         "pid", "name", "stat_fd", "io_fd", "dir_id", "dir_uid", "start", "signature", "due",
-        "key", "uid", "rank", "identity", "gaps",
+        "key", "uid", "rank", "identity", "gaps", "own", "namespace",
         # rate baseline: the previous read of this instance
         "base", "base_t", "base_cpu", "base_read", "base_write", "base_hz", "base_cpus",
-        # values of the current observation
-        "ppid", "state", "cpu", "read", "write", "rss", "threads",
+        # values of the current observation (tty: stat field 7 as read, for the view)
+        "ppid", "state", "cpu", "read", "write", "rss", "threads", "tty",
         "cpu_rate", "machine", "read_rate", "write_rate", "rate_gaps",
     )
 
@@ -731,7 +862,9 @@ def _io_rate(entry):
 def _select(samples, cap):
     """Agents first; then half of the remaining rows by CPU rate, a quarter by RSS,
     an eighth by storage I/O rate, and the rest by lowest PID. Unknown values rank
-    last and ties go to the lower PID. Rows are returned in reference order."""
+    last and ties go to the lower PID. Rows are returned in reference order: by rank
+    (matched, ambiguous, other), then PID. Census.recognised() relies on that order
+    (tests/test_census_recognised.py pins it in every branch)."""
     def order(entry):
         return entry.rank, entry.pid
 
@@ -792,6 +925,7 @@ class Census:
     a process runs the reference checks and equals the reference row field for
     field. Rates come from the census's own per-process baselines, for every
     sampled process. coverage additionally carries totals and omitted sums (see _totals).
+    view() describes every process the latest observation sampled (see CensusView).
     Use one census from one thread at a time; close() releases every descriptor.
     """
 
@@ -807,6 +941,11 @@ class Census:
         self._open = set()  # every kept descriptor, closed only through _release
         self._entries = {}
         self._origin = None  # procfs identity and boot ID that the entries belong to
+        self._namespace = None  # the monitor's own PID namespace, read once per origin
+        self._host = None  # _host_namespace, read with it
+        self._latest = None  # what view() describes: the latest observation's samples
+        self._view = None  # built on the first view() call after that observation
+        self._recognised = None  # see recognised()
         self._closed = False
         self._hz = self._cpus = self._page_size = None
         self._limit = self._budget = _descriptor_budget()
@@ -841,6 +980,57 @@ class Census:
                 self._discard()
                 raise
 
+    def view(self):
+        """A CensusView of every process the latest observation sampled, or None before the
+        first observation and after reset(). It is immutable: a view stays as it was when
+        later observations run. Built on the first call after an observation, without any
+        system call; the census reads nothing for it."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("process census is closed")
+            if self._view is None and self._latest is not None:
+                self._view = self._build_view()
+            return self._view
+
+    def outline(self):
+        """The latest observation's CensusView without its entries (entries is empty), or None
+        when view() is None. Constant time and no system call: what a caller needs when
+        recognised() is False, because then the full view holds no agent."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("process census is closed")
+            if self._view is not None:
+                return _replace(self._view, entries=())
+            return None if self._latest is None else self._build_view(entries=False)
+
+    def recognised(self):
+        """Whether the latest observation sampled a process recognised as exactly one agent
+        (recognition status matched). Constant time: the selection already puts such processes
+        first. None before the first observation, after reset() and after a failed one."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("process census is closed")
+            return self._recognised
+
+    def _build_view(self, entries=True):
+        boot, scope, monotonic_ns, hz, cpus, samples, issues, boot_ns = self._latest
+        make, terminal = tuple.__new__, _terminal
+        samples, entries = (samples if entries else ()), []
+        for entry in samples:
+            identity = entry.identity
+            recognition = identity["recognition"]
+            tty = entry.tty
+            entries.append(make(ViewEntry, (
+                entry.pid, entry.ppid, entry.start, entry.key, entry.own, entry.namespace,
+                identity["agent_label"], recognition["status"], recognition["source"],
+                entry.cpu_rate, entry.machine, entry.rss, entry.threads, entry.read, entry.write,
+                None if tty == b"0" else terminal(tty))))
+        return CensusView(
+            boot_id=boot, scope=scope, monotonic_ns=monotonic_ns, boot_ns=boot_ns if boot else None,
+            clock_ticks_per_second=hz, logical_cpus=cpus, pid_namespace=self._namespace if boot else None,
+            complete=bool(boot) and not issues & _VIEW_GAPS,
+            reasons=tuple(sorted(issues - {"row_limit", "partial_samples"})), entries=tuple(entries))
+
     def reset(self):
         """Forget every baseline and kept descriptor. The next observation starts from scratch."""
         with self._lock:
@@ -873,7 +1063,8 @@ class Census:
 
     def _discard(self):
         self._entries = {}
-        self._origin = None
+        self._origin = self._namespace = self._host = self._latest = self._view = None
+        self._recognised = None
         for fd in list(self._open):
             self._release(fd)
         self._budget = self._limit
@@ -912,6 +1103,7 @@ class Census:
         return kept
 
     def _observe(self):
+        self._latest = self._view = None
         issues = set()
         snapshot = _new_snapshot(self._scope)
         coverage = snapshot["coverage"]
@@ -921,7 +1113,7 @@ class Census:
         # A shortage lowers the budget for the rest of one observation only, so the
         # census tries again (once) at the next one instead of staying transient.
         self._budget = self._limit
-        samples = []
+        samples, boot_ns = [], None
         try:
             with _directory(self._proc_root, scan=True) as root:
                 info = os.fstat(root)
@@ -934,7 +1126,11 @@ class Census:
                     if origin != self._origin:
                         self._discard()  # another procfs or boot: nothing carries over
                         self._origin = origin
+                        # Fixed for the life of a process: read once per origin.
+                        self._namespace = _own_namespace(root)
+                        self._host = _host_namespace(root, self._namespace)
                     samples = self._scan(root, snapshot, issues)
+                    boot_ns = _boot_clock()
                     try:
                         same_boot = snapshot["boot_id"] == _boot(root)
                     except (OSError, ValueError):
@@ -954,6 +1150,8 @@ class Census:
         if len(samples) > _MAX_ROWS:
             issues.add("row_limit")
         chosen = _select(samples, _MAX_ROWS)
+        # _select orders the rows by rank (matched first), so the first row tells.
+        self._recognised = None if failed else bool(chosen) and chosen[0].rank == 0
         snapshot["processes"] = [_materialize(entry) for entry in chosen]
         _finish(snapshot, issues)
         if failed:
@@ -963,6 +1161,9 @@ class Census:
             listed = {entry.pid for entry in chosen}
             coverage["totals"] = _totals(samples)
             coverage["omitted"] = _totals([entry for entry in samples if entry.pid not in listed])
+        # Values, not the returned snapshot, which the caller may change.
+        self._latest = (None if failed else snapshot["boot_id"], snapshot["scope"], snapshot["monotonic_ns"],
+                        self._hz, self._cpus, samples, frozenset(issues), boot_ns)
         return snapshot
 
     def _scan(self, root, snapshot, issues):
@@ -1048,7 +1249,8 @@ class Census:
             if raw is not None and len(raw) <= _READ_LIMIT:
                 read, write = _io_values(raw)
         cpu, rss, threads = _usage(fields, self._page_size)
-        self._record(entry, t, parent, fields[0].decode("ascii"), cpu, read, write, rss, threads)
+        self._record(entry, t, parent, fields[0].decode("ascii"), cpu, read, write, rss, threads,
+                     fields[4])
         return entry
 
     def _identify(self, root, pid, previous, snapshot, issues):
@@ -1084,7 +1286,8 @@ class Census:
                             self._release(io_fd)
                             stat_fd = io_fd = before = None
                     t = time.monotonic_ns()
-                    row, gaps = _sample(root, directory, info, pid, snapshot, self._rules, self._page_size)
+                    row, gaps, (fields, own, namespace) = _sample(
+                        root, directory, info, pid, snapshot, self._rules, self._page_size, self._host)
                     signature = None
                     if stat_fd is not None:
                         after = _kept_stat(stat_fd, pid)
@@ -1110,6 +1313,7 @@ class Census:
             entry.identity = {key: row[key] for key in ("comm", "exe_basename", "agent_label", "recognition")}
             entry.rank = {"matched": 0, "ambiguous": 1}.get(row["recognition"]["status"], 2)
             entry.gaps = frozenset(gaps - _MEASURED_GAPS)
+            entry.own, entry.namespace = own, namespace
             entry.base = "baseline"
             entry.due = self._next_due(previous, t, pid)
             if previous is not None:
@@ -1124,7 +1328,7 @@ class Census:
             stat_fd = io_fd = None  # adopted
             counters, metrics = row["counters"], row["metrics"]
             self._record(entry, t, row["ppid"], row["state"], counters["cpu_ticks"], counters["read_bytes"],
-                         counters["write_bytes"], metrics["rss_bytes"], metrics["threads_count"])
+                         counters["write_bytes"], metrics["rss_bytes"], metrics["threads_count"], fields[4])
             return entry
         finally:
             self._release(stat_fd)
@@ -1148,13 +1352,14 @@ class Census:
                 info = os.fstat(directory)  # of a directory descriptor: the live owner
                 if (info.st_dev, info.st_ino) != entry.dir_id or info.st_uid != entry.dir_uid:
                     return False
-                uids = _uids(directory)
+                uids, levels = _status(directory)
                 own = info.st_uid == me and uids == (me,) * 4
                 if self._scope == "user" and not own:
                     return False
                 comm = name.decode("utf-8", errors="surrogateescape")
                 comm = comm if _text(comm, 64) else None
-                namespace, exe = _namespace(directory), _executable(directory)
+                namespace = _namespace(directory, _inferred(self._host, levels, pid))
+                exe = _executable(directory)
                 gaps = set()
                 label, recognition = _recognize(directory, self._rules, comm, exe, own, gaps)
                 if entry.io_fd is None and len(self._open) < self._budget:
@@ -1173,7 +1378,8 @@ class Census:
         return (after[3] == entry.start and _exec_signature(after[0], after[1]) == entry.signature
                 and hashlib.sha256(str(binding).encode("ascii")).hexdigest() == entry.key
                 and exe == entry.identity["exe_basename"] and label == entry.identity["agent_label"]
-                and recognition == entry.identity["recognition"] and gaps == entry.gaps)
+                and recognition == entry.identity["recognition"] and gaps == entry.gaps
+                and own == entry.own)
 
     def _same_instance(self, previous, entry):
         """Whether a re-identified process may continue the previous rate baseline."""
@@ -1208,11 +1414,11 @@ class Census:
         # discovered together are not all revalidated in one tick.
         return self._period * ((pid * 2654435761) % 2**32) // 2**32
 
-    def _record(self, entry, t, ppid, state, cpu, read, write, rss, threads):
+    def _record(self, entry, t, ppid, state, cpu, read, write, rss, threads, tty):
         """Store this observation and its rates. The rules mirror _rates."""
         hz, cpus = self._hz, self._cpus
         entry.ppid, entry.state, entry.cpu, entry.read, entry.write = ppid, state, cpu, read, write
-        entry.rss, entry.threads = rss, threads
+        entry.rss, entry.threads, entry.tty = rss, threads, tty
         entry.cpu_rate = entry.machine = entry.read_rate = entry.write_rate = None
         if entry.base is not None:
             entry.rate_gaps = (entry.base,)

@@ -17,6 +17,11 @@ from unittest import mock
 
 from delta_resource import backend, cli, config, records, runner
 
+try:
+    from .test_capabilities import agent_directory_guard
+except ImportError:
+    from test_capabilities import agent_directory_guard
+
 TOOL = str(Path(__file__).resolve().parents[1] / "bin/wsl-resource")
 JOB_ID = "0123456789abcdef" * 2
 SMALL = [
@@ -144,7 +149,11 @@ class CoreTests(unittest.TestCase):
 
     def test_doctor_reports_manager_unavailable(self):
         host = {"systemd_pid1": True, "cgroup_v2": True}
-        with mock.patch.object(cli.monitor, "probe_host", return_value=host), \
+        # Doctor also looks for the Orca CLI and the agents' session directories: fixtures here.
+        agents = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with agent_directory_guard(), mock.patch.object(cli.monitor, "probe_host", return_value=host), \
+                mock.patch.dict(os.environ, ORCA_CLI_COMMAND=str(agents / "orca"), CLAUDE_CONFIG_DIR=str(agents / "claude"),
+                                CODEX_HOME=str(agents / "codex")), \
                 mock.patch.object(backend, "show", side_effect=backend.ManagerError("unreachable")):
             result = cli.doctor()
         self.assertFalse(result["preflight_ok"])

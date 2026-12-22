@@ -2151,6 +2151,45 @@ test("unlisted processes show their count and sums; lower bounds, null sums and 
   assert.doesNotMatch($("processScope").textContent + notice(), /All sampled|not listed|Totals/);
 });
 
+test("expected process gaps are quiet notes once the server classifies its census; failures stay warnings", async () => {
+  // A 0.9.0 census: the table stops at its row cap, the totals cover every sampled process,
+  // three processes have readings the kernel withholds. Rule 13: counts and notes, no warning.
+  const capped = (sequence, discovery = {}, extra = {}) => processFrame(sequence, sampleProcesses, {
+    truncated: true, total_seen: 700, sampled: 700, returned: 4,
+    totals: sums(700, 230.5, 12 * 1024 * MiB, 1204, { cpu_percent_one_core: 12 }),
+    omitted: sums(696, 12.5, 1.5 * 1024 * MiB, 340, { cpu_percent_one_core: 40 }),
+    notes: ["Showing 4 of 700 sampled processes; the totals cover all of them.",
+      "3 listed processes have readings that the kernel does not let this user read."],
+    expected_gaps: { not_returned: 696, exited_during_scan: false, readings_withheld: 3, rate_pending: 0 },
+    ...discovery
+  }, extra);
+  const { $, next } = await dashboard(capped(1));
+  assert.equal($("status").textContent, "Live · Connected");
+  assert.equal($("processNotice").hidden, true);
+  assert.equal($("processNotes").hidden, false);
+  assert.equal($("processNotes").textContent, "Showing 4 of 700 sampled processes; the totals cover all of them. " +
+    "3 listed processes have readings that the kernel does not let this user read. " +
+    "696 processes not listed: CPU at least 12.5% / core (40 not measured) · RSS 1.5 GiB · Threads 340.");
+  // A selected process's own notes describe its readings: neutral, never the warning box.
+  $("processSearch").scrub("wrapper");
+  assert.equal($("explain").textContent, "Several rules matched.");
+  assert.equal($("coverage").textContent, "");
+  // A real failure is still a warning, beside the quiet notes.
+  await next(capped(2, { status: "partial", coverage: ["Process discovery reached its bounded sampling limit."] },
+    { sampling: { status: "partial", age_seconds: 0, warnings: ["Generic process observations are incomplete."] } }));
+  assert.match($("status").textContent, /Partial/);
+  assert.equal($("processNotice").textContent, "Partial coverage. Process discovery reached its bounded sampling limit.");
+  assert.match($("processNotes").textContent, /^Showing 4 of 700.*696 processes not listed/);
+  // A census the server did not classify (a snapshot without issue codes, or a server before
+  // 0.9.0) keeps the earlier warning for the truncated table.
+  await next(capped(3, { expected_gaps: null, notes: [] }));
+  assert.match($("processNotice").textContent, /^Truncated list\. 696 processes not listed: CPU at least 12\.5%/);
+  assert.equal($("processNotes").hidden, true);
+  await next(capped(4, { expected_gaps: undefined, notes: undefined }));
+  assert.match($("processNotice").textContent, /^Truncated list\. 696 processes not listed/);
+  assert.equal($("processNotes").hidden, true);
+});
+
 test("agents waiting for confirmation are recognised by reason code, by the sentence only without codes", async () => {
   const row = (id, reasons, coverage) => ({ id, instance_key: null, name: "claude " + id, mapping_status: "unavailable",
     metrics: { cpu_percent_one_core: null, memory_bytes: null }, coverage, ...(reasons && { reasons }) });
@@ -2686,4 +2725,794 @@ test("snapshot authentication loss invalidates an outstanding status read", asyn
   assert.equal($("limitStop").disabled, true);
   assert.equal($("limitAll").disabled, true);
   assert.equal(posts().length, 0);
+});
+
+// Session rows of a 0.9.0 server (dashboard._sessions, dashboard._local_row) and its
+// session_discovery block. Every value is synthetic.
+const sessionMetrics = (cpu = 12.5, memory = 300 * MiB) => ({
+  cpu_percent_one_core: cpu, cpu_percent_machine: cpu / 8, memory_bytes: memory, memory_peak_bytes: null,
+  swap_bytes: null, tasks: 40, processes: 3, cpu_usage_seconds: null, throttled_periods: null,
+  throttled_seconds: null, oom_kills: null, pids_limit_hits: null
+});
+function localRow(id, extra = {}) {
+  return {
+    id, instance_key: "k-" + id, agent: "claude", name: "claude " + id.split(":")[1].slice(0, 12),
+    mapping_status: "verified", control_mode: "observe_only", metrics: sessionMetrics(), coverage: [], reasons: [],
+    source: "agent_file", evidence: "claude_session_file", root_pid: 4242, terminal: "pts/3", age_seconds: 7384.2,
+    nested_agents: 0, missing: { cpu_percent_one_core: 0, memory_bytes: 0, tasks: 0 }, ...extra
+  };
+}
+const claudeRow = (extra = {}) => localRow("claude:7d41c3b0-1f2a-4c3b-9d8e-0123456789ab", extra);
+const treeRow = (pid, agent = "gemini", extra = {}) => localRow("tree:" + agent + ":" + String(pid).padStart(32, "0"), {
+  agent, name: agent + " pid " + pid, mapping_status: "unmapped", source: "process_tree", evidence: "process_tree",
+  root_pid: pid, terminal: "pts/4", reasons: ["no_session_identity"],
+  coverage: ["No session identity; showing the process tree."], ...extra
+});
+const multipleRow = (extra = {}) => localRow("tree:codex:" + "5".repeat(32), {
+  agent: "codex", name: "codex pid 5100", mapping_status: "ambiguous", evidence: "codex_rollout_descriptor",
+  root_pid: 5100, terminal: "pts/5", sessions_count: 3, reasons: ["multiple_sessions"],
+  coverage: ["This process serves several sessions; their use cannot be separated."], ...extra
+});
+const orcaRow = (extra = {}) => ({
+  id: "orca:e1112d29-0a3b-4c5d", instance_key: "orca-key", agent: "claude", name: "claude e1112d29-0a3",
+  mapping_status: "verified", control_mode: "observe_only", metrics: sessionMetrics(20, 500 * MiB), coverage: [],
+  reasons: [], source: "orca", evidence: "orca_pane_and_procfs", root_pid: 900, ...extra
+});
+const sourceStates = (states = {}) => Object.fromEntries(Object.entries({
+  orca: ["disabled", 0], claude: ["working", 1], codex: ["disabled", 0], process_tree: ["working", 0], ...states
+}).map(([name, [state, rows]]) => [name, { enabled: state !== "disabled", state, rows }]));
+const noRoots = { seen: 0, shown: 0, orca: 0, settling: 0, held: 0, hidden: 0, truncated: 0, invalid: 0, nested: 0, excluded: 0 };
+function sessionsFrame(sequence, sessions, discovery = {}, extra = {}) {
+  return frame(sequence, {
+    session_sampling: {
+      sequence, timestamp_utc: frame(sequence).timestamp_utc, status: "ok", interval_seconds: 2, age_seconds: 0,
+      warnings: [], consecutive_failures: 0, retry_after_seconds: null, metadata_status: "disabled",
+      metadata_sequence: 0, metadata_age_seconds: null, metadata_interval_seconds: 30
+    },
+    session_discovery: {
+      status: "ok", sources: sourceStates(), rows: sessions.length,
+      roots: { ...noRoots, seen: sessions.length, shown: sessions.length }, labels: [], notes: [], coverage: [],
+      ...discovery
+    },
+    sessions, ...extra
+  });
+}
+const rowText = ($, name) => $("rows").children.find(tr => tr.textContent.includes(name))?.textContent;
+const selectRow = ($, name) => $("rows").children.find(tr => tr.textContent.includes(name)).cells[0].firstChild.click();
+
+test("session rows name their source, state and terminal; a tree-only row is an ordinary measured row", async () => {
+  const { $ } = await dashboard(sessionsFrame(1, [orcaRow(), claudeRow(), multipleRow(), treeRow(5000)]));
+  $("sessions").click();
+  assert.equal($("rows").children.length, 4);
+  assert.equal(rowText($, "claude e1112d29"), "claude e1112d29-0a3Orca · verified20%500 MiB");
+  assert.equal(rowText($, "claude 7d41c3b0"), "claude 7d41c3b0-1f2Agent record · verified · pts/312.5%300 MiB");
+  assert.equal(rowText($, "codex pid 5100"), "codex pid 5100Agent record · ambiguous, 3 sessions · pts/512.5%300 MiB");
+  // By design: no session ID, its own measurements, no warning word anywhere in the row.
+  assert.equal(rowText($, "gemini pid 5000"), "gemini pid 5000Process tree only · no session ID · pts/412.5%300 MiB");
+  assert.doesNotMatch($("rows").textContent, /unmapped|Observe only|Orca · (?!verified)/);
+  selectRow($, "gemini pid 5000");
+  assert.equal($("charts").hidden, false, "a tree-only row has charts: its sums are kernel facts");
+  assert.match($("cpuChart").textContent, /12\.5%/);
+  assert.match($("memoryChart").textContent, /300 MiB/);
+  assert.equal($("rows").children.find(tr => tr.textContent.includes("gemini")).cells[0].firstChild.title,
+    "tree:gemini:" + "0".repeat(28) + "5000");
+});
+
+test("labels are the readable name, set as text: markup stays literal and a long label is whole on hover", async () => {
+  const markup = "<img src=x onerror=alert(1)>";
+  const long = "a-very-long-session-name-that-the-list-cannot-show-in-one-line-x";
+  const { $, next } = await dashboard(sessionsFrame(1, [
+    claudeRow({ labels: { name: markup, directory: "<b>dir</b>" } }),
+    treeRow(5000, "gemini", { labels: { directory: long } }),
+    treeRow(5001, "gemini", { labels: { directory: long } })
+  ], { labels: ["directory", "name"] }));
+  $("sessions").click();
+  const rows = $("rows").children;
+  const strong = tr => tr.cells[0].firstChild.descendants().find(el => el.tag === "strong").textContent;
+  assert.equal(strong(rows[0]), markup);
+  assert.equal(rows[0].cells[0].firstChild.descendants().find(el => el.tag === "small").textContent,
+    "claude in <b>dir</b> · Agent record · verified · pts/3 · PID 4242");
+  assert.ok(rows[0].descendants().some(el => el.tag === "bdi" && el.textContent === "<b>dir</b>"));
+  assert.ok($("rows").descendants().every(el => !["img", "b", "script", "a"].includes(el.tag)));
+  // The session name first; the directory beside it; the whole label in the name's tooltip and the inspector.
+  assert.equal(rows[0].cells[0].firstChild.descendants().find(el => el.tag === "strong").title, markup);
+  assert.equal($("name").textContent, markup);
+  assert.equal($("name").descendants().length, 1);
+  // Two rows with the same label differ by root PID; the whole label is in the tooltip.
+  assert.equal(strong(rows[1]), long);
+  assert.match(rows[1].textContent, /gemini · Process tree only · no session ID · pts\/4 · PID 5000/);
+  assert.match(rows[2].textContent, /PID 5001/);
+  assert.equal(rows[1].cells[0].firstChild.descendants().find(el => el.tag === "strong").title, long);
+  // Without labels the generated name stays, with no agent prefix and no PID beyond its own.
+  await next(sessionsFrame(2, [claudeRow(), treeRow(5000)]));
+  assert.equal(rowText($, "claude 7d41c3b0"), "claude 7d41c3b0-1f2Agent record · verified · pts/312.5%300 MiB");
+});
+
+test("local sums with members that lack a value are lower bounds; Orca rows and full sums are not", async () => {
+  const { $, next } = await dashboard(sessionsFrame(1, [
+    claudeRow({ missing: { cpu_percent_one_core: 2, memory_bytes: 1, tasks: 1 }, reasons: ["partial_baseline", "missing_counters"] }),
+    treeRow(5000, "gemini", { missing: null, reasons: ["no_session_identity", "partial_baseline"] }),
+    orcaRow({ reasons: ["partial_baseline"] })
+  ]));
+  $("sessions").click();
+  assert.match(rowText($, "claude 7d41c3b0"), /≥ 12\.5%≥ 300 MiB$/);
+  assert.match(rowText($, "gemini pid 5000"), /≥ 12\.5%300 MiB$/, "partial_baseline without counts: CPU only");
+  assert.match(rowText($, "claude e1112d29"), /verified20%500 MiB$/, "on an Orca row the code means no rate, not a bound");
+  await next(sessionsFrame(2, [claudeRow({ metrics: sessionMetrics(null, null), missing: { cpu_percent_one_core: 3,
+    memory_bytes: 3, tasks: 3 } })]));
+  assert.match(rowText($, "claude 7d41c3b0"), /pts\/3——$/, "an unknown sum is a dash, never a bound");
+});
+
+test("frames from an older server and unknown values from a newer one keep every row readable", async () => {
+  // 0.8.0: no source, evidence, terminal or labels; every row is an Orca row.
+  const legacy = { ...session(10), reasons: [] };
+  const { $, next } = await dashboard(orcaFrame(1, 1, {}, { sessions: [legacy] }));
+  assert.equal(rowText($, "codex 1234"), "codex 1234Orca · Observe only · verified10%64 MiB");
+  // A newer server: unknown source, evidence, state and malformed fields.
+  await next(sessionsFrame(2, [
+    localRow("lock:1", { name: "agy 1", agent: "agy", source: "agy_lock_file", evidence: "agy_lock", mapping_status: "pending",
+      terminal: 7, root_pid: "4242", labels: "not-an-object", missing: [], nested_agents: -1, reasons: ["future_code", 3] }),
+    localRow("tree:x:" + "1".repeat(32), { name: "custom pid 77", source: null, evidence: null, mapping_status: "unmapped",
+      labels: { name: 42, directory: "" }, reasons: null })
+  ]));
+  $("sessions").click();
+  assert.equal(rowText($, "agy 1"), "agy 1Other source · pending12.5%300 MiB");
+  assert.equal(rowText($, "custom pid 77"), "custom pid 77Other source · unmapped · pts/312.5%300 MiB");
+});
+
+const paragraphTexts = el => el.children.map(p => p.textContent);
+const reasonSentence = code => ({
+  no_session_identity: "No session ID: the monitor reads session records only from Claude Code and, when switched on, " +
+    "Codex, and has none for this process. The readings do not depend on it.",
+  agent_file_unreadable: "The agent's session record could not be read safely, so the row shows the process tree. " +
+    "Check that the agent's configuration directory belongs to you and is not writable by others."
+})[code];
+const trustSentence = /^A session record is the agent's own statement: the checks guard against accidents, such as a reused PID or a record left by a crashed process, not against a program of your user that wants to mislead\.$/;
+
+test("the inspector says what was checked for each source and evidence, with the trust statement for agent records", async () => {
+  const codex = localRow("codex:019a2b3c-4d5e", { agent: "codex", name: "codex 019a2b3c-4d5", evidence: "codex_rollout_descriptor",
+    terminal: null, nested_agents: 2 });
+  const terminalOnly = orcaRow({ id: "terminal:term_abc", name: "codex abc", evidence: "orca_terminal_and_procfs", root_pid: 901 });
+  const listed = orcaRow({ id: "orca:gone", name: "claude gone", mapping_status: "unavailable", evidence: "orca_metadata",
+    root_pid: null, metrics: sessionMetrics(null, null), reasons: ["no_local_root"], coverage: ["No matching local process."] });
+  const { $ } = await dashboard(sessionsFrame(1, [claudeRow(), codex, multipleRow(), treeRow(5000), orcaRow(), terminalOnly, listed]));
+  $("sessions").click();
+  const shown = name => {
+    selectRow($, name);
+    return { explain: paragraphTexts($("explain")), warning: $("coverage").textContent };
+  };
+  let view = shown("claude 7d41c3b0");
+  assert.equal(view.explain[0], "The session ID comes from Claude Code's own session record and was cross-checked " +
+    "against this exact process: the same PID, start time and PID namespace.");
+  assert.match(view.explain[1], trustSentence);
+  assert.equal(view.explain.length, 2);
+  assert.equal(view.warning, "");
+  assert.equal($("context").textContent.split("  /  ").slice(0, 3).join(" | "),
+    "Mapping · verified | Source · Claude Code session record | Running 2 h 3 min");
+  assert.equal($("metrics").textContent, "Threads40Processes3Root PID4242Terminalpts/3");
+  assert.equal($("ids").textContent, "Session claude:7d41c3b0-1f2a-4c3b-9d8e-0123456789ab");
+  view = shown("codex 019a2b3c");
+  assert.match(view.explain[0], /^The session ID comes from the conversation file this Codex process keeps open and was cross-checked/);
+  assert.match(view.explain[1], trustSentence);
+  assert.equal(view.explain[2], "Includes 2 other agent processes started inside it.");
+  assert.equal($("metrics").textContent, "Threads40Processes3Root PID4242", "no terminal, no terminal cell");
+  view = shown("codex pid 5100");
+  assert.deepEqual(view.explain, [
+    "The agent's own record was read, but it does not give this process exactly one session of its own, so the row has no session ID.",
+    view.explain[1],
+    "This process serves 3 sessions at once, so their use cannot be told apart: the readings cover all of them and the row has no session ID."]);
+  assert.match(view.explain[1], trustSentence);
+  assert.equal(view.warning, "", "several sessions in one process is not a failure");
+  assert.match($("context").textContent, /Mapping · ambiguous, 3 sessions  \/  Source · Codex conversation file/);
+  assert.match($("ids").textContent, /^Row tree:codex:/);
+  view = shown("gemini pid 5000");
+  assert.deepEqual(view.explain, [
+    "Only the process tree is known: this agent process and everything it started, as the kernel lists them. The row has no session ID.",
+    "No session ID: the monitor reads session records only from Claude Code and, when switched on, Codex, and has none for this process. The readings do not depend on it."]);
+  assert.equal(view.warning, "", "a tree-only row is not a warning");
+  assert.match($("context").textContent, /^Mapping · no session ID  \/  Source · Process tree only  \/  Running 2 h 3 min/);
+  view = shown("claude e1112d29");
+  assert.deepEqual(view.explain, ["Orca's mapping was verified: the agent in this Orca terminal pane is this exact process tree, " +
+    "checked in the kernel's process table."]);
+  assert.equal($("metrics").textContent, "Threads40Processes3Root PID900");
+  assert.doesNotMatch($("context").textContent, /Running/, "Orca rows carry no age");
+  view = shown("codex abc");
+  assert.deepEqual(view.explain, ["Orca's terminal was verified against this exact process tree. Orca gave no session ID, " +
+    "so the row is named after its terminal."]);
+  view = shown("claude gone");
+  assert.deepEqual(view.explain, [
+    "Orca lists this session, but no process on this machine is verified for it in this observation, so it has no readings.",
+    "Orca lists this session, but no matching agent process runs on this machine. It may have ended or run elsewhere."]);
+  assert.equal(view.warning, "");
+});
+
+// Every code dashboard._REASONS can send (tests/test_dashboard_frontend.py checks this list against
+// the server), and the ones that are failures of the monitor under contract rule 13.
+const serverReasons = ["cpu_baseline", "membership_changed", "member_changed", "cpu_reset", "cpu_count_unavailable",
+  "instance_changed", "partial_baseline", "missing_counters", "nested_overlap", "member_limit", "metadata_incomplete",
+  "census_incomplete", "no_local_root", "identity_conflict", "unreadable_identity", "terminal_inactive",
+  "pid_namespace_mismatch", "metadata_stale", "no_session_identity", "agent_file_settling", "agent_file_stale",
+  "agent_file_unreadable", "agent_file_unsupported", "multiple_sessions"];
+const failureCodes = new Set(["agent_file_unreadable", "agent_file_unsupported", "identity_conflict", "census_incomplete",
+  "member_limit", "missing_counters", "metadata_incomplete", "unreadable_identity", "cpu_reset", "cpu_count_unavailable"]);
+
+test("every reason code has its own sentence; failures are warnings and every other code a neutral note", async () => {
+  const rows = serverReasons.flatMap(code => [
+    treeRow(6000 + serverReasons.indexOf(code), "gemini", { name: "local " + code, reasons: [code],
+      coverage: ["Server sentence for " + code + "."] }),
+    orcaRow({ id: "orca:" + code, name: "orca " + code, reasons: [code], coverage: ["Server sentence for " + code + "."] })
+  ]);
+  const { $ } = await dashboard(sessionsFrame(1, rows));
+  $("sessions").click();
+  const seen = new Map();
+  for (const code of serverReasons) {
+    for (const kind of ["local", "orca"]) {
+      selectRow($, kind + " " + code);
+      const explain = paragraphTexts($("explain"));
+      const warning = $("coverage").textContent;
+      const text = failureCodes.has(code) ? warning : explain.at(-1);
+      assert.ok(text && !/this page does not know|Server sentence/.test(text), kind + " " + code + ": " + text);
+      assert.match(text, /^[A-Z].*\.$/, "one plain sentence or two: " + text);
+      if (failureCodes.has(code)) assert.equal(explain.length, 1, "only the evidence sentence is neutral: " + code);
+      else assert.equal(warning, "", "an expected gap is never a warning: " + code);
+      seen.set(kind + " " + code, text);
+    }
+  }
+  // Distinct sentences: a code's local and Orca meanings differ only where the server's do.
+  const local = new Set(["partial_baseline", "missing_counters", "pid_namespace_mismatch", "identity_conflict",
+    "nested_overlap", "member_changed"]);
+  for (const code of serverReasons) {
+    assert.equal(seen.get("local " + code) !== seen.get("orca " + code), local.has(code), code);
+  }
+  assert.equal(new Set([...seen.values()]).size, serverReasons.length + local.size);
+  // Each says what it means and, where there is one, what to do.
+  assert.match(seen.get("local agent_file_unreadable"), /Check that the agent's configuration directory belongs to you/);
+  assert.match(seen.get("local agent_file_unsupported"), /A monitor update may add support\.$/);
+  assert.match(seen.get("orca metadata_incomplete"), /Check that Orca is running\.$/);
+  assert.match(seen.get("local identity_conflict"), /^Another agent process claims the same session ID/);
+  assert.match(seen.get("orca metadata_stale"), /^Waiting for Orca to confirm this new or replaced agent/);
+  assert.match(seen.get("local multiple_sessions"), /serves several sessions at once/, "no count: no number");
+  assert.match(seen.get("local partial_baseline"), /^Some processes in this tree have no CPU rate yet, so the CPU shown is a lower bound\.$/);
+});
+
+test("counts, lower bounds and unknown codes read correctly in the inspector", async () => {
+  const bounded = claudeRow({ reasons: ["partial_baseline", "missing_counters"],
+    missing: { cpu_percent_one_core: 1, memory_bytes: 2, tasks: 2 } });
+  const future = localRow("future:1", { name: "agy 1", agent: "agy", source: "agy_lock_file", evidence: "agy_lock",
+    reasons: ["future_code", "no_session_identity"] });
+  const newEvidence = claudeRow({ id: "claude:other", name: "claude other", evidence: "claude_lock_v2" });
+  const { $ } = await dashboard(sessionsFrame(1, [bounded, future, newEvidence, treeRow(5000, "gemini", { reasons: [], coverage: [] })]));
+  $("sessions").click();
+  selectRow($, "claude 7d41c3b0");
+  assert.equal(paragraphTexts($("explain"))[2], "1 process in this tree has no CPU rate yet, so the CPU shown is a lower bound.");
+  assert.equal($("coverage").textContent,
+    "Some processes in this tree had no readable memory or thread counters, so those sums are lower bounds.");
+  assert.match($("cpuChart").textContent, /Lower bound · 1\.6% of machine/);
+  assert.match($("memoryChart").textContent, /Lower bound · Shared pages may overlap/);
+  assert.match($("metrics").textContent, /^Threads≥ 40Processes3/);
+  selectRow($, "agy 1");
+  assert.deepEqual(paragraphTexts($("explain")).slice(0, 2), [
+    "This row comes from a source this page does not know (“agy lock file”); a newer monitor may explain it.",
+    "The monitor reported “future code”, which this page does not know; a newer monitor may explain it."]);
+  assert.equal($("coverage").textContent, "", "an unknown code is neutral");
+  assert.match($("context").textContent, /Source · Unknown “agy lock file”/);
+  selectRow($, "claude other");
+  assert.equal(paragraphTexts($("explain"))[0],
+    "This page does not know how the session was checked (“claude lock v2”); a newer monitor may explain it.");
+  // A tree row without codes: the evidence sentence alone.
+  selectRow($, "gemini pid 5000");
+  assert.equal(paragraphTexts($("explain")).length, 1);
+});
+
+test("rows of an older server keep their sentences as before, also when they carry codes", async () => {
+  const waiting = { id: "s2", instance_key: null, name: "claude 5678", mapping_status: "unavailable",
+    metrics: { cpu_percent_one_core: null, memory_bytes: null }, coverage: ["Waiting for current Orca metadata.", "Odd note."] };
+  const coded = { ...session(10), id: "s3", name: "codex 0.8", reasons: ["cpu_baseline", "nested_overlap"],
+    coverage: ["Waiting for a second CPU sample.", "Nested process trees overlap."] };
+  const { $ } = await dashboard(orcaFrame(1, 1, {}, { sessions: [waiting, coded] }));
+  $("sessions").click();
+  selectRow($, "claude 5678");
+  assert.equal($("explain").children.length, 0);
+  assert.equal($("coverage").textContent, "Waiting for Orca to confirm this new or replaced agent, normally about 10 s after it starts. · Odd note.");
+  assert.equal($("context").textContent.split("  /  ").slice(0, 2).join(" | "), "Mapping · waiting for confirmation | Sampled process tree");
+  // 0.8.0 servers send codes too; without a source the page shows the server's sentences, as the 0.8.0 page did.
+  selectRow($, "codex 0.8");
+  assert.equal($("explain").children.length, 0);
+  assert.equal($("coverage").textContent, "Waiting for a second CPU sample. · Nested process trees overlap.");
+});
+
+test("the source summary names each source and state in plain words; notes are quiet, failures warnings", async () => {
+  const nested = "1 agent processes run inside another agent's process tree and count in its row.";
+  const healthy = sessionsFrame(1, [claudeRow(), treeRow(5000)], {
+    sources: sourceStates({ orca: ["absent", 0], claude: ["working", 1], process_tree: ["working", 1] }),
+    notes: ["Orca is not installed.", nested]
+  });
+  const { $, next } = await dashboard(healthy);
+  assert.match(html, /<button id="sessions"[^>]*>Sessions <span id="sessionCount">/);
+  assert.doesNotMatch(html, /Orca sessions|>Orca </);
+  assert.equal($("sessionCount").textContent, "2");
+  // Rule 13: Orca absent, a tree-only row and a nested agent leave every status healthy.
+  assert.equal($("status").textContent, "Live · Connected");
+  assert.equal($("notice").hidden, true);
+  assert.match($("sessionSampling").textContent, /^Sessions · ok · /);
+  assert.equal($("sessionSampling").dataset.warning, "false");
+  const summary = $("sessionSources");
+  assert.equal(summary.hidden, false);
+  assert.equal(summary.children[0].textContent,
+    "Orca: not installed, which is fine · Claude Code records: 1 session · Process tree: 1 agent · Off: Codex files");
+  assert.equal(summary.children[1].className, "quiet");
+  assert.equal(summary.children[1].textContent, nested, "the summary already says Orca is not installed");
+  assert.equal(summary.children.length, 2);
+  assert.ok(summary.descendants().every(el => el.className !== "failing"));
+  assert.match($("context").textContent, /Sessions \d\d:\d\d:\d\d$/);
+  assert.equal($("eventNote").textContent, "Sessions and jobs · Local time");
+  $("jobs").click();
+  assert.equal(summary.hidden, true);
+  $("sessions").click();
+  assert.equal(summary.hidden, false);
+  // The processes view has its own notes; the session summary belongs to the session list.
+  await next(processFrame(2, [ordinary], {}, { session_sampling: healthy.session_sampling,
+    session_discovery: healthy.session_discovery, sessions: healthy.sessions }));
+  $("processes").click();
+  assert.equal($("processes").attrs["aria-pressed"], "true");
+  assert.equal(summary.hidden, true);
+  $("sessions").click();
+  assert.equal(summary.hidden, false);
+  // A failing source: its state is a warning; failures already in the status line are not repeated.
+  const conflict = "Two agent processes claim the same session.";
+  const failing = sessionsFrame(3, [claudeRow()], {
+    status: "partial", sources: sourceStates({ orca: ["failing", 0], claude: ["idle", 0], codex: ["waiting", 0] }),
+    coverage: ["Orca session probe failed.", conflict]
+  }, { sampling: { status: "partial", age_seconds: 0, warnings: ["Orca session probe failed.", conflict] } });
+  failing.session_sampling = { ...failing.session_sampling, status: "partial", warnings: ["Orca session probe failed."] };
+  await next(failing);
+  assert.equal($("status").textContent, "Live · Partial");
+  assert.equal($("sessionSampling").dataset.warning, "true");
+  assert.match($("sessionSampling").textContent, /Sessions · partial .*Orca session probe failed\./);
+  assert.equal(summary.children[0].textContent, "Orca: failing · Claude Code records: on, none to check · " +
+    "Codex files: starting · Process tree: on");
+  assert.deepEqual(summary.descendants().filter(el => el.className === "failing").map(el => el.textContent),
+    ["Orca: failing", conflict]);
+  assert.equal(summary.children.at(-1).tag, "p");
+});
+
+test("the status line says Orca only for an Orca-only list, and Orca metadata is named in a merged one", async () => {
+  const meta = { metadata_status: "ok", metadata_sequence: 2, metadata_age_seconds: 14, metadata_interval_seconds: 30 };
+  const orcaOnly = sessionsFrame(1, [orcaRow()], {
+    sources: sourceStates({ orca: ["working", 1], claude: ["disabled", 0], process_tree: ["disabled", 0] }), roots: null
+  });
+  orcaOnly.session_sampling = { ...orcaOnly.session_sampling, ...meta, interval_seconds: 6 };
+  const { $, next } = await dashboard(orcaOnly);
+  assert.match($("sessionSampling").textContent, /^Orca · ok · .* · 6 s target · metadata 14 s old$/);
+  assert.equal($("sessionSources").children[0].textContent, "Orca: 1 session · Off: Claude Code records, Codex files, Process tree");
+  const merged = sessionsFrame(2, [orcaRow(), claudeRow()], {
+    sources: sourceStates({ orca: ["working", 1], claude: ["working", 1] }) });
+  merged.session_sampling = { ...merged.session_sampling, ...meta, metadata_status: "error" };
+  await next(merged);
+  assert.match($("sessionSampling").textContent, /^Sessions · ok · .* · 2 s target · Orca metadata \d+ s old · last Orca metadata refresh failed$/);
+  // Orca on its own and not installed is the only source, so it is not called fine.
+  const absent = sessionsFrame(3, [], { status: "unavailable", roots: null,
+    sources: sourceStates({ orca: ["absent", 0], claude: ["disabled", 0], process_tree: ["disabled", 0] }) });
+  absent.session_sampling = { ...absent.session_sampling, status: "unavailable", consecutive_failures: 1,
+    retry_after_seconds: 6, warnings: ["Optional Orca CLI is unavailable."] };
+  await next(absent);
+  $("sessions").click();
+  assert.match($("sessionSampling").textContent, /^Orca · unavailable/);
+  assert.equal($("sessionSampling").dataset.warning, "false", "an optional Orca that is not installed is no failure");
+  assert.match($("sessionSources").children[0].textContent, /^Orca: not installed · Off: /);
+  assert.equal($("noRows").textContent, "Orca is not installed and the other session sources are off, so no sessions are listed.");
+  // A configured Orca that fails is a failure.
+  const failing = sessionsFrame(4, [], { status: "unavailable", roots: null, coverage: ["Orca session probe failed."],
+    sources: sourceStates({ orca: ["failing", 0], claude: ["disabled", 0], process_tree: ["disabled", 0] }) });
+  failing.session_sampling = { ...failing.session_sampling, status: "unavailable", consecutive_failures: 1,
+    retry_after_seconds: 6, warnings: ["Orca session probe failed."] };
+  await next(failing);
+  assert.equal($("sessionSampling").dataset.warning, "true");
+  assert.equal($("noRows").textContent, "No current session readings. The status line above says why.");
+  assert.equal($("sessionSources").children.length, 1, "the failure is already in the status line");
+});
+
+test("an empty session list says why: no agent, sources off, agents starting or held, hidden tree rows", async () => {
+  const empty = (sequence, discovery) => sessionsFrame(sequence, [], discovery);
+  const { $, next } = await dashboard(empty(1, {}));
+  $("sessions").click();
+  assert.equal($("noRows").textContent, "No agent is running. Agents appear here about 3 seconds after they start.");
+  await next(empty(2, { roots: { ...noRoots, seen: 3, settling: 1, held: 2 },
+    notes: ["1 new agent processes are settling; a row appears once they are 3 seconds old.",
+      "2 new agent processes are held while Orca may still report them."] }));
+  assert.equal($("noRows").textContent, "No sessions to show yet; the note above says why.");
+  assert.equal($("sessionSources").children[1].className, "quiet", "a count, not an alarm");
+  assert.equal($("sessionSampling").dataset.warning, "false");
+  await next(empty(3, { roots: { ...noRoots, seen: 2, settling: 2 } }));
+  assert.match($("noRows").textContent, /^2 agents are starting; their rows appear once each has run for 3 seconds\.$/);
+  await next(empty(4, { roots: { ...noRoots, seen: 1, hidden: 1 },
+    sources: sourceStates({ claude: ["working", 0], process_tree: ["disabled", 0] }) }));
+  assert.equal($("noRows").textContent, "1 agent has no session ID and is not listed while the process-tree source is off.");
+  await next(empty(5, { sources: sourceStates({ claude: ["disabled", 0], process_tree: ["disabled", 0] }) }));
+  assert.equal($("noRows").textContent, "Every session source is off.");
+  await next(empty(6, { sources: sourceStates({ orca: ["working", 0], claude: ["disabled", 0], process_tree: ["disabled", 0] }) }));
+  assert.equal($("noRows").textContent, "No Orca sessions in this sample. Check the CLI connection if you expected one.");
+  // A newer server's source and state read neutrally.
+  await next(empty(7, { sources: { ...sourceStates(), gemini_files: { enabled: true, state: "sleeping", rows: 0 } } }));
+  assert.equal($("sessionSources").children[0].textContent,
+    "Claude Code records: 1 session · Process tree: on · gemini files: state unknown · Off: Orca, Codex files");
+  assert.ok($("sessionSources").descendants().every(el => el.className !== "failing"));
+  // A block without a sources object reads like an older server's frame: no summary.
+  await next(empty(8, { sources: "none", roots: 7, notes: "x", coverage: null }));
+  assert.equal($("sessionSources").hidden, true);
+  assert.equal($("noRows").textContent, "No Orca sessions in this sample. Check the CLI connection if you expected one.");
+  await next(orcaFrame(9, 3, {}, { sessions: [] }));
+  assert.equal($("sessionSources").hidden, true);
+  assert.equal($("noRows").textContent, "No Orca sessions in this sample. Check the CLI connection if you expected one.");
+});
+
+test("a fresh frame updates readings but rebuilds a row's name and caption only when they change", async () => {
+  const labelled = labels => claudeRow({ labels });
+  const { $, next } = await dashboard(sessionsFrame(1, [labelled({ name: "parser work" }), treeRow(5000)]));
+  $("sessions").click();
+  const strong = name => $("rows").descendants().find(el => el.tag === "strong" && el.textContent === name);
+  const before = strong("parser work");
+  const tree = strong("gemini pid 5000");
+  await next(sessionsFrame(2, [labelled({ name: "parser work" }), treeRow(5000, "gemini", { metrics: sessionMetrics(31.5, 400 * MiB) })]));
+  assert.equal(strong("parser work"), before);
+  assert.equal(strong("gemini pid 5000"), tree);
+  assert.match(rowText($, "gemini pid 5000"), /31\.5%400 MiB$/);
+  await next(sessionsFrame(3, [labelled({ name: "parser work", directory: "delta" }), treeRow(5000, "gemini", { terminal: "pts/9" })]));
+  assert.notEqual(strong("parser work"), before);
+  assert.match(rowText($, "parser work"), /^parser workclaude in delta · Agent record · verified · pts\/3 · PID 4242/);
+  assert.notEqual(strong("gemini pid 5000"), tree);
+  assert.match(rowText($, "gemini pid 5000"), /· pts\/9/);
+});
+
+test("codes, sources and evidence named like built-in object properties read as unknown values", async () => {
+  // Every lookup by a value from the frame must miss for names that every object inherits.
+  const inherited = ["valueOf", "constructor", "toString", "hasOwnProperty", "__proto__"];
+  const { $, next } = await dashboard(sessionsFrame(1, [
+    treeRow(5000, "gemini", { reasons: inherited }),
+    claudeRow({ evidence: "toString" }),
+    treeRow(5001, "gemini", { source: "constructor", evidence: "valueOf" })
+  ]));
+  $("sessions").click();
+  assert.equal($("status").textContent, "Live · Connected", "a code never stops the page");
+  selectRow($, "gemini pid 5000");
+  assert.deepEqual(paragraphTexts($("explain")).slice(1), inherited.map(code =>
+    "The monitor reported “" + code.replaceAll("_", " ") + "”, which this page does not know; a newer monitor may explain it."));
+  selectRow($, "claude 7d41c3b0");
+  assert.equal(paragraphTexts($("explain"))[0],
+    "This page does not know how the session was checked (“toString”); a newer monitor may explain it.");
+  assert.equal(rowText($, "gemini pid 5001"), "gemini pid 5001Other source · unmapped · pts/412.5%300 MiB");
+  await next(sessionsFrame(2, [treeRow(5000, "gemini", { reasons: inherited })]));
+  assert.equal($("status").textContent, "Live · Connected");
+  assert.doesNotMatch($("rows").textContent + $("explain").textContent, /native code|\[object/);
+});
+
+test("the empty list states the settle and hold durations the server applies, 3 and 30 seconds without them", async () => {
+  const empty = (sequence, discovery) => sessionsFrame(sequence, [], discovery);
+  const { $, next } = await dashboard(empty(1, { settle_seconds: 5, hold_seconds: 45 }));
+  $("sessions").click();
+  assert.equal($("noRows").textContent, "No agent is running. Agents appear here about 5 seconds after they start.");
+  // Counts without the server's notes: the page states them, with the server's durations.
+  await next(empty(2, { settle_seconds: 1, hold_seconds: 12.5, roots: { ...noRoots, seen: 3, settling: 1, held: 2 } }));
+  assert.equal($("noRows").textContent, "1 agent is starting; its row appears once it has run for 1 second. " +
+    "2 new agents are waiting for Orca to report them, for at most 12.5 seconds.");
+  // Absent or unusable values fall back to the contract's 3 and 30 seconds.
+  for (const [i, value] of [undefined, null, "5", -1, Infinity, [5]].entries()) {
+    await next(empty(3 + i, { settle_seconds: value, hold_seconds: value, roots: { ...noRoots, seen: 2, settling: 1, held: 1 } }));
+    assert.equal($("noRows").textContent, "1 agent is starting; its row appears once it has run for 3 seconds. " +
+      "1 new agent is waiting for Orca to report it, for at most 30 seconds.", String(value));
+  }
+});
+
+test("a reason code this page does not know is a warning exactly when the server lists it among its failure codes", async () => {
+  const unknown = "The monitor reported “future failure”, which this page does not know; a newer monitor may explain it.";
+  const other = "The monitor reported “future note”, which this page does not know; a newer monitor may explain it.";
+  const rows = [treeRow(5000, "gemini", { reasons: ["future_failure", "future_note", "no_session_identity", "agent_file_unreadable"] })];
+  const listed = ["agent_file_unreadable", "future_failure", "no_session_identity"];
+  const { $, next } = await dashboard(sessionsFrame(1, rows, { failure_codes: listed }));
+  $("sessions").click();
+  selectRow($, "gemini pid 5000");
+  const explain = () => paragraphTexts($("explain")).slice(1);
+  assert.deepEqual(explain(), [other, reasonSentence("no_session_identity")],
+    "a code the page knows keeps the page's class, a code nobody lists stays neutral");
+  assert.equal($("coverage").textContent, unknown + " · " + reasonSentence("agent_file_unreadable"));
+  // Without the list, or with one this page cannot read, the page's own table decides: unknown is neutral.
+  for (const [i, value] of [undefined, null, "future_failure", [7], { future_failure: true }].entries()) {
+    await next(sessionsFrame(2 + i, rows, { failure_codes: value }));
+    assert.deepEqual(explain(), [unknown, other, reasonSentence("no_session_identity")], JSON.stringify(value));
+    assert.equal($("coverage").textContent, reasonSentence("agent_file_unreadable"));
+  }
+  // The inspected sample's list applies, also while paused on an earlier sample.
+  await next(sessionsFrame(10, rows, { failure_codes: ["future_failure"] }));
+  assert.match($("coverage").textContent, /future failure/);
+  $("freeze").click();
+  $("history").scrub(Number($("history").value) - 1);
+  assert.doesNotMatch($("coverage").textContent, /future failure/);
+});
+
+test("the server's notes state the settling, held and hidden counts; the empty list does not repeat them", async () => {
+  const settling = "1 new agent process is settling; a row appears once it is 3 seconds old.";
+  const held = "2 new agent processes are held while Orca may still report them.";
+  const hidden = "1 agent process has no session identity and the process-tree source is off.";
+  const empty = (sequence, discovery) => sessionsFrame(sequence, [], discovery);
+  const { $, next, text } = await dashboard(empty(1, { roots: { ...noRoots, seen: 3, settling: 1, held: 2 },
+    notes: [settling, held] }));
+  $("sessions").click();
+  assert.equal($("noRows").textContent, "No sessions to show yet; the note above says why.");
+  assert.equal($("sessionSources").children[1].textContent, settling + " " + held);
+  const once = sentence => assert.equal(text().split(sentence).length - 1, 1, sentence);
+  once(settling);
+  once(held);
+  assert.doesNotMatch(text(), /agents? (?:is|are) starting|waiting for Orca to report/);
+  await next(empty(2, { roots: { ...noRoots, seen: 1, hidden: 1 }, notes: [hidden],
+    sources: sourceStates({ claude: ["working", 0], process_tree: ["disabled", 0] }) }));
+  assert.equal($("noRows").textContent, "No sessions to show; the note above says why.");
+  once(hidden);
+  assert.doesNotMatch(text(), /not listed while/);
+  // With rows the notes alone state the counts, as before.
+  await next(sessionsFrame(3, [claudeRow()], { roots: { ...noRoots, seen: 2, shown: 1, settling: 1 }, notes: [settling] }));
+  once(settling);
+});
+
+test("the selection stays on an agent whose row changes source, never on a reused PID or the first row", async () => {
+  // Frames are 2 s apart; a root's age grows with them. The row's key changes with its source.
+  const other = (age = 50) => treeRow(7000, "codex", { age_seconds: age });
+  const selected = $ => $("rows").children.filter(tr => tr.className === "selected").map(tr => tr.textContent);
+  const { $, next } = await dashboard(sessionsFrame(1, [other(), treeRow(4242, "claude", { reasons: ["agent_file_settling"], age_seconds: 4 })]));
+  $("sessions").click();
+  selectRow($, "claude pid 4242");
+  // The agent writes its record: the same process now has a session ID.
+  await next(sessionsFrame(2, [other(52), claudeRow({ root_pid: 4242, age_seconds: 6 })]));
+  assert.equal($("name").textContent, "claude 7d41c3b0-1f2");
+  assert.deepEqual(selected($), [rowText($, "claude 7d41c3b0")]);
+  assert.match($("context").textContent, /Source · Claude Code session record/);
+  // Orca now reports it (Orca rows carry no age).
+  await next(sessionsFrame(3, [other(54), orcaRow({ root_pid: 4242 })]));
+  assert.equal($("name").textContent, "claude e1112d29-0a3");
+  // Back to a local row of the same process.
+  await next(sessionsFrame(4, [other(56), treeRow(4242, "claude", { age_seconds: 10 })]));
+  assert.equal($("name").textContent, "claude pid 4242");
+  // The process ends and a new agent reuses its PID: a different process, so the selection is not carried over.
+  await next(sessionsFrame(5, [other(58), treeRow(4242, "claude", { id: "tree:claude:" + "9".repeat(32), age_seconds: 3.2 })]));
+  assert.equal($("name").textContent, "codex pid 7000", "a reused PID is another process");
+  // Two new rows with one root PID cannot be told apart: no guess.
+  selectRow($, "claude pid 4242");
+  await next(sessionsFrame(6, [other(60), claudeRow({ root_pid: 4242, age_seconds: 5.2 }),
+    treeRow(4242, "claude", { id: "tree:claude:" + "8".repeat(32), name: "claude pid 4242 b", age_seconds: 5.2 })]));
+  assert.equal($("name").textContent, "codex pid 7000");
+  // A local row whose age is unknown could be a process started since the last sample.
+  selectRow($, "claude 7d41c3b0");
+  await next(sessionsFrame(7, [other(62), treeRow(4242, "claude", { age_seconds: null })]));
+  assert.equal($("name").textContent, "codex pid 7000");
+  // A paused view keeps the absent selection, as before.
+  await next(sessionsFrame(8, [other(64), claudeRow({ root_pid: 4242, age_seconds: 9 })]));
+  selectRow($, "claude 7d41c3b0");
+  $("freeze").click();
+  $("history").scrub(Number($("history").value) - 1);
+  assert.equal($("noSelection").hidden, false);
+});
+
+test("frames of a server before 0.9.0 look as the 0.8.0 page showed them, apart from the list's name", async () => {
+  // Rows without source or evidence, no session_discovery, a process census without expected_gaps.
+  // The expected texts are those of the 0.8.0 page (3d3ddfa) for the same frames.
+  const coded = { ...session(10), reasons: ["cpu_baseline"], coverage: ["Waiting for a second CPU sample."] };
+  const waiting = { id: "s2", instance_key: null, name: "claude 5678", mapping_status: "unavailable", reasons: ["metadata_stale"],
+    metrics: { cpu_percent_one_core: null, memory_bytes: null }, coverage: ["Waiting for current Orca metadata."] };
+  const legacy = processFrame(1, [{ ...ordinary, coverage: ["Some process identity or counter readings were unavailable."] }],
+    {}, orcaFrame(1, 1, {}, { sessions: [coded, waiting] }));
+  const { $ } = await dashboard(legacy);
+  $("sessions").click();
+  assert.equal($("rows").textContent,
+    "codex 1234Orca · Observe only · verified10%64 MiBclaude 5678Orca · Observe only · waiting for confirmation——");
+  assert.deepEqual($("rows").children.map(tr => tr.cells[0].firstChild.title), ["s1", "s2"]);
+  assert.equal($("sessionSources").hidden, true);
+  assert.equal($("context").textContent.split("  /  ").slice(0, 2).join(" | "), "Mapping · verified | Sampled process tree");
+  assert.equal($("metrics").textContent, "Threads15Processes—");
+  assert.equal($("explain").children.length, 0);
+  assert.equal($("coverage").textContent, "Waiting for a second CPU sample.");
+  selectRow($, "claude 5678");
+  assert.equal($("explain").children.length, 0);
+  assert.equal($("coverage").textContent, "Waiting for Orca to confirm this new or replaced agent, normally about 10 s after it starts.");
+  assert.equal($("ids").textContent, "Session s2");
+  assert.equal($("eventNote").textContent, "Orca and jobs · Local time");
+  $("processes").click();
+  $("rows").children[0].cells[0].firstChild.click();
+  assert.equal($("explain").children.length, 0);
+  assert.equal($("coverage").textContent, "Some process identity or counter readings were unavailable.");
+});
+
+test("frame text with control or format characters cannot reorder the page's words, and a blank label is no name", async () => {
+  // The server sends printable labels and fixed values; the page applies the same rule itself.
+  const rlo = "\u202E";
+  const { $ } = await dashboard(sessionsFrame(1, [
+    treeRow(5000, "gemini", { labels: { name: "   ", directory: "\u200B" } }),
+    treeRow(5001, "gemini", { labels: { name: "bell\u0007", directory: "tab\there" } }),
+    treeRow(5002, "gemini", { labels: { name: rlo + "deifirev", directory: "Ünïcode ✓ 日本 dir" }, agent: rlo + "inimeg" }),
+    treeRow(5003, "gemini", { terminal: rlo + "pts/7", source: rlo + "new_source", reasons: [rlo + "future_code", "a\u0000b"] })
+  ], {
+    sources: { ...sourceStates(), [rlo + "evil_source"]: { enabled: true, state: "sleeping", rows: 0 } },
+    notes: [rlo + "First note.", "Second note."]
+  }));
+  $("sessions").click();
+  const rows = $("rows").children;
+  const strong = tr => tr.cells[0].firstChild.descendants().find(el => el.tag === "strong").textContent;
+  assert.deepEqual(rows.map(strong), ["gemini pid 5000", "gemini pid 5001", "Ünïcode ✓ 日本 dir", "gemini pid 5003"]);
+  assert.equal(rows[0].textContent, "gemini pid 5000Process tree only · no session ID · pts/412.5%300 MiB");
+  assert.match(rows[2].textContent, /^Ünïcode ✓ 日本 diragent · Process tree only/, "an unreadable agent name is left out");
+  selectRow($, "gemini pid 5000");
+  assert.equal($("name").textContent, "gemini pid 5000", "no blank heading");
+  selectRow($, "gemini pid 5003");
+  assert.equal(rows[3].textContent, "gemini pid 5003Other source · unmapped12.5%300 MiB");
+  assert.equal($("metrics").textContent, "Threads40Processes3Root PID5003", "no terminal cell");
+  assert.match($("context").textContent, /Source · Unknown “new source”  \/  Running/);
+  assert.deepEqual(paragraphTexts($("explain")), [
+    "This row comes from a source this page does not know (“new source”); a newer monitor may explain it.",
+    "The monitor reported “future code”, which this page does not know; a newer monitor may explain it.",
+    "The monitor reported “ab”, which this page does not know; a newer monitor may explain it."]);
+  assert.match($("sessionSources").children[0].textContent, / · evil source: state unknown · Off: /);
+  assert.equal($("sessionSources").children[1].textContent, "First note. Second note.");
+  const shown = ["rows", "name", "context", "metrics", "explain", "sessionSources"].map(id => $(id).textContent).join("") +
+    rows.map(tr => tr.cells[0].firstChild.title.replaceAll("\n", " ")).join("");
+  assert.doesNotMatch(shown, /[\p{Cc}\p{Cf}]/u);
+});
+
+test("a session row's description is its ID, as before; a label's full text is the name's own tooltip", async () => {
+  // The button's text is its accessible name. Its title becomes the description, which a screen
+  // reader reads after the name: repeating the name and caption there reads every row twice.
+  const long = "a-very-long-session-name-that-the-list-cannot-show-in-one-line-x";
+  const { $ } = await dashboard(sessionsFrame(1, [claudeRow({ labels: { name: long, directory: "delta" } }), treeRow(5000)]));
+  $("sessions").click();
+  const [labelled, plain] = $("rows").children.map(tr => tr.cells[0].firstChild);
+  const strong = button => button.descendants().find(el => el.tag === "strong");
+  assert.equal(labelled.title, "claude:7d41c3b0-1f2a-4c3b-9d8e-0123456789ab");
+  assert.equal(plain.title, "tree:gemini:" + "0".repeat(28) + "5000");
+  assert.equal(strong(labelled).title, long, "the whole label on hover, where the list cuts it");
+  assert.equal(strong(plain).title, undefined, "a generated name needs no tooltip of its own");
+});
+
+test("Codex enabled without a Codex directory reads as a normal state, not as something missing", async () => {
+  // sources.codex.state "absent" (sessions contract, section 12, decision 6) means what it means for Orca.
+  const { $ } = await dashboard(sessionsFrame(1, [claudeRow()], {
+    sources: sourceStates({ orca: ["absent", 0], claude: ["working", 1], codex: ["absent", 0] }) }));
+  $("sessions").click();
+  assert.equal($("sessionSources").children[0].textContent, "Orca: not installed, which is fine · Claude Code records: " +
+    "1 session · Codex files: none on this machine · Process tree: on");
+  assert.ok($("sessionSources").descendants().every(el => el.className !== "failing"));
+  assert.equal($("sessionSampling").dataset.warning, "false");
+});
+
+test("a sources block without one readable source reads like a frame without session_discovery", async () => {
+  // Saying "Every session source is off." would be a claim the frame does not make.
+  const { $, next } = await dashboard(sessionsFrame(1, [], { sources: {} }));
+  $("sessions").click();
+  for (const [i, sources] of [{}, [], { orca: null, claude: "on", codex: 3 }, undefined, null].entries()) {
+    await next(sessionsFrame(2 + i, [], { sources }));
+    assert.equal($("status").textContent, "Live · Connected", "the frame was read: " + JSON.stringify(sources));
+    assert.equal($("sessionSources").hidden, true, JSON.stringify(sources));
+    assert.equal($("noRows").textContent, "No Orca sessions in this sample. Check the CLI connection if you expected one.");
+    assert.match($("sessionSampling").textContent, /^Orca · ok/);
+  }
+});
+
+test("values out of range or of the wrong type are left out or cut, never shown raw", async () => {
+  const unknownKeys = Object.fromEntries(["k".repeat(60), ...Array.from({ length: 9 }, (_, i) => "extra_" + i)]
+    .map(key => [key, { enabled: true, state: "working", rows: 0 }]));
+  const { $ } = await dashboard(sessionsFrame(1, [
+    claudeRow({ labels: { name: "n".repeat(300) }, agent: "a".repeat(40), terminal: "t".repeat(40) }),
+    treeRow(5001, "gemini", { labels: { name: "no\u00A0break", directory: "line\u2028separator" } }),
+    treeRow(5002, "gemini", { root_pid: 0, nested_agents: "2", terminal: null }),
+    multipleRow({ sessions_count: "3" }),
+    treeRow(5003, "gemini", { source: "agent_file", evidence: "claude_session_file", mapping_status: { x: 1 } }),
+    localRow("claude:" + "e".repeat(36), { name: "claude eeee", root_pid: 4300, evidence: null }),
+    treeRow(5004, "gemini", { reasons: [42, null, "", "cpu_baseline", "z".repeat(100)] }),
+    treeRow(5005, "gemini", { reasons: Array.from({ length: 40 }, (_, i) => "code_" + i) })
+  ], { sources: { ...sourceStates(), ...unknownKeys } }));
+  $("sessions").click();
+  const names = $("rows").children.map(tr => tr.cells[0].firstChild.descendants().find(el => el.tag === "strong").textContent);
+  assert.deepEqual(names, ["n".repeat(128), "gemini pid 5001", "gemini pid 5002", "codex pid 5100", "gemini pid 5003",
+    "claude eeee", "gemini pid 5004", "gemini pid 5005"], "a label is cut at 128 characters; one with other whitespace is no name");
+  assert.equal(rowText($, "n".repeat(128)), "n".repeat(128) + "a".repeat(32) + " · Agent record · verified · " + "t".repeat(32) +
+    " · PID 424212.5%300 MiB");
+  assert.equal(rowText($, "codex pid 5100"), "codex pid 5100Agent record · ambiguous · pts/512.5%300 MiB");
+  assert.equal(rowText($, "gemini pid 5003"), "gemini pid 5003Agent record · unknown · pts/412.5%300 MiB");
+  selectRow($, "gemini pid 5002");
+  assert.equal($("metrics").textContent, "Threads40Processes3", "no root PID 0, no terminal");
+  assert.doesNotMatch($("explain").textContent, /Includes/);
+  selectRow($, "claude eeee");
+  assert.equal(paragraphTexts($("explain"))[0],
+    "This page does not know how the session was checked (“none”); a newer monitor may explain it.");
+  selectRow($, "gemini pid 5004");
+  assert.deepEqual(paragraphTexts($("explain")).slice(1), ["CPU needs a second sample of this tree. It appears with the next observation.",
+    "The monitor reported “" + "z".repeat(48) + "”, which this page does not know; a newer monitor may explain it."]);
+  selectRow($, "gemini pid 5005");
+  assert.equal($("explain").children.length, 1 + 32, "the evidence sentence and at most 32 codes");
+  const line = $("sessionSources").children[0].textContent;
+  assert.ok(line.includes(" · " + "k".repeat(40) + ": on · "), line);
+  assert.equal(line.match(/extra \d: on/g).length, 7, "at most 8 sources this page does not know, the long one first");
+});
+
+test("a row's sentences follow its codes also when their number stays the same", async () => {
+  const { $, next } = await dashboard(sessionsFrame(1, [treeRow(5000, "gemini", { reasons: ["no_session_identity", "cpu_baseline"] })]));
+  $("sessions").click();
+  assert.equal(paragraphTexts($("explain"))[2], "CPU needs a second sample of this tree. It appears with the next observation.");
+  await next(sessionsFrame(2, [treeRow(5000, "gemini", { reasons: ["no_session_identity", "membership_changed"] })]));
+  assert.equal(paragraphTexts($("explain"))[2], "Processes started or ended between the last two samples, so this " +
+    "interval has no comparable CPU rate. The next steady interval has one.");
+});
+
+test("a local row with some readings missing is measured: its charts show what is known", async () => {
+  const metrics = { ...sessionMetrics(null, 300 * MiB), tasks: null, processes: null };
+  const { $ } = await dashboard(sessionsFrame(1, [treeRow(5000, "gemini", { metrics, reasons: ["no_session_identity", "cpu_baseline"] })]));
+  $("sessions").click();
+  assert.equal(rowText($, "gemini pid 5000"), "gemini pid 5000Process tree only · no session ID · pts/4—300 MiB");
+  assert.equal($("charts").hidden, false);
+  assert.match($("memoryChart").textContent, /300 MiB/);
+});
+
+test("a row of a 0.9.0 server without a list of codes keeps the server's sentence as a warning", async () => {
+  const { $, next } = await dashboard(sessionsFrame(1, [claudeRow({ coverage: ["Some counters were unreadable."] })]));
+  $("sessions").click();
+  assert.equal($("coverage").textContent, "Some counters were unreadable.");
+  assert.match(paragraphTexts($("explain"))[0], /^The session ID comes from Claude Code's own session record/);
+  // reasons that are not a list: no sentences by code, no failed render.
+  await next(sessionsFrame(2, [treeRow(5001, "gemini", { reasons: "no_session_identity", coverage: ["Server sentence."] })]));
+  assert.equal($("status").textContent, "Live · Connected");
+  assert.equal($("coverage").textContent, "Server sentence.");
+});
+
+test("a local row's running time reads in seconds, minutes, hours, then days", async () => {
+  const { $, next } = await dashboard(sessionsFrame(1, [claudeRow({ age_seconds: 42.9 })]));
+  $("sessions").click();
+  const running = () => $("context").textContent.match(/Running ([^/]+?)  \//)[1];
+  assert.equal(running(), "42 s");
+  await next(sessionsFrame(2, [claudeRow({ age_seconds: 30 * 3600 + 59 })]));
+  assert.equal(running(), "30 h 0 min");
+  await next(sessionsFrame(3, [claudeRow({ age_seconds: 50 * 3600 + 5 * 60 })]));
+  assert.equal(running(), "2 d 2 h");
+});
+
+test("an Orca row is no local row: no running time, and readings only when verified, as before", async () => {
+  const { $ } = await dashboard(sessionsFrame(1, [orcaRow({ mapping_status: "unmapped", age_seconds: 100, reasons: ["no_local_root"] })],
+    { sources: sourceStates({ orca: ["working", 1], claude: ["disabled", 0], process_tree: ["disabled", 0] }) }));
+  $("sessions").click();
+  assert.equal(rowText($, "claude e1112d29"), "claude e1112d29-0a3Orca · unmapped——");
+  assert.doesNotMatch($("context").textContent, /Running/);
+  assert.equal($("charts").hidden, true);
+});
+
+test("a source is on only when enabled and not disabled; Claude without records is a normal state", async () => {
+  const sources = { ...sourceStates({ claude: ["working", 1] }), codex: { enabled: true, state: "disabled", rows: 0 },
+    process_tree: { state: "working", rows: 2 } };
+  const { $, next } = await dashboard(sessionsFrame(1, [claudeRow()], { sources }));
+  $("sessions").click();
+  assert.equal($("sessionSources").children[0].textContent, "Claude Code records: 1 session · Off: Orca, Codex files, Process tree");
+  await next(sessionsFrame(2, [], { sources: sourceStates({ claude: ["absent", 0] }) }));
+  assert.equal($("sessionSources").children[0].textContent,
+    "Claude Code records: no records on this machine · Process tree: on · Off: Orca, Codex files");
+});
+
+test("without Orca but with a local source, a failure is still a warning and an empty list has no agent", async () => {
+  const frame1 = sessionsFrame(1, [], { status: "partial", coverage: ["The process census was incomplete."],
+    sources: sourceStates({ orca: ["absent", 0], claude: ["working", 0] }) });
+  frame1.session_sampling = { ...frame1.session_sampling, status: "partial", warnings: ["The process census was incomplete."] };
+  const { $ } = await dashboard(frame1);
+  $("sessions").click();
+  assert.equal($("sessionSampling").dataset.warning, "true");
+  assert.equal($("noRows").textContent, "No agent is running. Agents appear here about 3 seconds after they start.");
+});
+
+test("a CPU sum is a lower bound by the partial_baseline code only when the row has no counts of missing values", async () => {
+  const codes = ["no_session_identity", "partial_baseline"];
+  const { $ } = await dashboard(sessionsFrame(1, [treeRow(5000, "gemini", { reasons: codes }),
+    treeRow(5001, "gemini", { reasons: codes, missing: null })]));
+  $("sessions").click();
+  assert.match(rowText($, "gemini pid 5000"), /pts\/412\.5%/);
+  assert.match(rowText($, "gemini pid 5001"), /pts\/4≥ 12\.5%/);
+});
+
+test("the selection does not follow an Orca row's PID to a process that started after the previous sample", async () => {
+  const { $, next } = await dashboard(sessionsFrame(1, [claudeRow(), orcaRow({ root_pid: 777 })]));
+  $("sessions").click();
+  selectRow($, "claude e1112d29");
+  await next(sessionsFrame(2, [claudeRow(), treeRow(777, "claude", { age_seconds: 0.5 })]));
+  assert.equal($("name").textContent, "claude 7d41c3b0-1f2", "a reused PID is another agent");
 });

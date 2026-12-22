@@ -20,6 +20,13 @@ else:
     from test_session_cli import BUNDLE, fake_metadata, observation, primed, settle
 
 
+def empty_view(complete=True):
+    """Census.outline() of an observation with no recognised agent: the view without entries."""
+    return process_monitor.CensusView(
+        boot_id="boot", scope="user", monotonic_ns=1, boot_ns=10**9, clock_ticks_per_second=100, logical_cpus=4,
+        pid_namespace=4026531836, complete=complete, reasons=(), entries=())
+
+
 def process_frame():
     return {
         "schema": "resource-monitor/process-observation-v1", "scope": "user",
@@ -61,7 +68,9 @@ class SessionCadence(session_fixture.Fixture):
         # Boot clock ticks follow the dashboard clock, 1000 s after boot.
         self.enterContext(mock.patch.object(session_monitor, "_boot_ticks", side_effect=lambda: round(
             (self.wall.monotonic.return_value + 1000) * 100)))
-        self.sampler = primed(dashboard.Sampler(self.proc, 2, sys.executable, discovery="auto"), self)
+        # The Orca source's cadence: without a local session source, as in 0.8.0.
+        self.sampler = primed(dashboard.Sampler(self.proc, 2, sys.executable, discovery="auto",
+                                                session_sources="orca"), self)
 
     def tick(self, seconds, *, probe_delay=0):
         self.wall.monotonic.return_value = seconds
@@ -261,6 +270,8 @@ class ProcessDashboardTests(unittest.TestCase):
         self.census = self.census_class.return_value
         self.probe = self.census.observe
         self.probe.return_value = process_frame()
+        self.census.recognised.return_value = False  # no agent process: no local session row
+        self.census.outline.return_value = empty_view()
         self.clock = self.enterContext(mock.patch.object(dashboard.time, "monotonic", return_value=10))
         # The metadata cache's suspend-aware clock follows the mocked monotonic clock.
         self.enterContext(mock.patch.object(session_cache, "clock", lambda: self.clock.return_value))
@@ -294,11 +305,14 @@ class ProcessDashboardTests(unittest.TestCase):
         self.assertEqual(result["metrics"]["cpu_percent_one_core"], 0)
         self.assertIsNone(result["metrics"]["write_bytes_per_second"])
         self.assertEqual(frame["sessions"], [])
-        self.assertEqual(frame["session_sampling"], {
-            "status": "disabled", "sequence": 0, "age_seconds": None, "timestamp_utc": None,
-            "interval_seconds": 6, "warnings": [], "consecutive_failures": 0, "retry_after_seconds": None,
+        # No Orca source. session_sampling describes the local session sources, observed every tick.
+        self.assertEqual({**frame["session_sampling"], "timestamp_utc": None}, {
+            "status": "ok", "sequence": 1, "age_seconds": 0, "timestamp_utc": None,
+            "interval_seconds": 2, "warnings": [], "consecutive_failures": 0, "retry_after_seconds": None,
             "metadata_status": "disabled", "metadata_sequence": 0, "metadata_age_seconds": None,
             "metadata_interval_seconds": 30})
+        self.assertEqual(frame["session_discovery"]["sources"]["orca"],
+                         {"enabled": False, "state": "disabled", "rows": 0})
         self.fetch.assert_not_called()
         self.assertEqual(frame["process_discovery"]["status"], "ok")
         self.assertNotIn(PRIVATE, json.dumps(frame, allow_nan=False))
@@ -318,9 +332,13 @@ class ProcessDashboardTests(unittest.TestCase):
             query.assert_not_called()
             boot.assert_not_called()
         self.assertEqual(sampler.read()["sampling"]["status"], "ok")
+        # Orca not installed is a normal state (decision 4): the local sources carry the session list.
         source = sampler.read()["session_sampling"]
-        self.assertEqual((source["status"], source["sequence"]), ("unavailable", 2))
-        self.assertTrue(source["warnings"])
+        self.assertEqual((source["status"], source["sequence"], source["warnings"]), ("ok", 4, []))
+        discovery = sampler.read()["session_discovery"]
+        self.assertEqual((discovery["status"], discovery["sources"]["orca"]["state"], discovery["coverage"]),
+                         ("ok", "absent", []))
+        self.assertEqual(discovery["notes"], ["Orca is not installed."])
         self.assertEqual(self.probe.call_count, 4)
         self.assertEqual(self.jobs.call_count, 4)
         self.assertEqual(len(sampler.read()["processes"]), 1)
@@ -345,7 +363,11 @@ class ProcessDashboardTests(unittest.TestCase):
         frame = sampler.read()
         self.assertEqual(frame["sampling"]["status"], "partial")
         self.assertEqual(frame["process_discovery"]["status"], "ok")
-        self.assertEqual(frame["session_sampling"]["status"], "unavailable")
+        # A configured Orca CLI that is missing is a failure, unlike an optional one.
+        self.assertEqual(frame["session_sampling"]["status"], "partial")
+        self.assertTrue(any("configured Orca" in w for w in frame["session_sampling"]["warnings"]))
+        self.assertEqual(frame["session_discovery"]["sources"]["orca"]["state"], "failing")
+        self.assertTrue(any("configured Orca" in w for w in frame["session_discovery"]["coverage"]))
         self.assertTrue(any("configured Orca" in w for w in frame["sampling"]["warnings"]))
 
     def test_orca_mode_preserves_legacy_and_does_not_load_process_rules(self):
@@ -381,8 +403,8 @@ class ProcessDashboardTests(unittest.TestCase):
         sampler.sample()
         sampler.sample()
         # Only the failure resets the census, so rates never bridge it.
-        self.assertEqual(self.census.mock_calls, [mock.call.observe()] * 2 + [mock.call.reset()]
-                         + [mock.call.observe()] * 2)
+        calls = [call for call in self.census.mock_calls if call not in (mock.call.recognised(), mock.call.outline())]
+        self.assertEqual(calls, [mock.call.observe()] * 2 + [mock.call.reset()] + [mock.call.observe()] * 2)
         self.assertEqual(sampler.read()["process_discovery"]["status"], "ok")
         sampler.close()
         self.census.close.assert_called_once_with()
@@ -400,7 +422,8 @@ class ProcessDashboardTests(unittest.TestCase):
     def test_process_success_survives_other_failures_and_all_fail_preserves_age(self):
         self.jobs.side_effect = RuntimeError(PRIVATE)
         self.orca.side_effect = RuntimeError(PRIVATE)
-        sampler = self.sampler("auto", orca_cli="/missing/orca")
+        # The Orca source's own age and retry, without a local session source.
+        sampler = self.sampler("auto", orca_cli="/missing/orca", session_sources="orca")
         sampler.sample()
         good = sampler.read()
         self.assertEqual(good["sequence"], 1)

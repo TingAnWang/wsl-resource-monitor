@@ -3,6 +3,7 @@
 One census check reads the live /proc of idle children it forks itself; it is opt-in.
 """
 
+import contextlib
 import copy
 import ctypes
 import errno
@@ -109,7 +110,9 @@ class RecognitionTests(Fixture):
         self.node(23, comm="Codex", exe="GEMINI")
         with patch.object(monitor, "_read", wraps=monitor._read) as read:
             snap = self.snap()
-        self.assertEqual({c.args[1] for c in read.call_args_list}, {"stat", "status", "boot_id", "io"})
+        # self/status: the monitor's own NSpid line, once per call (for a denied ns/pid link).
+        self.assertEqual({c.args[1] for c in read.call_args_list},
+                         {"stat", "status", "boot_id", "io", "self/status"})
         self.assertEqual(snap["coverage"], {
             "partial": False, "truncated": False, "census_complete": True,
             "total_seen": 8, "sampled": 8, "returned": 8, "reasons": [],
@@ -123,6 +126,25 @@ class RecognitionTests(Fixture):
             self.assertEqual(rows[pid]["recognition"]["status"], "none")
         self.assertEqual(rows[22]["recognition"]["status"], "ambiguous")
         self.assertIsNone(rows[22]["agent_label"])
+
+    def test_antigravity_cli_is_a_builtin_agent(self):
+        self.node(10, comm="agy", exe="other")  # by task name
+        self.node(11, comm="node", exe="agy")  # by executable basename
+        self.node(12, comm="Agy", exe="agy-cli")  # exact and case-sensitive
+        census = monitor.Census(proc_root=self.proc)
+        self.addCleanup(census.close)
+        for snap in (self.snap(), census.observe()):
+            rows = {row["pid"]: row for row in snap["processes"]}
+            for pid in (10, 11):
+                self.assertEqual(rows[pid]["agent_label"], "agy")
+                self.assertEqual(rows[pid]["recognition"], {
+                    "status": "matched", "source": "builtin", "rule_ids": ["builtin.agy"]})
+            self.assertEqual(rows[12]["recognition"]["status"], "none")
+        # Reserved like the other built-in IDs.
+        self.cfg.write_text('version = 1\n[[agents]]\nid = "builtin.agy"\nlabel = "Mine"\ncomm = ["x"]\n')
+        self.cfg.chmod(0o600)
+        with self.assertRaises(ValueError):
+            monitor.load_rules(self.cfg)
 
     def test_packaged_example_and_selector_and_or(self):
         path = Path(__file__).resolve().parents[1] / "examples" / "agents.toml"
@@ -197,7 +219,7 @@ comm = ["codex", "test.*"]
         with (patch.object(monitor.os, "getuid", return_value=uid + 1),
               patch.object(monitor, "_read", wraps=monitor._read) as read):
             self.assertFalse(self.snap(rules=rules)["processes"])
-            self.assertEqual({c.args[1] for c in read.call_args_list}, {"boot_id"})
+            self.assertEqual({c.args[1] for c in read.call_args_list}, {"boot_id", "self/status"})
             row = self.row(scope="all-readable", rules=rules)
             self.assertEqual(row["uid"], uid)
             self.assertEqual(row["recognition"]["status"], "unavailable")
@@ -863,11 +885,11 @@ class CensusLifecycleTests(CensusFixture):
         # 13: an exec between the two reads of the kept stat.
         namespace, done = monitor._namespace, []
 
-        def exec_midway(directory):
+        def exec_midway(directory, *rest):
             if not done and os.readlink(f"/proc/self/fd/{directory}").endswith("/13"):
                 done.append(True)
                 self.long_stat(13, code=12288)
-            return namespace(directory)
+            return namespace(directory, *rest)
 
         self.due_now(census)
         with (patch.object(monitor, "_namespace", exec_midway),
@@ -999,6 +1021,356 @@ class CensusLifecycleTests(CensusFixture):
                        {"revalidate_seconds": True}, {"revalidate_seconds": 3601}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.census(**kwargs)
+
+
+class CensusViewTests(CensusFixture):
+    """The view of every sampled entry (for the local session tiers) and the terminal field."""
+
+    def set_tty(self, pid, value):
+        path = self.proc / str(pid) / "stat"
+        head, _, tail = path.read_text().rpartition(") ")
+        fields = tail.split()
+        fields[4] = str(value)  # stat field 7, tty_nr
+        path.write_text(head + ") " + " ".join(fields) + "\n")
+
+    def own_namespace(self, value=7):
+        (self.proc / "self/ns").mkdir(parents=True, exist_ok=True)
+        (self.proc / "self/ns/pid").symlink_to(f"pid:[{value}]")
+
+    def assert_entry_matches_row(self, entry, row):
+        self.assertEqual(
+            (entry.pid, entry.ppid, entry.start_ticks, entry.process_key, entry.agent_label,
+             entry.recognition_status, entry.recognition_source, entry.cpu_percent_one_core,
+             entry.cpu_percent_machine, entry.rss_bytes, entry.threads_count, entry.read_bytes,
+             entry.write_bytes),
+            (row["pid"], row["ppid"], row["start_ticks"], row["process_key"], row["agent_label"],
+             row["recognition"]["status"], row["recognition"]["source"],
+             row["metrics"]["cpu_percent_one_core"], row["metrics"]["cpu_percent_machine"],
+             row["metrics"]["rss_bytes"], row["metrics"]["threads_count"], row["counters"]["read_bytes"],
+             row["counters"]["write_bytes"]))
+
+    def test_terminal_decoding(self):
+        def encode(major, minor):  # the kernel's new_encode_dev
+            return (minor & 0xFF) | (major << 8) | ((minor & ~0xFF) << 12)
+
+        self.assertEqual(encode(136, 21), 34837)  # the value seen for pts/21 on this machine
+        cases = {b"0": None, b"34837": "pts/21", str(encode(136, 0)).encode(): "pts/0",
+                 str(encode(136, 255)).encode(): "pts/255", str(encode(136, 256)).encode(): "pts/256",
+                 str(encode(136, 4095)).encode(): "pts/4095",
+                 # tty_nr is printed as an int, so minors from 2**19 up come out negative
+                 str(encode(136, 2**19) - 2**32).encode(): "pts/524288",
+                 str(encode(136, 2**20 - 1) - 2**32).encode(): "pts/1048575",
+                 str(encode(4, 1)).encode(): None,  # /dev/tty1, a virtual console
+                 str(encode(5, 0)).encode(): None,  # /dev/tty
+                 str(encode(4, 64)).encode(): None,  # /dev/ttyS0
+                 str(encode(128, 3)).encode(): None,  # a pty master is never a controlling terminal
+                 str(encode(137, 0)).encode(): None,  # never assigned since every pts/N is (136, N)
+                 b"": None, b"-": None, b"-0": None, b"+34837": None, b"34837.0": None, b"x": None,
+                 str(2**32).encode(): None, b"1" * 11: None, b"-" + b"1" * 11: None}
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(monitor._terminal(raw), expected)
+
+    def test_view_lists_every_sampled_process_beyond_the_row_cap(self):
+        self.own_namespace()
+        self.node(10, comm="claude", exe="claude")
+        for pid in range(11, 20):
+            self.node(pid, parent=10, start=60 + pid, pages=pid)
+        self.set_tty(10, 34837)
+        census = self.census()
+        self.assertIsNone(census.view())  # before the first observation
+        with patch.object(monitor, "_MAX_ROWS", 4):
+            self.observe(census)
+            for pid in range(11, 20):
+                self.node(pid, parent=10, start=60 + pid, pages=pid, user=150 + pid)
+            snap = self.observe(census)
+        view = census.view()
+        self.assertIs(census.view(), view)  # built once per observation
+        self.assertEqual(len(snap["processes"]), 4)
+        self.assertEqual([entry.pid for entry in view.entries], list(range(10, 20)))
+        rows = self.rows(snap)
+        for entry in view.entries:
+            self.assertIsInstance(entry, monitor.ViewEntry)
+            self.assertEqual(entry.pid_namespace, 7)
+            self.assertIs(entry.user, True)
+            self.assertEqual(entry.terminal, "pts/21" if entry.pid == 10 else None)
+            if entry.pid in rows:
+                self.assert_entry_matches_row(entry, rows[entry.pid])
+            else:
+                self.assertEqual(entry.cpu_percent_one_core, (150 + entry.pid - 90) / 2)
+                self.assertEqual(entry.rss_bytes, entry.pid * 4096)
+        self.assertEqual((view.boot_id, view.scope, view.pid_namespace, view.complete, view.reasons),
+                         (BOOT, "user", 7, True, ()))
+        self.assertEqual((view.monotonic_ns, view.clock_ticks_per_second, view.logical_cpus),
+                         (snap["monotonic_ns"], 100, 4))
+        self.assertIsInstance(view.boot_ns, int)
+        # The cap changes only the published rows, never the view.
+        self.assertIn("row_limit", snap["coverage"]["reasons"])
+
+    def test_view_equals_rows_and_leaves_rows_unchanged(self):
+        self.own_namespace()
+        self.varied_tree()
+        rules = self.rules(ARGV_RULE, builtin=True)
+        census, plain = self.census(rules=rules), self.census(rules=rules)
+        for tick in range(3):
+            self.node(10, comm="codex", exe="codex", user=100 * tick)
+            snap, other = self.observe(census), plain.observe()
+            view = census.view()
+            # Asking for a view changes nothing in the published observation.
+            for key in ("processes", "coverage"):
+                self.assertEqual(snap[key], other[key])
+            # Below the row cap the view holds the published rows, in PID order.
+            rows = self.rows(snap)
+            self.assertEqual([entry.pid for entry in view.entries], sorted(rows))
+            for entry in view.entries:
+                self.assert_entry_matches_row(entry, rows[entry.pid])
+            self.assertFalse(view.complete)  # process 16 cannot be read
+            self.assertIn("process_unreadable", view.reasons)
+
+    def test_view_waits_for_an_observation_in_progress(self):
+        # Another thread asking for a view during an observation gets that observation's view
+        # once it is complete, never a view of nothing or of a half-recorded observation.
+        import threading
+        self.own_namespace()
+        self.node(11)
+        census = self.census()
+        self.observe(census)
+        first = census.view()
+        seen, started = [], threading.Event()
+
+        def ask():
+            started.set()
+            seen.append(census.view())
+        asker = threading.Thread(target=ask)
+        real = monitor._boot_clock
+
+        def during_observation():
+            asker.start()
+            started.wait(5)
+            asker.join(0.2)  # still blocked: the observation holds the census
+            seen.append("observing" if asker.is_alive() else "returned early")
+            return real()
+        with patch.object(monitor, "_boot_clock", during_observation):
+            self.observe(census)
+        asker.join(5)
+        self.assertEqual(seen[0], "observing")
+        self.assertIs(seen[1], census.view())
+        self.assertIsNot(seen[1], first)
+
+    def test_view_is_immutable_and_follows_each_observation(self):
+        self.own_namespace()
+        self.node(11, threads=2)
+        census = self.census()
+        self.observe(census)
+        first = census.view()
+        self.set_tty(11, 34837)
+        self.node(11, user=290, threads=5)
+        self.set_tty(11, 34837 + 1)  # read through the kept stat descriptor
+        self.observe(census)
+        second = census.view()
+        entry, = first.entries
+        self.assertEqual((entry.threads_count, entry.cpu_percent_one_core, entry.terminal), (2, None, None))
+        entry, = second.entries
+        self.assertEqual((entry.threads_count, entry.cpu_percent_one_core, entry.terminal), (5, 100, "pts/22"))
+        with self.assertRaises(AttributeError):
+            entry.pid = 12
+        with self.assertRaises(Exception):
+            second.entries = ()
+        census.reset()
+        self.assertIsNone(census.view())
+        census.close()
+        with self.assertRaises(ValueError):
+            census.view()
+
+    def test_view_costs_no_read_and_steady_ticks_read_only_kept_descriptors(self):
+        self.own_namespace()
+        for pid in range(11, 16):
+            self.node(pid)
+        census = self.census(revalidate_seconds=3600)
+        names = ("open", "stat", "fstat", "pread", "read", "readlink", "scandir")
+        self.observe(census)
+        census.view()
+        counts = []
+        for _ in range(3):
+            with contextlib.ExitStack() as stack:
+                calls = {name: stack.enter_context(patch.object(os, name, wraps=getattr(os, name)))
+                         for name in names}
+                self.observe(census)
+                observed = {name: mock.call_count for name, mock in calls.items()}
+                census.view()
+                self.assertEqual({name: mock.call_count for name, mock in calls.items()}, observed)
+            counts.append(observed)
+        # Per tick: one by-name stat and one pread of stat and of io per process, the PID
+        # listing and the boot ID twice. The own namespace was read once, at first sight.
+        self.assertEqual(counts, [counts[0]] * 3)
+        self.assertEqual((counts[0]["pread"], counts[0]["stat"], counts[0]["readlink"]), (10, 5, 0))
+
+    def test_namespace_user_scope_and_failed_observations(self):
+        uid = os.getuid()
+        self.node(11, namespace=7)
+        self.node(12, namespace=9)
+        (self.node(13) / "ns/pid").unlink()
+        self.node(14, uid=uid + 1)
+        census, wide = self.census(), self.census(scope="all-readable")
+        self.observe(census)
+        self.assertIsNone(census.view().pid_namespace)  # no proc/self here
+        self.own_namespace(9)
+        census.reset()
+        self.observe(census)
+        view = census.view()
+        self.assertEqual(view.pid_namespace, 9)
+        self.assertEqual({e.pid: (e.pid_namespace, e.user) for e in view.entries},
+                         {11: (7, True), 12: (9, True), 13: (None, True)})
+        self.observe(wide)
+        self.assertEqual({e.pid: e.user for e in wide.view().entries}, {11: True, 12: True, 13: True, 14: False})
+        # Mixed UIDs are outside user scope; revalidation notices a change of the saved UID.
+        (self.proc / "12/status").write_text(f"Uid:\t{uid}\t{uid}\t{uid + 1}\t{uid}\n")
+        for entry in wide._entries.values():
+            entry.due = 0
+        self.observe(wide)
+        self.assertEqual({e.pid: e.user for e in wide.view().entries}, {11: True, 12: False, 13: True, 14: False})
+        # A failed observation gives an empty view without a boot ID.
+        with patch.object(monitor, "_boot", side_effect=[BOOT, "changed"]):
+            self.observe(census)
+        view = census.view()
+        self.assertEqual((view.boot_id, view.entries, view.complete, view.pid_namespace, view.boot_ns),
+                         (None, (), False, None, None))
+        self.proc.rename(self.base / "hidden")
+        self.observe(census)
+        self.assertEqual((census.view().boot_id, census.view().entries), (None, ()))
+        self.assertIn("proc_unavailable", census.view().reasons)
+
+    def deny_namespace(self, pid):
+        ns = self.proc / str(pid) / "ns"
+        ns.chmod(0o600)  # no search permission: the readlink of ns/pid fails with EACCES
+        self.addCleanup(ns.chmod, 0o755)
+
+    def with_status(self, pid, line, uid=None):
+        uid = os.getuid() if uid is None else uid
+        (self.proc / str(pid) / "status").write_text(f"Name:\t{SECRET}\nUid:" + f"\t{uid}" * 4 + "\n" + line)
+
+    def own_status(self, line):
+        (self.proc / "self").mkdir(exist_ok=True)
+        (self.proc / "self/status").write_text("Name:\tmonitor\n" + line)
+
+    def namespaces(self, census):
+        self.observe(census)
+        return {entry.pid: entry.pid_namespace for entry in census.view().entries}
+
+    def test_a_denied_namespace_link_is_inferred_from_nspid(self):
+        self.own_namespace(9)
+        self.own_status("NSpid:\t4242\n")
+        cases = {
+            11: "NSpid:\t11\n",  # in the PID namespace of this procfs, like the monitor
+            12: "NSpid:\t12\t5\n",  # in a child PID namespace
+            13: "NSpid:\t99\n",  # one value, but not its PID
+            14: "",  # no line
+            15: "NSpid:\t15x\n",  # malformed
+            16: "NSpid:\t16\nNSpid:\t16\n",  # repeated
+            17: "NSpid:\n",  # empty
+            19: "NSpid:\t19\tx\n",  # a malformed value after its PID
+        }
+        for pid, line in cases.items():
+            self.node(pid, comm="codex", exe="codex", namespace=9)
+            self.with_status(pid, line)
+            self.deny_namespace(pid)
+        self.node(18, comm="codex", exe="codex", namespace=9)
+        self.with_status(18, "NSpid:\t18\n")
+        (self.proc / "18/ns/pid").unlink()  # missing, not denied: stays unknown
+        census = self.census()
+        rows = self.rows(self.observe(census))
+        self.assertEqual({entry.pid: entry.pid_namespace for entry in census.view().entries},
+                         {11: 9, **{pid: None for pid in range(12, 20)}})
+        # The reference path follows the same rule; the denied link is no gap once inferred.
+        reference = self.rows(self.snap())
+        for pid in range(11, 20):
+            self.assertEqual((rows[pid]["process_key"], rows[pid]["coverage"]["reasons"]),
+                             (reference[pid]["process_key"], reference[pid]["coverage"]["reasons"]))
+            self.assertEqual("namespace_unavailable" in rows[pid]["coverage"]["reasons"], pid != 11)
+        # The monitor's own NSpid line must show one value, and its own link must be readable.
+        for line in ("NSpid:\t4242\t1\n", "", "NSpid:\tx\n"):
+            self.own_status(line)
+            census.reset()
+            self.assertIsNone(self.namespaces(census)[11])
+            self.assertIn("namespace_unavailable", self.rows(self.snap())[11]["coverage"]["reasons"])
+        (self.proc / "self/status").unlink()
+        census.reset()
+        self.assertIsNone(self.namespaces(census)[11])
+        self.own_status("NSpid:\t4242\n")
+        (self.proc / "self/ns/pid").unlink()
+        census.reset()
+        self.assertIsNone(self.namespaces(census)[11])
+        self.own_namespace(9)
+        census.reset()
+        self.assertEqual(self.namespaces(census)[11], 9)
+
+    def test_only_a_denial_lets_nspid_decide(self):
+        self.own_namespace(9)
+        self.own_status("NSpid:\t4242\n")
+        self.node(11, comm="codex", exe="codex", namespace=9)
+        self.with_status(11, "NSpid:\t11\n")
+        real = os.readlink
+
+        def failing(code):
+            def readlink(path, *args, **kwargs):
+                if path == "pid":
+                    raise OSError(code, os.strerror(code))
+                return real(path, *args, **kwargs)
+            return readlink
+
+        for code, expected in ((errno.EPERM, 9), (errno.EACCES, 9), (errno.EIO, None),
+                               (errno.ENOENT, None), (errno.EINVAL, None)):
+            with self.subTest(errno.errorcode[code]), patch.object(monitor.os, "readlink", failing(code)):
+                census = self.census()
+                row = self.rows(self.observe(census))[11]
+                self.assertEqual({e.pid: e.pid_namespace for e in census.view().entries}, {11: expected})
+                self.assertEqual("namespace_unavailable" in row["coverage"]["reasons"], expected is None)
+                self.assertEqual(self.rows(self.snap())[11]["process_key"], row["process_key"])
+
+    def test_a_process_that_becomes_non_dumpable_keeps_its_key(self):
+        self.own_namespace(9)
+        self.own_status("NSpid:\t4242\n")
+        self.node(11, comm="codex", exe="codex", namespace=9)
+        self.with_status(11, "NSpid:\t11\n")
+        census = self.census()
+        key = self.rows(self.observe(census))[11]["process_key"]
+        self.assertEqual(self.rows(self.snap())[11]["process_key"], key)
+        self.deny_namespace(11)
+        self.assertEqual(self.rows(self.snap())[11]["process_key"], key)
+        # The census's periodic recheck reaches the same namespace: no new identification.
+        for entry in census._entries.values():
+            entry.due = 0
+        with patch.object(monitor, "_sample", wraps=monitor._sample) as sample:
+            rows = self.rows(self.observe(census))
+        self.assertEqual((sample.call_count, rows[11]["process_key"]), (0, key))
+        self.assertEqual(census.view().entries[0].pid_namespace, 9)
+        # A process in a child namespace whose link is denied is rechecked as unknown, and
+        # its key keeps the unknown namespace across the recheck as well.
+        self.node(12, comm="codex", exe="codex", namespace=9)
+        self.with_status(12, "NSpid:\t12\t3\n")
+        self.deny_namespace(12)
+        first = self.rows(self.observe(census))[12]["process_key"]
+        for entry in census._entries.values():
+            entry.due = 0
+        with patch.object(monitor, "_sample", wraps=monitor._sample) as sample:
+            rows = self.rows(self.observe(census))
+        self.assertEqual((sample.call_count, rows[12]["process_key"]), (0, first))
+        self.assertEqual({e.pid: e.pid_namespace for e in census.view().entries}, {11: 9, 12: None})
+
+    def test_capped_listing_makes_the_view_incomplete(self):
+        self.own_namespace()
+        for pid in range(11, 15):
+            self.node(pid)
+        census = self.census()
+        with patch.object(monitor, "_MAX_PIDS", 3):
+            self.observe(census)
+        view = census.view()
+        self.assertEqual((len(view.entries), view.complete, view.reasons), (3, False, ("pid_limit",)))
+        # An exit during the scan is not a gap in the view.
+        real = monitor._pids
+        with patch.object(monitor, "_pids", lambda root, issues: real(root, issues) + [99]):
+            self.observe(census)
+        self.assertEqual((census.view().complete, census.view().reasons), (True, ("process_changed",)))
 
 
 class CensusDescriptorTests(CensusFixture):

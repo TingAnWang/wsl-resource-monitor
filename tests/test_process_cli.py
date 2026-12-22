@@ -146,5 +146,7 @@ class ProcessCLI(unittest.TestCase):
                          "--agent-rules", "/fixture/agents.toml", "--port", "0")
         serve.assert_called_once_with(self.state.return_value, port=0, interval=2.0, session_interval=6.0,
                                       orca_cli=None, discovery="process", process_scope="all-readable",
-                                      agent_rules="/fixture/agents.toml", metadata_interval=30.0)
+                                      agent_rules="/fixture/agents.toml", metadata_interval=30.0,
+                                      session_sources=None, session_labels=(), claude_config_dir=None,
+                                      codex_home=None)
         self.assertEqual(cli.parser().prog, "wsl-resource")

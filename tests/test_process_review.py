@@ -22,7 +22,9 @@ class SourceReview(proc_fixture.Fixture):
         # Redirect only the root. The real census returns a structured failure
         # rather than raising for an unavailable boot ID or proc filesystem.
         with patch.object(process_monitor, "Census", partial(process_monitor.Census, proc_root=self.proc)):
-            self.sampler = dashboard.Sampler(self.base, 2, discovery="process")
+            # Local session sources stay on fixtures: no agent directory of this machine.
+            self.sampler = dashboard.Sampler(self.base, 2, discovery="process",
+                                             claude_config_dir=self.base / "claude")
         self.addCleanup(self.sampler.close)
 
     def frame(self):
@@ -77,11 +79,18 @@ class SourceReview(proc_fixture.Fixture):
         self.assertEqual(empty["process_discovery"]["status"], "ok")
         self.assertEqual(empty["processes"], [])
         self.node(pid=10)
-        (self.node(pid=11) / "status").unlink()
+        (self.node(pid=11) / "status").chmod(0)  # a read that should have worked
         incomplete = self.frame()
         self.assertEqual(incomplete["sequence"], empty["sequence"] + 1)
         self.assertEqual([row["pid"] for row in incomplete["processes"]], [10])
         self.assertEqual(incomplete["process_discovery"]["status"], "partial")
+        # A process that exited during the scan (its files are gone) is an expected gap (rule 13).
+        (self.proc / "11" / "status").unlink()
+        exited = self.frame()
+        self.assertEqual(exited["sequence"], incomplete["sequence"] + 1)
+        self.assertEqual(exited["process_discovery"]["status"], "ok")
+        self.assertEqual(exited["process_discovery"]["notes"], ["Some processes exited during the scan."])
+        self.assertTrue(exited["process_discovery"]["expected_gaps"]["exited_during_scan"])
 
 
 class CredentialReview(proc_fixture.Fixture):

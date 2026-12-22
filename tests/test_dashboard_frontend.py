@@ -27,6 +27,25 @@ class DashboardFrontendTest(unittest.TestCase):
         self.assertIn('row.reasons.includes("metadata_stale")', app)
         self.assertIn('const confirming = "%s";' % dashboard._REASONS["metadata_stale"], app)
 
+    def test_page_explains_every_reason_code_and_marks_the_server_failures(self):
+        # The page has a sentence for every row reason code the server can send, and warns
+        # (amber) for exactly the codes that are failures of the monitor (contract rule 13).
+        import json
+        import re
+        from delta_resource import dashboard, session_sources
+        root = Path(__file__).resolve().parent.parent
+        app = (root / "delta_resource" / "static" / "app.js").read_text(encoding="utf-8")
+        tests = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
+        self.assertEqual(set(json.loads(re.search(r"const serverReasons = (\[.*?\]);", tests, re.S)[1])),
+                         set(dashboard._REASONS))
+        table = re.search(r"const reasonText = \{(.*?)\n  \};", app, re.S)[1]
+        for code in dashboard._REASONS:
+            self.assertRegex(table, r"\n    %s:" % code)
+        failures = (session_sources.FAILURES | dashboard._ORCA_FAILURES) & set(dashboard._REASONS)
+        for source in (app, tests):
+            listed = re.search(r"(?:failureReasons|failureCodes) = new Set\((\[.*?\])\);", source, re.S)[1]
+            self.assertEqual(set(json.loads(listed)), failures)
+
     def test_documented_request_rate_matches_the_page(self):
         import re
         root = Path(__file__).resolve().parent.parent
