@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import signal
@@ -27,7 +28,7 @@ from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
 RUNNING_JOBS = install.running_jobs
@@ -122,8 +123,9 @@ class DistributionTests(unittest.TestCase):
             "README.md", "DISTRIBUTION_README.md", "install.py", "pyproject.toml", "MANIFEST.sha256"})
         self.assertEqual({name for name in files if name.startswith(("delta_resource/", "bin/"))},
                          set(install.RUNTIME) | {"bin/delta-resource"})
-        for name in ("docs/INSTALL_WSL.md", "docs/PROCESSES.md", "docs/RUNBOOK.md",
-                     "docs/VALIDATION.md", "examples/agents.toml",
+        self.assertTrue("](docs/BEGINNER_RUNBOOK.md)" in files["README.md"].read_text())
+        for name in ("docs/BEGINNER_RUNBOOK.md", "docs/INSTALL_WSL.md", "docs/PROCESSES.md",
+                     "docs/RUNBOOK.md", "docs/VALIDATION.md", "examples/agents.toml",
                      "delta_resource/limit_tests.py", "delta_resource/_limit_payload.py",
                      "tests/test_limit_tests.py", "tests/test_dashboard_limit_tests.py",
                      "delta_resource/sampling.py", "tests/test_sampling_backoff.py",
@@ -163,6 +165,13 @@ class DistributionTests(unittest.TestCase):
         self.invoke(*PYTHON, source / "scripts/build_release.py", "--output-dir", rebuilt)
         for artifact in (bundle.name, f"{bundle.name}.sha256", f"{NAME}.manifest.sha256"):
             self.assertEqual((rebuilt / artifact).read_bytes(), (directory / artifact).read_bytes())
+
+    def test_readme_has_no_broken_relative_link(self):
+        # README.md is the development one here and the distribution one in an archive. In the
+        # published repository it also carries the download links: folders, and files with ?raw=true.
+        links = re.findall(r"\]\(([^)]+)\)", (ROOT / "README.md").read_text())
+        targets = {re.split("[#?]", link, maxsplit=1)[0] for link in links if not link.startswith(("https://", "http://"))}
+        self.assertEqual(sorted(name for name in targets - {""} if not (ROOT / name).exists()), [])
 
     def test_install_moved_source_and_prefix_real_commands_and_assets(self):
         source = self.extract().rename(self.base / "extracted release")
@@ -564,6 +573,12 @@ class DistributionTests(unittest.TestCase):
         # The 0.8.0 uninstaller asks the user manager about running jobs; the fixture has none to ask.
         self.check_upgrade("wsl-resource", "0.8.0",
                            "2bb07f46008527921bed22e952804d349fff445df02e4436f98fb9e1e615f12e",
+                           completed=True)
+
+    def test_migrate_with_matching_090_uninstaller(self):
+        # As for 0.8.0: the 0.9.0 uninstaller has no user manager to ask in the fixture.
+        self.check_upgrade("wsl-resource", "0.9.0",
+                           "1aa3747f85302c6bafe09c3ece3fa34cdd77a55b6b1e19323716daeee00a451b",
                            completed=True)
 
     def check_upgrade(self, command, version, digest, *, completed=False):

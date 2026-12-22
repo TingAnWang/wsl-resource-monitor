@@ -238,6 +238,7 @@ class LocalHistory(Store):
         self.assertIn(f"{key}  claude_session  source agent_file (claude_session_file)  instances 1", text)
         self.assertIn("root PIDs 4242  terminals pts/3", text)
         self.assertIn("CPU seconds 3.0 (lower bound)", text)
+        self.assertIn("  Peak sampled RSS 0.0 MiB  peak processes 3  peak threads 12", text)
 
     def test_missing_sample_unmeasured_rows_and_pending_members(self):
         key = "claude:" + SID_A

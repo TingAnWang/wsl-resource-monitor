@@ -6,7 +6,15 @@ After [installing WSL Resource Monitor](INSTALL_WSL.md), start the dashboard in 
 "$HOME/.local/bin/wsl-resource" dashboard
 ```
 
-Open the complete link printed in that terminal. The dashboard uses port 8765 by default. Choose another with `--port 8766` or a free port with `--port 0`. It serves only on your machine's loopback address. Keep the printed link private. Its access token authorizes reading local measurements and starting or cancelling [real limit tests](#real-limit-tests). Each server restart prints a new link.
+The first line it prints is the link, the next a reminder to copy all of it, and the third names the [session sources](#agent-sessions-without-orca):
+
+```
+Open http://127.0.0.1:8765/#token=…
+Copy the whole link, including the part after #. Without that part the page shows no data.
+Session sources: orca, claude, process-tree; labels: none
+```
+
+Open the complete link printed in that terminal. The part after `#` is the access code. The page removes it from the address bar as soon as it has loaded and keeps it for that tab only, so an address copied from an open dashboard does not work in another tab. The dashboard uses port 8765 by default. Choose another with `--port 8766` or a free port with `--port 0`. It serves only on your machine's loopback address. Keep the printed link private. Its access token authorizes reading local measurements and starting or cancelling [real limit tests](#real-limit-tests). Each server restart prints a new link.
 
 Closing a tab leaves the server and any test running. Ctrl-C in the server terminal shuts down monitoring, which can take up to two seconds while the GPU reader's `nvidia-smi` exits, and requests cancellation and cleanup checks for that server's own active test. Other jobs and agents keep running. The dashboard installs no startup service and does not save monitoring observations automatically. For saved session history, use `sessions monitor --record` separately.
 
@@ -185,6 +193,11 @@ If a response goes missing, use **Refresh status** on the same server. Check whe
 
 ## Connection and sampling
 
-If the page reports an authentication error, reopen the complete link from the currently running server. A plain `http://127.0.0.1:8765/` link has no token for a new tab. If the port is occupied, use a different port. If readings are delayed, check the frame age, [GPU and Orca status](#when-gpu-or-orca-readings-fail) and coverage notes. Multiple browser tabs share one server sampler.
+If the page says **Access required**, the sentence below it names the cause:
+
+- **"The address of this page came without a usable access code."** The page was opened with a plain address such as `http://127.0.0.1:8765/`, for example one copied from another tab, or with a damaged link. Copy the whole link from the terminal line that starts with `Open`, including the part after `#`.
+- **"The dashboard refused the access code of this page."** The link comes from an earlier start of the dashboard, or part of it is missing. A tab that stayed open while the dashboard was restarted shows this too. Every start prints a new link: copy the whole link from the latest line that starts with `Open`.
+
+If the port is occupied, use a different port. If readings are delayed, check the frame age, [GPU and Orca status](#when-gpu-or-orca-readings-fail) and coverage notes. Multiple browser tabs share one server sampler.
 
 The [API guide](DASHBOARD_API.md) documents access controls, bounded retention and measurement semantics. The [monitoring guide](MONITOR.md) and [session guide](SESSIONS.md) describe controller and session behavior.

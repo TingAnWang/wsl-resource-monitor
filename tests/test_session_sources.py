@@ -13,12 +13,13 @@ from unittest import mock
 
 from delta_resource import agent_evidence as ae
 from delta_resource import local_sessions
+from delta_resource import process_monitor
 from delta_resource import session_sources as ss
 
 try:
-    from .test_local_sessions import BOOT, HZ, NS, entry, view
+    from .test_local_sessions import BOOT, HZ, NS, REFERENCE, census_of, entry, plain, random_tables, view
 except ImportError:
-    from test_local_sessions import BOOT, HZ, NS, entry, view
+    from test_local_sessions import BOOT, HZ, NS, REFERENCE, census_of, entry, plain, random_tables, view
 
 MACHINE = "0123456789abcdef0123456789abcdef"
 SID = "f49729d1-0a3c-4d1e-9b2a-7c5e8d9f0a1b"
@@ -523,6 +524,24 @@ class OrcaHierarchy(Fixture):
         self.assertEqual((row.pid, row.reasons, result.overlaps), (103, ("no_session_identity", "nested_overlap"),
                                                                   frozenset({"orca:beta"})))
 
+    def test_a_younger_process_is_not_the_parent_of_a_local_root(self):
+        # The parent PID of the local root names a process younger than the root: another process
+        # now has that number, so its Orca row does not overlap. From the view and from the
+        # parent links of a census alike.
+        inner = entry(103, 102, start=start_for(60), agent="gemini")
+        for age, overlap in ((61, True), (60, True), (59, False)):
+            above = entry(102, start=start_for(age))
+            orca = self.claims(verified={(102, above.start_ticks): "orca:beta"})
+            table = view([above, inner])
+            with census_of(table) as census:
+                results = {"view": self.sources().observe(table, orca, self.now),
+                           "links": self.sources().observe_census(census, orca, self.now)}
+            for name, result in results.items():
+                with self.subTest(age=age, entries=name):
+                    row, = result.rows
+                    self.assertEqual((row.pid, "nested_overlap" in row.reasons, result.overlaps),
+                                     (103, overlap, frozenset({"orca:beta"} if overlap else ())))
+
 
 class Labels(Fixture):
     def test_labels_off_read_and_keep_nothing(self):
@@ -593,7 +612,7 @@ class FakeCensus:
     def recognised(self):
         return self.answer
 
-    def view(self):
+    def links(self):
         self.views += 1
         return self.census_view
 
@@ -638,6 +657,35 @@ class CheapCheck(Fixture):
                 self.assertEqual(result, expected)
                 if not census_view.complete and census_view.boot_id:
                     self.assertEqual(result.reasons, ("census_incomplete",))
+
+    def test_a_census_gives_the_rows_of_the_reference_path(self):
+        # 0.9.0 gave observe() the full view and built its trees with REFERENCE. observe_census on
+        # a census with the same table gives the same rows (each with its tree), sums, reasons,
+        # counts, states and overlaps, without building the view. Orca's claims are random: roots
+        # and other processes of the table, deep ancestors included.
+        rng = random.Random(92)
+        met = dict.fromkeys(("rows", "claimed", "held", "overlap", "member_limit", "row_limit", "invalid"), 0)
+        for case, shape, table in random_tables(220, seed=93):
+            idents = [(item.pid, item.start_ticks) for item in table.entries]
+            chosen = rng.sample(idents, min(len(idents), rng.choice((0, 1, 5, 40))))
+            orca = rng.choice((None, ss.WAITING, ss.OrcaClaims(
+                "working", {ident: f"orca:{index}" for index, ident in enumerate(chosen)},
+                frozenset(rng.sample(idents, min(len(idents), 2))),
+                {ident: rng.randrange(NOW_TICKS) for ident in chosen}, rng.choice((None, 500, 9000)))))
+            with self.subTest(case=case, shape=shape), census_of(table) as census:
+                old, new = (self.sources(("process-tree",)) for _ in range(2))
+                with mock.patch.object(ss.local_sessions, "local_trees", REFERENCE):
+                    expected = old.observe(table if table.boot_id else None, orca, self.now)
+                with mock.patch.object(process_monitor.Census, "view", side_effect=AssertionError("a full view")):
+                    result = new.observe_census(census, orca, self.now)
+                self.assertEqual(plain(result), plain(expected))
+                self.assertEqual(new._asked, old._asked)
+            for name, true in (("rows", result.rows), ("claimed", result.roots["orca"]),
+                               ("held", result.roots["held"]), ("overlap", result.overlaps),
+                               ("invalid", result.roots["invalid"]),
+                               *((code, code in result.reasons) for code in ("member_limit", "row_limit"))):
+                met[name] += bool(true)
+        self.assertGreaterEqual(min(count for name, count in met.items() if name != "invalid"), 5, met)
 
     def test_close_is_idempotent(self):
         sources = self.sources(labels=("directory",))

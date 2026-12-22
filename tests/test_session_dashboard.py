@@ -43,8 +43,8 @@ def start_for(age):
 
 
 class FakeCensus:
-    """process_monitor.Census as the sampler uses it: observe(), recognised(), view(), outline(), reset(),
-    close()."""
+    """process_monitor.Census as the sampler uses it: observe(), recognised(), links() (here a full
+    view, which has the same interface), outline(), reset(), close()."""
 
     def __init__(self):
         self.raw = process_frame()
@@ -62,7 +62,7 @@ class FakeCensus:
     def recognised(self):
         return None if self.failing else any(e.recognition_status == "matched" for e in self.entries)
 
-    def view(self):
+    def links(self):
         self.views += 1
         return view(self.entries, complete=self.complete)
 
@@ -414,7 +414,9 @@ class Settings(Base):
             dashboard.serve(Path("unused"), port=0, discovery="process", session_labels=("directory",),
                             claude_config_dir=str(self.config))
         self.assertEqual(output.getvalue().splitlines(), [
-            "Open http://127.0.0.1:1/#token=fixture", "Session sources: claude, process-tree; labels: directory"])
+            "Open http://127.0.0.1:1/#token=fixture",
+            "Copy the whole link, including the part after #. Without that part the page shows no data.",
+            "Session sources: claude, process-tree; labels: directory"])
 
 
 class Statuses(Base):

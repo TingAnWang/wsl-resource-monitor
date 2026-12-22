@@ -118,7 +118,7 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
       createElementNS: (_, tag) => new Svg(tag)
     }),
     history: { replaceState: (_, __, url) => { location.replaced = url; location.hash = ""; } },
-    sessionStorage: {
+    sessionStorage: testApi.storage ?? {
       getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)
     },
@@ -556,6 +556,44 @@ test("fragment is cleared before fetching, stored in the tab and never echoed", 
   assert.equal(app.$("name").descendants().length, 1);
   const restored = await dashboard(frame(2), "", token);
   assert.equal(restored.requests[0].options.headers.Authorization, "Bearer " + token);
+});
+
+const noCode = /came without a usable access code.*removes the code from the address bar.*starts with "Open", including the part after #/;
+const refusedCode = /refused the access code.*earlier start of the dashboard, or part of it is missing.*Every start prints a new link.*starts with "Open"/;
+
+test("the access page tells an address without a code from a refused code", async () => {
+  // A plain address, an empty code and a damaged one: nothing is sent and nothing is kept.
+  for (const hash of ["", "#token=", "#token=cut%20off"]) {
+    const app = await dashboard(frame(1), hash);
+    assert.equal(app.requests.length, 0);
+    assert.equal(app.storage.size, 0);
+    assert.equal(app.$("status").textContent, "Live · Access required");
+    assert.equal(app.$("notice").hidden, false);
+    assert.match(app.$("notice").textContent, noCode);
+    assert.doesNotMatch(app.$("notice").textContent, /refused/);
+    app.$("simulation").click();
+    assert.match(app.$("limitIssue").textContent, noCode);
+  }
+  // A code from the link, or one this tab kept from an earlier start, that the server refuses.
+  for (const [hash, stored] of [["#token=" + token], ["", token]]) {
+    for (const status of [401, 403]) {
+      const app = await dashboard(status, hash, stored);
+      assert.equal(app.requests.length, 1);
+      assert.equal(app.storage.size, 0);
+      assert.equal(app.$("status").textContent, "Live · Access required");
+      assert.match(app.$("notice").textContent, refusedCode);
+      assert.doesNotMatch(app.$("notice").textContent, /without a usable/);
+      app.$("simulation").click();
+      assert.match(app.$("limitIssue").textContent, refusedCode);
+      assert.ok(!app.text().includes(token));
+    }
+  }
+  // Blocked tab storage is neither case, in both views.
+  const blocked = { getItem() { throw new Error("blocked"); } };
+  const app = await dashboard(frame(1), "", undefined, { storage: blocked });
+  assert.match(app.$("notice").textContent, /Allow tab session storage/);
+  app.$("simulation").click();
+  assert.match(app.$("limitIssue").textContent, /Storage blocked. Allow tab session storage/);
 });
 
 test("missing token, denial, offline, invalid schema and waiting stay in live mode", async () => {

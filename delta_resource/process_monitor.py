@@ -718,6 +718,58 @@ class CensusView:
     reasons: tuple
     entries: tuple
 
+    # What local_sessions.local_trees asks of a view, here and in CensusLinks.
+    def matched(self):
+        """The ViewEntry of every process recognised as exactly one agent, in PID order."""
+        return [entry for entry in self.entries if entry.recognition_status == "matched"]
+
+    def full(self, entry):
+        """The ViewEntry of one of the entries."""
+        return entry
+
+
+class CensusLinks:
+    """The latest observation as parent links first: what view() describes, with a ViewEntry made
+    only for the processes asked for (Census.links()).
+
+    Every field of CensusView has the same value here except entries: those are the census's own
+    records of the same processes in the same order, of which a caller may read pid, ppid and
+    start_ticks and nothing else. full(entry) is the ViewEntry that view() holds for that process
+    (one object per process), and matched() the ViewEntry of every recognised one.
+
+    The census reuses its records, so unlike a view this object ends with the next observe(),
+    reset() or close(): from then on entries, matched() and full() raise RuntimeError instead of
+    describing another observation. A ViewEntry it returned stays as it is. For the thread that
+    calls observe(), as the census itself.
+    """
+
+    __slots__ = (*(name for name in CensusView.__dataclass_fields__ if name != "entries"),
+                 "_census", "_latest", "_made")
+
+    def __init__(self, census, latest, outline):
+        for name in CensusView.__dataclass_fields__:
+            if name != "entries":
+                setattr(self, name, getattr(outline, name))
+        self._census, self._latest, self._made = census, latest, {}
+
+    @property
+    def entries(self):
+        if self._census._latest is not self._latest:
+            raise RuntimeError("the census has moved on")
+        return self._latest[5]
+
+    def matched(self):
+        return [self.full(entry) for entry in self.entries if entry.rank == 0]
+
+    def full(self, entry):
+        if self._census._latest is not self._latest:
+            raise RuntimeError("the census has moved on")
+        made = self._made.get(entry.pid)
+        if made is None:
+            made, = _view_entries((entry,))
+            self._made[entry.pid] = made
+        return made
+
 
 def _terminal(raw):
     """stat field 7 (tty_nr, the kernel's new_encode_dev of the controlling terminal) as
@@ -827,6 +879,24 @@ class _Entry:
     )
 
 
+_Entry.start_ticks = _Entry.start  # the same slot under ViewEntry's name, for CensusLinks
+
+
+def _view_entries(samples):
+    """The ViewEntry of each census record, from the values of its latest observation."""
+    make, terminal, entries = tuple.__new__, _terminal, []
+    for entry in samples:
+        identity = entry.identity
+        recognition = identity["recognition"]
+        tty = entry.tty
+        entries.append(make(ViewEntry, (
+            entry.pid, entry.ppid, entry.start, entry.key, entry.own, entry.namespace,
+            identity["agent_label"], recognition["status"], recognition["source"],
+            entry.cpu_rate, entry.machine, entry.rss, entry.threads, entry.read, entry.write,
+            None if tty == b"0" else terminal(tty))))
+    return entries
+
+
 def _materialize(entry):
     identity = entry.identity
     reasons = set(entry.gaps)
@@ -925,7 +995,8 @@ class Census:
     a process runs the reference checks and equals the reference row field for
     field. Rates come from the census's own per-process baselines, for every
     sampled process. coverage additionally carries totals and omitted sums (see _totals).
-    view() describes every process the latest observation sampled (see CensusView).
+    view() describes every process the latest observation sampled (see CensusView); links()
+    does so with the details of single processes on request (see CensusLinks).
     Use one census from one thread at a time; close() releases every descriptor.
     """
 
@@ -1003,6 +1074,17 @@ class Census:
                 return _replace(self._view, entries=())
             return None if self._latest is None else self._build_view(entries=False)
 
+    def links(self):
+        """The latest observation as CensusLinks, or None when view() is None: the same processes
+        and values as view() at a fraction of its cost when few of them are needed in full. Valid
+        until the next observation. No system call."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("process census is closed")
+            if self._latest is None:
+                return None
+            return CensusLinks(self, self._latest, self._build_view(entries=False))
+
     def recognised(self):
         """Whether the latest observation sampled a process recognised as exactly one agent
         (recognition status matched). Constant time: the selection already puts such processes
@@ -1014,17 +1096,7 @@ class Census:
 
     def _build_view(self, entries=True):
         boot, scope, monotonic_ns, hz, cpus, samples, issues, boot_ns = self._latest
-        make, terminal = tuple.__new__, _terminal
-        samples, entries = (samples if entries else ()), []
-        for entry in samples:
-            identity = entry.identity
-            recognition = identity["recognition"]
-            tty = entry.tty
-            entries.append(make(ViewEntry, (
-                entry.pid, entry.ppid, entry.start, entry.key, entry.own, entry.namespace,
-                identity["agent_label"], recognition["status"], recognition["source"],
-                entry.cpu_rate, entry.machine, entry.rss, entry.threads, entry.read, entry.write,
-                None if tty == b"0" else terminal(tty))))
+        entries = _view_entries(samples) if entries else ()
         return CensusView(
             boot_id=boot, scope=scope, monotonic_ns=monotonic_ns, boot_ns=boot_ns if boot else None,
             clock_ticks_per_second=hz, logical_cpus=cpus, pid_namespace=self._namespace if boot else None,

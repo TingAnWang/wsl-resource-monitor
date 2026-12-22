@@ -1,5 +1,79 @@
 # WSL Resource Monitor validation
 
+## 0.9.1 release status
+
+**872 tests passed and 22 optional tests were skipped** out of 894 in the offline suite on 2026-12-22, on one WSL 2 laptop with 16 logical CPUs. The skips are 7 upgrade checks that need the published archives of 0.2.0 through 0.7.1, 5 bounded systemd probes, 1 live process-census check and 9 live scenario tests. The page tests, run in Node, passed 114 of 114. With `DELTA_RESOURCE_LIVE_TESTS=1`, the 15 tests in `tests.test_core` passed. They start real bounded jobs, including the 5 probes, and left no service unit behind.
+
+The table names the commit of the development repository for each run. The authors of the changes and the reviewer also ran both suites on their own branches, and none failed.
+
+| Commit | State of the code | Check | Result |
+| --- | --- | --- | --- |
+| `4345f2f` | The small changes | Offline suite, page tests | 887 run, 23 skipped, none failed; 114 of 114 |
+| `abb7b3d` | The cheaper agent trees, after review | Offline suite, page tests | 889 run, 23 skipped, none failed; 113 of 113 |
+| `348df49` | Both together | Offline suite, page tests | 893 run, 23 skipped, none failed; 114 of 114 |
+| `b35aab7` | Version 0.9.1 and its documents, except this section | Offline suite, page tests, live job tests | 894 run, 22 skipped, none failed; 114 of 114; 15 of 15 |
+| The release commit | Version 0.9.1 and all its documents; the program is that of `b35aab7`, and one test was corrected | Offline suite, page tests, live job tests | 894 run, 22 skipped, none failed; 114 of 114; 15 of 15 |
+
+The upgrade checks from 0.8.0 and from 0.9.0 are part of the last run: records written by each of these versions were preserved through its own uninstaller and the 0.9.1 installer. The check from 0.9.0 is new.
+
+### Release archive
+
+Two trial builds of `wsl-resource-0.9.1.tar.gz` (87 files) were byte-identical, together with their checksum and manifest files. Every file matched the manifest, and none of the 298 relative links in the archive's 14 Markdown files was broken, section links included. Compared with 0.9.0, the archive adds one file, the [beginner runbook](BEGINNER_RUNBOOK.md), and removes none. The published checksum file identifies the archive.
+
+The archive built from the release commit was then checked.
+
+- **Build.** Two more builds were byte-identical, together with their checksum and manifest files. The archive matched its checksum file. After extraction all 86 entries of `MANIFEST.sha256` matched, and so did the 87 entries of the manifest file that is published beside the archive.
+- **Installation.** Installed from the extracted archive into a temporary prefix, with a temporary home, state and cache directory, the command printed `0.9.1`. `doctor` ended with exit 0, showed the GPU with its memory, printed its Sessions line and passed its control preflight. The tests shipped in the archive passed there: 889 run, 29 skipped, none failed, and the page tests 114 of 114. The archive leaves out one review-time installer test file, so its suite is 5 tests smaller than the development suite. Removal with `install.py --uninstall` left no file below the prefix, only its empty `bin` and `lib` directories.
+- **Upgrades.** In a copy of the published layout, which is the archive's files, the README with its download links and `downloads/` with the archives of 0.2.0 through 0.9.1, the suite passed with 889 run and 20 skipped. All nine upgrade checks ran there and passed: from each of 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.7.0, 0.7.1, 0.8.0 and 0.9.0 to 0.9.1, with that version's own uninstaller and its records kept. This check found one fault before the release: a new test of the links in `README.md` counted links to folders and links that end in `?raw=true` as broken, so it failed in the published layout. The test was corrected on the release commit. It still fails for a link to a missing file.
+- **The page.** The installed command was started on spare ports and its page loaded in headless Chromium. With the default sources the header read "Live · Connected", and a running Claude Code session was one verified Orca row. With `--session-sources claude,process-tree` it was one verified agent-record row. Opened without an access code, and with a code the dashboard did not know, the page showed the matching text under **Access required** and kept no code in the address bar. After the complete link was put into the same tab, it connected. No run raised a script error.
+
+### Independent review
+
+The cheaper agent trees were reviewed by an independent reviewer, who supported the change and found no difference from 0.9.0. The reviewer ran the dashboard samplers of 0.9.0 and of the new code side by side on the same made-up process tables, which changed between samples: 480 runs with 4,120 samples and 48,578 trees. Every frame was equal, apart from wall-clock times and the monitor's own cost. When the reviewer raised an error at each of 205 points where the new code asks the process scan for data, the frame was always the one that 0.9.0 gives when its scan fails.
+
+The reviewer then made 27 small deliberate changes to the code, called mutations. The tests caught 26. The last one concerned a check that 0.9.0 has too and that no test covered. A test for it was added, and it catches the change. The author of the trees had compared them with the 0.9.0 code on 440 random process tables, and the finished session rows on 220 more. The author's own 17 mutations were all caught.
+
+The small changes had no separate reviewer. Their code was read a second time when the changes were merged, which confirmed that the handling of the access code is unchanged.
+
+### Live checks
+
+These checks ran on the development laptop, from the source tree. The first three were made when the changes were merged, the last by the author of the change.
+
+- **Access required.** In headless Chromium the page showed the text for an address without an access code and the text for a refused code. The code was gone from the address bar. After the complete link was put into the same tab, the page connected. It raised no script error.
+- **Agent sessions.** With `--session-sources claude,process-tree` one running Claude Code session appeared as a verified agent-record row with CPU and memory, and with the default sources as its verified Orca row. The page raised no script error.
+- **`doctor`** showed the GPU with its memory after about two seconds and ended with exit 0. On the same machine 0.9.0 had printed `unknown (nvidia-smi timed out)`.
+- **`doctor` with a stand-in for `nvidia-smi`** showed the GPU when the stand-in answered after 0.8 and after 2 seconds. When it answered after 30 seconds, `doctor` said `timed out after 5 seconds` and ended after 5.1 seconds. The exit code was 0 each time.
+
+### Measurements
+
+[What is new in 0.9.1](../DISTRIBUTION_README.md#cost) lists the two matched measurements against 0.9.0, with every single run, and what they do not show. They measured the code of commit `348df49`, before the version number and the documents were set. In the first measurement every run received 30 frames in 60 seconds, except one run of 0.9.1 with 29. In the second every run received 45 frames in 90 seconds.
+
+The statuses were alike in both versions. Idle, `sampling`, `session_sampling` and `gpu_sampling` read `ok` in every frame. With extra processes, `sampling` and `session_sampling` read `partial` in every frame, in both versions. `gpu_sampling` read `partial` in three single frames, all with 3,500 extra processes: two with 0.9.1 and one with 0.9.0.
+
+The times for the tree step alone come from the author's measurement on synthetic process tables. The reviewer did not measure cost.
+
+### Not checked for 0.9.1
+
+- Whether the dashboard costs slightly more than 0.9.0 when every CPU is busy. The runs of one version differ too much to tell.
+- A real `nvidia-smi` that needs longer than five seconds. `doctor` was checked with a stand-in.
+- A machine without Orca installed, a running Codex, processes of Gemini CLI, opencode and Antigravity CLI, and containers. The limits stated for [0.9.0](#not-checked-for-090) still apply.
+- A real screen reader, and browsers other than headless Chromium.
+- The live process-census check, the opt-in live scenario suite (`DELTA_RESOURCE_SCENARIO_TESTS=1`, which includes a deliberate out-of-memory job), the installed real limit tests and a GPU workload. The code of controlled jobs is unchanged from 0.9.0.
+
+Other machines, other WSL kernels and other NVIDIA drivers remain unverified.
+
+### Check the dashboard without starting a job
+
+1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.9.1`. Read the preflight and open the private dashboard link. The process-only example keeps Orca disabled.
+2. In **Live**, compare [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) with the host cards at the same frame. Missing measurements should appear as gaps or dashes. Zero readings should remain visible. Filter the process list down to no matches. Overall history should continue updating.
+3. If GPU readings are available, check that the GPU status says **stream mode** and compare the reading time (**Query started**) with the host frame. In stream mode that time is when the reading arrived. A [GPU reading](DASHBOARD.md#gpu-history) can first appear in a later frame. A cached card should retain the earlier time without adding another chart point. An unsupported sensor can show a dash while another sensor reports zero.
+4. Clear the filter, select a process and use **Inspect** to pause at an earlier frame. Sort the rows, change pages if available and select another process. The overall and GPU samples should stay pinned. Collapse both panels, switch browser tabs and return. Expand the panels. The paused frame should still be selected. Choose **Resume** to see current readings. If GPU telemetry is unavailable, the other charts should still work.
+5. Under **Workloads**, choose **Sessions**, as in the [runbook](RUNBOOK.md#see-agent-sessions-without-orca). With an agent such as Claude Code running, its row should appear once it has run for 3 seconds, and its second line should name its source and terminal. The summary below the status line should list Orca as off. Grey notes need no action; amber should appear only for a failure.
+6. With Orca available, try the [two-second base and six-second Orca example](DASHBOARD.md#orca-sampling-and-freshness) with `--port 0` for a separate dashboard on a free port. Watch the Orca observation time and age over several frames. The same cached observation should contribute only one history point. If the GPU or Orca is unavailable, check its [age and retry status](DASHBOARD.md#when-gpu-or-orca-readings-fail) while other readings update. Pause and resume to compare the frozen and live countdowns. Check for a gap across the outage. Do not interrupt a working driver or agent to force a failure.
+7. On a fresh server, open **Simulation** and inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and check that simulated points stay separate. Stop only your test dashboards with Ctrl-C when finished. Ctrl-C can take up to two seconds while the GPU query ends.
+
+These checks require no controlled jobs, GPU workload or system changes.
+
 ## 0.9.0 release status
 
 **860 tests passed and 23 optional tests were skipped** out of 883 in the offline suite on 2026-12-22, on one WSL 2 laptop with 16 logical CPUs. The skips are 8 upgrade checks that need the published archives of older versions, 5 bounded systemd probes, 1 live process-census check and 9 live scenario tests. The page tests, run in Node, passed 113 of 113. With the published archives of 0.2.0 through 0.8.0 supplied, the 8 upgrade checks passed: records written by each of these versions were preserved through its own uninstaller and the 0.9.0 installer. With `DELTA_RESOURCE_LIVE_TESTS=1`, the 15 tests in `tests.test_core` passed. They start real bounded jobs, including the 5 probes.
@@ -35,7 +109,7 @@ These checks ran on the development laptop: Ubuntu 24.04 on WSL 2, with Orca ins
 
 ### Measurements
 
-[What is new in 0.9.0](../DISTRIBUTION_README.md#cost) lists the dashboard's cost against 0.8.0 and the conditions: five scenarios, three runs of 120 seconds for each version, the versions alternating. The runs measured the code of this release before its version number and documents were set. The [session guide](SESSIONS.md#observe-agents-without-orca) gives the cost of the `sessions` commands, measured on a development build.
+[What was new in 0.9.0](../DISTRIBUTION_README.md#cost-1) lists the dashboard's cost against 0.8.0 and the conditions: five scenarios, three runs of 120 seconds for each version, the versions alternating. The runs measured the code of this release before its version number and documents were set. The [session guide](SESSIONS.md#observe-agents-without-orca) gives the cost of the `sessions` commands, measured on a development build.
 
 ### Not checked for 0.9.0
 
@@ -48,17 +122,7 @@ These checks ran on the development laptop: Ubuntu 24.04 on WSL 2, with Orca ins
 
 Other machines, other WSL kernels and other NVIDIA drivers remain unverified.
 
-### Check the dashboard without starting a job
-
-1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.9.0`. Read the preflight and open the private dashboard link. The process-only example keeps Orca disabled.
-2. In **Live**, compare [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) with the host cards at the same frame. Missing measurements should appear as gaps or dashes. Zero readings should remain visible. Filter the process list down to no matches. Overall history should continue updating.
-3. If GPU readings are available, check that the GPU status says **stream mode** and compare the reading time (**Query started**) with the host frame. In stream mode that time is when the reading arrived. A [GPU reading](DASHBOARD.md#gpu-history) can first appear in a later frame. A cached card should retain the earlier time without adding another chart point. An unsupported sensor can show a dash while another sensor reports zero.
-4. Clear the filter, select a process and use **Inspect** to pause at an earlier frame. Sort the rows, change pages if available and select another process. The overall and GPU samples should stay pinned. Collapse both panels, switch browser tabs and return. Expand the panels. The paused frame should still be selected. Choose **Resume** to see current readings. If GPU telemetry is unavailable, the other charts should still work.
-5. Under **Workloads**, choose **Sessions**, as in the [runbook](RUNBOOK.md#see-agent-sessions-without-orca). With an agent such as Claude Code running, its row should appear once it has run for 3 seconds, and its second line should name its source and terminal. The summary below the status line should list Orca as off. Grey notes need no action; amber should appear only for a failure.
-6. With Orca available, try the [two-second base and six-second Orca example](DASHBOARD.md#orca-sampling-and-freshness) with `--port 0` for a separate dashboard on a free port. Watch the Orca observation time and age over several frames. The same cached observation should contribute only one history point. If the GPU or Orca is unavailable, check its [age and retry status](DASHBOARD.md#when-gpu-or-orca-readings-fail) while other readings update. Pause and resume to compare the frozen and live countdowns. Check for a gap across the outage. Do not interrupt a working driver or agent to force a failure.
-7. On a fresh server, open **Simulation** and inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and check that simulated points stay separate. Stop only your test dashboards with Ctrl-C when finished. Ctrl-C can take up to two seconds while the GPU query ends.
-
-These checks require no controlled jobs, GPU workload or system changes.
+The dashboard checklist for 0.9.0 is the [0.9.1 checklist](#check-the-dashboard-without-starting-a-job) with version `0.9.0`.
 
 ## 0.8.0 release status
 
@@ -82,7 +146,7 @@ A dashboard started from the source tree on a free loopback port, with Orca poin
 
 The opt-in live scenario suite (`DELTA_RESOURCE_SCENARIO_TESTS=1`, which includes a deliberate out-of-memory job), the installed real limit tests and a GPU workload were not run. The page was checked in headless Chromium on development branches, and offline with the JavaScript checks, but not on the installed release. Other machines, other WSL kernels and other NVIDIA drivers remain unverified.
 
-The dashboard checklist for 0.8.0 is the [0.9.0 checklist](#check-the-dashboard-without-starting-a-job) with version `0.8.0` and without step 5: the 0.8.0 page calls the session list **Orca** and lists Orca sessions only.
+The dashboard checklist for 0.8.0 is the [0.9.1 checklist](#check-the-dashboard-without-starting-a-job) with version `0.8.0` and without step 5: the 0.8.0 page calls the session list **Orca** and lists Orca sessions only.
 
 ## 0.7.1 release status
 
@@ -96,7 +160,7 @@ The server initially reported **Waiting** with no device readings. All nine desk
 
 Offline fixtures covered failure recovery, repeated readings and a query spanning multiple host updates. The live samples did not exercise those cases. Another dashboard could query the same device during observation. These results cannot establish the cause of a slow response, guarantee future latency or predict behavior on other machines. No GPU workload or live enforcement test ran for 0.7.1. The [earlier CPU, memory and task checks](#separate-live-limit-checks) belong to 0.7.0.
 
-The dashboard checklist for 0.7.1 is the [0.9.0 checklist](#check-the-dashboard-without-starting-a-job) with version `0.7.1`, one-shot GPU queries, no stream-mode status and without step 5.
+The dashboard checklist for 0.7.1 is the [0.9.1 checklist](#check-the-dashboard-without-starting-a-job) with version `0.7.1`, one-shot GPU queries, no stream-mode status and without step 5.
 
 ## 0.7.0 release status
 

@@ -26,6 +26,7 @@ PUBLIC = (
     "pyproject.toml",
     "scripts/build_release.py",
     "bin/delta-resource",
+    "docs/BEGINNER_RUNBOOK.md",
     "docs/DASHBOARD.md",
     "docs/DASHBOARD_API.md",
     "docs/INSTALL_WSL.md",

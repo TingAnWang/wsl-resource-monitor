@@ -2,11 +2,74 @@
 
 Find out which Linux processes are using CPU, memory and storage I/O in WSL 2. Open a local dashboard or compare samples in a terminal. You can also run new commands with verified resource limits and inspect their recorded outcomes.
 
-**Version 0.9.0** shows your agent sessions without Orca. The dashboard's **Sessions** list, the `sessions` commands and the session records now work on a machine without Orca, and on a machine with Orca they also show agents started outside it. Controlled jobs are unchanged from 0.8.0. It is still pure Python using only the standard library, and it ships no compiled parts. [What is new in 0.9.0](#what-is-new-in-090) lists what you get and every change a user or script can notice, including statuses that no longer read `partial`. If you upgrade from 0.7.1 or earlier, also read [what was new in 0.8.0](#what-was-new-in-080): it lists changed exit codes.
+**Version 0.9.1** is a small release that clears up what 0.9.0 left rough. The page says why it needs access and what to do, `doctor` waits for a slow GPU driver as long as the dashboard does, `sessions report` shows memory in MiB, and the beginner runbook is part of the archive. No format changes: dashboard frames, the HTTP API and records are those of 0.9.0. It is still pure Python using only the standard library, and it ships no compiled parts. [What is new in 0.9.1](#what-is-new-in-091) lists what you get, what it costs and every change a user or script can notice. If you upgrade from 0.8.0, also read [what was new in 0.9.0](#what-was-new-in-090): it brought the agent sessions without Orca and statuses that no longer read `partial`. If you upgrade from 0.7.1 or earlier, also read [what was new in 0.8.0](#what-was-new-in-080): it lists changed exit codes.
 
-For a walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). Both are included in this archive. To upgrade from [0.8.0](docs/INSTALL_WSL.md#upgrade-from-080), [0.7.1](docs/INSTALL_WSL.md#upgrade-from-071), [0.7.0](docs/INSTALL_WSL.md#upgrade-from-070), [0.6.0](docs/INSTALL_WSL.md#upgrade-from-060), [0.5.0](docs/INSTALL_WSL.md#upgrade-from-050), [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), finish or stop your controlled jobs, [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.9.0. Keep your record directory settings.
+New to the monitor? Follow the [beginner runbook](docs/BEGINNER_RUNBOOK.md): numbered steps for each thing you may want to do, with the output to expect.
 
-## What is new in 0.9.0
+For a complete walkthrough, see the [step-by-step runbook](docs/RUNBOOK.md) and [validation guide](docs/VALIDATION.md). All three are included in this archive. To upgrade from [0.9.0](docs/INSTALL_WSL.md#upgrade-from-090), [0.8.0](docs/INSTALL_WSL.md#upgrade-from-080), [0.7.1](docs/INSTALL_WSL.md#upgrade-from-071), [0.7.0](docs/INSTALL_WSL.md#upgrade-from-070), [0.6.0](docs/INSTALL_WSL.md#upgrade-from-060), [0.5.0](docs/INSTALL_WSL.md#upgrade-from-050), [0.4.0](docs/INSTALL_WSL.md#upgrade-from-040), [0.3.0](docs/INSTALL_WSL.md#upgrade-from-030) or [0.2.0](docs/INSTALL_WSL.md#upgrade-from-020), finish or stop your controlled jobs, [prepare both releases](docs/INSTALL_WSL.md#before-upgrading) and use the matching old uninstaller before installing 0.9.1. Keep your record directory settings.
+
+## What is new in 0.9.1
+
+- **A clearer "Access required" page.** The page now tells two cases apart: its address came without a usable access code, or the dashboard refused the code. Each case has its own text, which says what probably happened and which link to copy. The access code itself is created, checked and kept exactly as in 0.9.0.
+- **A hint after the link.** When the dashboard starts, the line after the link says: `Copy the whole link, including the part after #. Without that part the page shows no data.`
+- **`doctor` reports the GPU as the dashboard does.** It now gives `nvidia-smi` five seconds to answer, as the dashboard does for a single query. In 0.9.0 it gave up after one second, so on a machine with a slow driver it could report the GPU as unknown while the dashboard showed it. If five seconds are not enough, the line says how long `doctor` waited.
+- **`sessions report` shows memory in MiB**, for example `Peak sampled RSS 456.4 MiB`, as `sessions status` does. It used to print bytes.
+- **The beginner runbook is in the archive.** [It](docs/BEGINNER_RUNBOOK.md) has numbered steps for each thing you may want to do, with the output to expect.
+- **Cheaper agent trees when several thousand processes run.** To show an agent with everything it started, the dashboard builds a process tree at every sample. Measured on synthetic process tables with 4,000 processes, that step now takes about a quarter to a half of its former time, and its result is the same. It is a small part of what the dashboard costs as a whole: see the next section.
+
+### Cost
+
+All figures come from one 16-CPU WSL 2 laptop, which its owner was using normally at the time. They describe that machine and are not guarantees.
+
+Two measurements on 2026-12-22 compared the code of 0.9.1, before its version number and documents were set, with 0.9.0. Each run started a dashboard of its own with a two-second interval and one client that read a frame every two seconds, and measured after a 12-second warm-up. The two versions alternated. CPU is in milliseconds per second of wall time: 10 ms/s is 1% of one logical CPU. "Server" is the dashboard process, and "total" adds its child processes. The figures are means, with the single runs in brackets.
+
+**First measurement:** 60 seconds per run, three runs for each version.
+
+| Scenario | Server, 0.9.0 | Server, 0.9.1 | Total, 0.9.0 | Total, 0.9.1 | Server memory in MiB, 0.9.0 | Server memory in MiB, 0.9.1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Idle | 4.04 (4.2, 4.3, 3.7) | 3.94 (4.0, 4.0, 3.8) | 11.57 | 11.09 | 29.7, 26.7, 26.6 | 26.5, 26.5, 26.3 |
+| 1,000 extra processes | 18.55 (18.6, 17.4, 19.6) | 18.22 (17.1, 17.8, 19.7) | 25.19 | 25.09 | 32.5, 32.9, 32.8 | 32.7, 33.0, 32.3 |
+| 3,500 extra processes | 45.77 (48.6, 43.6, 45.1) | 43.15 (39.9, 45.9, 43.7) | 52.74 | 49.90 | 40.2, 40.5, 40.0 | 40.1, 40.2, 39.6 |
+| 1,000 extra processes and one CPU-bound process per logical CPU | 27.78 (35.6, 22.4, 25.3) | 30.22 (31.3, 30.6, 28.8) | 36.54 | 39.81 | 32.4, 32.4, 32.4 | 32.3, 32.5, 32.2 |
+
+**Second measurement:** the last two scenarios again, 90 seconds per run, four runs for each version, because the first measurement did not decide them.
+
+| Scenario | Server, 0.9.0 | Server, 0.9.1 | Total, 0.9.0 | Total, 0.9.1 |
+| --- | ---: | ---: | ---: | ---: |
+| 3,500 extra processes | 43.37 (44.8, 42.1, 43.8, 42.8) | 42.74 (41.9, 43.1, 42.2, 43.7) | 50.49 | 49.38 |
+| 1,000 extra processes and one CPU-bound process per logical CPU | 23.57 (20.4, 29.3, 24.5, 20.1) | 24.37 (23.1, 24.3, 20.7, 29.4) | 33.05 | 34.13 |
+
+**How to read this.**
+
+- **For the dashboard as a whole, no difference is shown, in either direction.** In every scenario the runs of the two versions overlap.
+- With 3,500 extra processes, the mean of the server fell in both measurements, by 2.62 and by 0.63 ms/s. The second figure is close to the 0.7 ms/s that the separate measurement of the tree step below predicts.
+- With 1,000 extra processes and every logical CPU busy, the mean of the server rose in both measurements, by 2.44 and by 0.80 ms/s. In the second measurement the runs of each version alone ranged from about 20 to 29 ms/s. No increase is shown, but one smaller than that spread cannot be excluded.
+- Memory did not change.
+
+**The tree step alone.** Measured on synthetic process tables with 4,000 processes, as the median time per sample:
+
+| Agents | 0.9.0 | 0.9.1 |
+| --- | ---: | ---: |
+| 1 | 1,621 µs | 351 µs |
+| 10 | 2,102 µs | 651 µs |
+| 64 | 2,595 µs | 1,277 µs |
+
+With 60 processes there is little to gain: 109 and 101 µs with 10 agents. The trees are identical to those of 0.9.0. The author of the change and, independently, a reviewer compared them with the 0.9.0 code.
+
+**Compared with 0.8.0.** Version 0.9.0 made the dashboard more expensive with 3,500 extra processes. In an earlier measurement of the same day the server used 42.20 ms/s in 0.8.0 and 45.07 ms/s in 0.9.0. Version 0.9.1 takes back only a part of that: by the estimate from the tree step, about a quarter of the 2.9 ms/s. Figures from different measurements cannot be compared directly, so there is no figure for 0.9.1 against 0.8.0.
+
+### Changes you or your scripts can notice
+
+**Not changed.** Dashboard frames, the HTTP API, job and session records, row keys, statuses and reason codes are the same as in 0.9.0. So are the exit codes and every option.
+
+- **Start-up output of the dashboard.** There is one more line after the link, so the line that names the session sources is now the third. A script should look for the line that starts with `Session sources:` and not count lines. The link is still the first line and still starts with `Open`.
+- **Text of `sessions report`.** `Peak sampled RSS (bytes) 478609408` now reads `Peak sampled RSS 456.4 MiB`, and `Highest single-job kernel memory peak` changed in the same way. Scripts should read `sessions report --json`, which did not change and still gives bytes.
+- **`doctor`** can take up to five seconds longer where `nvidia-smi` is slow. After a timeout the text reads `nvidia-smi timed out after 5 seconds`. In `doctor --json` the reason is still `nvidia-smi timed out`. The rules for its exit code did not change. The other commands still give `nvidia-smi` one second.
+- **The page.** The texts under **Access required** are new, and **Simulation → Real limit tests** shows the same text as **Live**.
+- **Python callers.** `Census.links()` is new, and nothing was removed. See [process discovery](docs/PROCESSES.md#snapshot-identity-and-coverage).
+- **Installing and upgrading** work as in 0.9.0. A 0.9.0 installation must be removed with its own uninstaller first, and that uninstaller refuses while controlled jobs are running. See [upgrade from 0.9.0](docs/INSTALL_WSL.md#upgrade-from-090).
+
+## What was new in 0.9.0
 
 ### Sessions without Orca
 
@@ -56,7 +119,7 @@ Only with 3,500 extra processes is the difference larger than the spread between
 
 Child processes cost the same in both versions (6.2–7.5 ms/s without CPU-bound load): 0.9.0 starts no new program and makes no extra Orca query. The server's resident memory was 25.7–25.9 MiB idle for 0.8.0 and 26.4–26.7 MiB for 0.9.0, with one 0.9.0 run at 29.9 MiB. With 3,500 extra processes it was 38.7–38.9 MiB for 0.8.0 and 40.3 MiB for 0.9.0.
 
-Every run with extra load delivered 60 distinct samples in 60 polls. In the idle runs of both versions the test client, which polls at a fixed rate, happened to ask at the moment a sample was published and received 57 to 60. The two versions' statuses differed only as described under [Statuses](#changes-you-or-your-scripts-can-notice) below.
+Every run with extra load delivered 60 distinct samples in 60 polls. In the idle runs of both versions the test client, which polls at a fixed rate, happened to ask at the moment a sample was published and received 57 to 60. The two versions' statuses differed only as described under [Statuses](#changes-you-or-your-scripts-can-notice-1) below.
 
 The page costs about what the 0.8.0 page cost. With the largest frame (64 session rows and 512 process rows) and the session list open, its main-thread time per poll in headless Chromium was 20.5 ms on a development build, against 21.8 ms for the 0.8.0 page. It has no new timer and makes no new request.
 
@@ -79,7 +142,7 @@ The cost of the `sessions` commands with the new sources is in the [session guid
 - `process_discovery` gains `notes` and `expected_gaps`.
 - With a source other than Orca on, as by default, `session_sampling` describes the whole session list: its `sequence` advances at every tick and `interval_seconds` is the base interval. Its `metadata_*` fields still describe Orca. With Orca as the only source, `session_sampling` is as in 0.8.0.
 - A new agent gets its row once it has run for 3 seconds. An agent that Orca may still report is held back for up to 30 seconds, so that it does not appear first as one row and then as another.
-- After the link, the dashboard prints a second line that names the session sources and labels in effect, for example `Session sources: orca, claude, process-tree; labels: none`.
+- After the link, the dashboard prints a line that names the session sources and labels in effect, for example `Session sources: orca, claude, process-tree; labels: none`.
 
 **Session commands.**
 
@@ -182,16 +245,16 @@ Most of the saving is in child processes: 71.2–111.7 ms/s for 0.7.1 and 6.7–
 Use Python 3.12 or newer in your WSL distribution. Copy the archive and checksum to a fresh directory on the Linux filesystem. Run the following commands there as your normal user, stopping if a check fails.
 
 ```sh
-sha256sum -c wsl-resource-0.9.0.tar.gz.sha256
-tar -xzf wsl-resource-0.9.0.tar.gz
-cd wsl-resource-0.9.0
+sha256sum -c wsl-resource-0.9.1.tar.gz.sha256
+tar -xzf wsl-resource-0.9.1.tar.gz
+cd wsl-resource-0.9.1
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 "$HOME/.local/bin/wsl-resource" doctor
 ```
 
-Check that the installed command prints `0.9.0`. The checksums detect changed files. Obtain the release from a trusted source. The installer needs no sudo, pip, network connection, Node or shell profile changes. The launcher uses the Python interpreter that ran the installer. Keep that interpreter and the extracted release for later use. For an alternate location, use `python3 install.py --prefix "$HOME/WSL Tools"` and the executable path printed by the installer.
+Check that the installed command prints `0.9.1`. The checksums detect changed files. Obtain the release from a trusted source. The installer needs no sudo, pip, network connection, Node or shell profile changes. The launcher uses the Python interpreter that ran the installer. Keep that interpreter and the extracted release for later use. For an alternate location, use `python3 install.py --prefix "$HOME/WSL Tools"` and the executable path printed by the installer.
 
 The tested baseline is Ubuntu 24.04 on WSL 2 with Python 3.12 and systemd 255. `doctor` reports each feature separately. Its exit code reflects controlled-job readiness. A blocked control preflight can still leave process and host monitoring available. See [WSL setup](docs/INSTALL_WSL.md) for filesystem and systemd requirements.
 
@@ -202,7 +265,7 @@ The tested baseline is Ubuntu 24.04 on WSL 2 with Python 3.12 and systemd 255. `
 "$HOME/.local/bin/wsl-resource" dashboard
 ```
 
-Open the complete loopback link printed by the server. Keep it private because the per-launch token permits viewing local measurements and requesting real limit tests. If the port is busy, use `dashboard --port 0`. Closing the browser leaves the server and any test running. No startup service is installed.
+Open the complete loopback link printed by the server, including the part after `#`. An address copied from an open dashboard page does not work, because the page removes that part. Keep the link private because the per-launch token permits viewing local measurements and requesting real limit tests. If the port is busy, use `dashboard --port 0`. Closing the browser leaves the server and any test running. No startup service is installed.
 
 Compare [Overall WSL usage](docs/DASHBOARD.md#overall-wsl-usage) with a selected workload. CPU covers all logical CPUs, RAM used is total minus available, and swap used is total minus free. The overall, shared GPU and workload charts pause, inspect and resume together. Overall charts remain available with no jobs or matching rows.
 
@@ -254,4 +317,4 @@ The browser keeps up to 180 live samples in memory. The separate [completed-job 
 
 Jobs started with `wsl-resource run` save records, and `sessions monitor --record` explicitly saves session observations. New installations normally use `~/.local/state/wsl-resource` or the corresponding XDG state directory. A sole legacy `delta-resource` store is reused in place. Use `WSL_RESOURCE_STATE_DIR` to select a private directory. The [state selection guide](docs/INSTALL_WSL.md#choose-a-record-directory) explains how to resolve conflicting paths.
 
-After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.9.0 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files. It also deletes the dashboard's Orca CLI compile cache.
+After your jobs finish, check any real test's cleanup and stop the dashboard. Run `python3 install.py --uninstall` from the extracted 0.9.1 release. Repeat your `--prefix` option if applicable. The uninstaller preserves records and unrelated files. It also deletes the dashboard's Orca CLI compile cache.

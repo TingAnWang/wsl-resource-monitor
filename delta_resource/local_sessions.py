@@ -6,6 +6,10 @@ rules file, which gives agent "unknown"), that passes the user-scope rule and th
 monitor's own PID namespace. Its members are its descendants by parent PID in the same census
 observation; the census pinned and read every one of them, so nothing here touches /proc.
 
+The walks need only each process's PID, parent PID and start ticks. The full entry (ViewEntry) is
+taken for recognised processes and tree members alone, so a view that makes entries on request
+(process_monitor.CensusLinks) makes few of them.
+
 A recognised process below a root is a member of that root's tree and not a root of its own.
 Each root lists those processes as nested trees, so the caller can give one a row of its own
 when it has its own cross-checked identity.
@@ -137,11 +141,11 @@ def _order(entry):
 
 
 def _outermost(candidates, by_pid):
-    """For each candidate PID, the outermost candidate entry on its chain of parents (itself if
-    none). A link to a parent younger than the child is no link: a descendant cannot be older
-    than its parent, so its recorded parent PID names another process. Each process is resolved
-    once, so the walk is linear in the number of entries."""
-    top = {}  # pid -> outermost candidate entry at or above it, or None
+    """For each candidate PID, the outermost candidate (one of the view's entries) on its chain of
+    parents (itself if none). A link to a parent younger than the child is no link: a descendant
+    cannot be older than its parent, so its recorded parent PID names another process. Each
+    process is resolved once, so the walk is linear in the number of entries."""
+    top = {}  # pid -> outermost candidate at or above it, or None
     for pid in candidates:
         if pid in top:
             continue
@@ -223,6 +227,7 @@ def _sums(members, reasons):
 
 def _tree(view, entry, agent, children, limit, outer_key):
     members, reasons, truncated = _members(entry, children, limit)
+    entry, members = view.full(entry), tuple(map(view.full, members))
     cpu, machine, rss, threads, missing = _sums(members, reasons)
     if not view.complete:
         reasons.add("census_incomplete")
@@ -243,8 +248,8 @@ def _tree(view, entry, agent, children, limit, outer_key):
 
 
 def local_trees(view):
-    """Agent roots and their trees for one CensusView (Census.view(), which may be None).
-    No system call, no I/O.
+    """Agent roots and their trees for one census observation: Census.view() or, with the same
+    result for less work, Census.links() (either may be None). No system call, no I/O.
 
     Caps, as the Orca path has them: at most MAX_ROWS top-level roots, oldest first (by start
     ticks, then PID), so a new agent never displaces an existing row; the others are counted in
@@ -263,7 +268,7 @@ def local_trees(view):
         return LocalTrees(False, view.boot_id if view is not None else None, (), 0, 0, False,
                           ("census_unavailable",))
     entries, namespace = view.entries, view.pid_namespace
-    matched = [entry for entry in entries if entry.recognition_status == "matched"]
+    matched = view.matched()
     if matched and namespace is None:
         # Without the monitor's own namespace no recognised process can be placed. With none
         # recognised nothing is hidden, so that case falls through to "no candidate" below.

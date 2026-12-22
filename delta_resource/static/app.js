@@ -617,7 +617,13 @@
   // Read age from the server's monotonic measurement, then let it grow locally
   // even if fetch stalls or the same envelope keeps arriving.
   const problems = {
-    access: ["Access required", "Open the complete dashboard link printed by the running command in this tab."],
+    access: ["Access required", "The address of this page came without a usable access code. The page removes the code " +
+      "from the address bar as soon as it has loaded, so an address copied from another tab, or typed without the code, " +
+      "cannot open the dashboard. Copy the whole link from the terminal line that starts with \"Open\", " +
+      "including the part after #."],
+    refused: ["Access required", "The dashboard refused the access code of this page. The link comes from an earlier " +
+      "start of the dashboard, or part of it is missing. Every start prints a new link. Copy the whole link from the " +
+      "latest terminal line that starts with \"Open\"."],
     storage: ["Storage blocked", "Allow tab session storage and reopen the dashboard link."],
     offline: ["Offline", "Cannot reach the local dashboard. Retrying automatically."],
     invalid: ["Invalid response", "The response does not match the dashboard format. Retrying automatically."],
@@ -628,6 +634,9 @@
     connecting: ["Connecting", "Connecting to the local monitor."],
     unknown: ["Age unknown", "Sample freshness is unknown."]
   };
+  // Selects which of the two access texts is shown, nothing else.
+  let codeRefused = false;
+  const problem = state => problems[state === "access" && codeRefused ? "refused" : state];
 
   function sourceHealth(name) {
     const source = (live.paused || live)[name];
@@ -706,7 +715,7 @@
       if (Math.max(age || 0, unchanged) > Math.max(5, live.interval * 2)) state = "stale";
       else if (age === null && state === "ok") state = "unknown";
     }
-    const issue = problems[state];
+    const issue = problem(state);
     $("health").dataset.state = state;
     const status = "Live · " + (issue ? issue[0] : "Connected");
     if ($("status").textContent !== status) $("status").textContent = status;
@@ -822,6 +831,7 @@
   function revokeAccess() {
     authorized = false;
     live.state = "access";
+    codeRefused = true;
     sessionStorage.removeItem(tokenKey);
     renderLimitControls();
     health();
@@ -2211,7 +2221,7 @@
     setText($("limitState"), label);
     $("limitState").dataset.tone = !fresh || tests.pending || tests.stopping ? "warn" : busy ? "active" : tests.tone;
     const notes = [];
-    if (!authorized) notes.push("Access required. Reopen the complete link from the running dashboard.");
+    if (!authorized) notes.push(problem(live.state).join(". "));
     else if (tests.issue) notes.push(tests.issue);
     else if (data && stale) notes.push("Status is stale. Refresh to confirm the current test and cleanup.");
     if (tests.exhausted) notes.push("This server has reached its test request limit. New starts are disabled.");

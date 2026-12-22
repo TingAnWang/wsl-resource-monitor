@@ -149,7 +149,7 @@ class DoctorTests(unittest.TestCase):
             self.assertEqual(features[key]["status"], "unavailable")  # Orca: shown as "not installed"
             self.assertTrue(features[key]["next_steps"])
         self.show.assert_called_once_with()
-        self.probe.assert_called_once_with()
+        self.probe.assert_called_once_with(gpu_probe=capabilities._gpu)
         self.assertFalse(self.state.exists())
         self.assertEqual(list(self.runtime.iterdir()), [])
         text = self.command(0, human=True)
@@ -440,6 +440,52 @@ class DoctorTests(unittest.TestCase):
         gpu["devices"][0].update(memory_total_bytes=1024, memory_used_bytes=0, power_draw_watts=0,
                                  memory_utilization_percent=0, power_limit_watts=50, temperature_celsius=33)
         self.assertEqual(self.command(0)["capabilities"]["nvidia"]["status"], "ready")
+
+    def test_only_doctor_gives_the_device_query_the_dashboard_budget(self):
+        self.which.return_value = "/usr/lib/wsl/lib/nvidia-smi"
+        self.probe.side_effect = self.real_probe
+        waits = []
+
+        def driver(command, **_):
+            def communicate(timeout):
+                waits.append((command[1], timeout))
+                return (b"" if "compute-apps" in command[1] else
+                        b"0, GPU-00000000-0000-0000-0000-000000000001, Adapter, 1024, 0, 0, 0, 33, 4.5, 50\n"), None
+            return mock.Mock(returncode=0, communicate=communicate)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=driver):
+            data = capabilities.doctor()
+            self.assertEqual(data["host"]["gpu"]["devices"][0]["name"], "Adapter")
+            self.assertEqual(data["capabilities"]["nvidia"]["status"], "ready")
+            self.assertIn("Adapter   0%   VRAM 0/1024 MiB", capabilities.render_doctor(data))
+            (query, device), (_, processes) = waits
+            self.assertEqual(query, monitor._HOST_DEVICE_QUERY)
+            self.assertTrue(4 < device <= 5, device)
+            self.assertLessEqual(processes, 1)
+            # status, monitor and the samples of a job launched with run: at most one second a query.
+            waits.clear()
+            monitor.probe_host()
+            monitor._gpu(job=True)
+        self.assertEqual(len(waits), 3)
+        self.assertLessEqual(max(timeout for _, timeout in waits), 1)
+
+    def test_gpu_timeout_says_how_long_doctor_waited(self):
+        self.which.return_value = "/usr/lib/wsl/lib/nvidia-smi"
+        self.probe.side_effect = self.real_probe
+        child = mock.Mock(returncode=None)
+        child.communicate.side_effect = subprocess.TimeoutExpired("nvidia-smi", 5)
+        with mock.patch.object(subprocess, "Popen", return_value=child):
+            data = capabilities.doctor()
+        self.assertIsNone(monitor._GPU_PENDING)
+        child.kill.assert_called_once_with()
+        self.assertEqual(data["host"]["gpu"]["reasons"]["devices"], "nvidia-smi timed out")
+        self.assertEqual(data["capabilities"]["nvidia"]["status"], "unavailable")
+        text = capabilities.render_doctor(data)
+        self.assertIn("GPU (shared)   unknown (nvidia-smi timed out after 5 seconds)", text)
+        # The GPU never decides the exit code.
+        self.host["gpu"] = data["host"]["gpu"]
+        self.probe.side_effect = None
+        self.assertIn("timed out after 5 seconds", self.command(0, human=True))
 
     def test_host_and_asset_issues_are_separate_from_control(self):
         self.host.update(wsl=False, cpu_percent_all_cores=None)

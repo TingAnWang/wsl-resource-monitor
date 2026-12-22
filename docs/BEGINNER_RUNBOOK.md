@@ -1,13 +1,13 @@
 # WSL Resource Monitor: beginner runbook
 
-This guide covers **0.9.0**. Pick the scenario that matches what you want to do and follow its steps in order. Each scenario stands on its own and tells you what you should see after each step.
+This guide covers **0.9.1**. Pick the scenario that matches what you want to do and follow its steps in order. Each scenario stands on its own and tells you what you should see after each step.
 
 You do not need Orca for any scenario except the two that name it.
 
 | I want to… | Go to |
 | --- | --- |
 | Install the monitor for the first time | [Scenario 1](#scenario-1-install-for-the-first-time) |
-| Upgrade from 0.8.0 | [Scenario 2](#scenario-2-upgrade-from-080) |
+| Upgrade from 0.8.0 or 0.9.0 | [Scenario 2](#scenario-2-upgrade-from-080-or-090) |
 | See what is using my CPU and memory | [Scenario 3](#scenario-3-see-what-is-using-your-machine) |
 | See my AI agents, and I do not have Orca | [Scenario 4](#scenario-4-see-your-agents-without-orca) |
 | See my AI agents, and I use Orca | [Scenario 5](#scenario-5-see-your-agents-with-orca) |
@@ -61,39 +61,39 @@ Four words you will meet:
 
 3. Download these three files in your browser. The repository is private, so sign in to GitHub with an account that has access, or ask the owner for the files.
 
-   - [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.0/wsl-resource-0.9.0.tar.gz?raw=true)
-   - [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.0/wsl-resource-0.9.0.tar.gz.sha256?raw=true)
-   - [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.0/wsl-resource-0.9.0.manifest.sha256?raw=true)
+   - [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.1/wsl-resource-0.9.1.tar.gz?raw=true)
+   - [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.1/wsl-resource-0.9.1.tar.gz.sha256?raw=true)
+   - [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.1/wsl-resource-0.9.1.manifest.sha256?raw=true)
 
 4. Copy the files from your Windows Downloads folder into a new folder in your Linux home. Replace `YOUR_WINDOWS_NAME` with your Windows user name.
 
    ```sh
    mkdir -p ~/wsl-resource-download
-   cp /mnt/c/Users/YOUR_WINDOWS_NAME/Downloads/wsl-resource-0.9.0* ~/wsl-resource-download/
+   cp /mnt/c/Users/YOUR_WINDOWS_NAME/Downloads/wsl-resource-0.9.1* ~/wsl-resource-download/
    cd ~/wsl-resource-download
    ls
    ```
 
-   You should see three file names that start with `wsl-resource-0.9.0`.
+   You should see three file names that start with `wsl-resource-0.9.1`.
 
 5. Check that the files arrived unchanged, then unpack them. Run the lines one at a time.
 
    ```sh
-   sha256sum -c wsl-resource-0.9.0.tar.gz.sha256
-   tar -xzf wsl-resource-0.9.0.tar.gz
-   sha256sum -c wsl-resource-0.9.0.manifest.sha256
+   sha256sum -c wsl-resource-0.9.1.tar.gz.sha256
+   tar -xzf wsl-resource-0.9.1.tar.gz
+   sha256sum -c wsl-resource-0.9.1.manifest.sha256
    ```
 
-   The first line should print `wsl-resource-0.9.0.tar.gz: OK`. The third prints many lines, and every one should end in `OK`. If any line says `FAILED`, stop and download the files again.
+   The first line should print `wsl-resource-0.9.1.tar.gz: OK`. The third prints many lines, and every one should end in `OK`. If any line says `FAILED`, stop and download the files again.
 
 6. Install.
 
    ```sh
-   cd wsl-resource-0.9.0
+   cd wsl-resource-0.9.1
    python3 install.py
    ```
 
-   You should see `Installed WSL Resource Monitor 0.9.0 at` followed by a path that ends in `.local/bin/wsl-resource`.
+   You should see `Installed WSL Resource Monitor 0.9.1 at` followed by a path that ends in `.local/bin/wsl-resource`.
 
 7. Check the installation.
 
@@ -102,18 +102,21 @@ Four words you will meet:
    "$HOME/.local/bin/wsl-resource" doctor
    ```
 
-   The first command should print `0.9.0`. The second prints about a dozen lines. Look for these two:
+   The first command should print `0.9.1`. The second prints about a dozen lines. Look for these two:
 
    - A line that starts with `Dashboard ready`. It lists what works on your machine.
    - A line that starts with `Sessions ready`. It names the sources the monitor uses to find your agents.
 
    If the first of these lines says that controlled jobs are not ready, you can still do every scenario except 11.
 
-**Keep the folder `~/wsl-resource-download/wsl-resource-0.9.0`.** You need it later to remove or upgrade the monitor.
+**Keep the folder `~/wsl-resource-download/wsl-resource-0.9.1`.** You need it later to remove or upgrade the monitor.
 
-## Scenario 2: Upgrade from 0.8.0
+## Scenario 2: Upgrade from 0.8.0 or 0.9.0
 
-**You need:** the unpacked folders of both versions, `wsl-resource-0.8.0` and `wsl-resource-0.9.0`, next to each other in one folder. If you deleted the 0.8.0 folder, download its three files from the repository's `downloads/v0.8.0` folder and unpack them as in Scenario 1, steps 3 to 5. For 0.9.0, do Scenario 1, steps 3 to 5, and stop before step 6.
+**You need:** the unpacked folder of the version you have now, `wsl-resource-0.8.0` or `wsl-resource-0.9.0`, and the unpacked folder `wsl-resource-0.9.1`, next to each other in one folder.
+
+- For 0.9.1, do Scenario 1, steps 3 to 5, and stop before step 6.
+- If you deleted the folder of your old version, download its three files from the repository, from the folder `downloads/v0.8.0` or `downloads/v0.9.0`. Then copy and unpack them as in Scenario 1, steps 4 and 5, with the old version number in place of `0.9.1`.
 
 1. Stop your dashboard if it is running: click its terminal and press Ctrl-C.
 
@@ -123,7 +126,7 @@ Four words you will meet:
    "$HOME/.local/bin/wsl-resource" --version
    ```
 
-   You should see `0.8.0`. If you see another version, follow [the matching upgrade section](INSTALL_WSL.md#before-upgrading) instead.
+   You should see `0.8.0` or `0.9.0`. Remember which one: step 4 depends on it. If you see another version, follow [the matching upgrade section](INSTALL_WSL.md#before-upgrading) instead.
 
 3. Check that no limited job is still running.
 
@@ -133,15 +136,25 @@ Four words you will meet:
 
    You should see `0 loaded units listed.` If jobs are listed, wait until they finish.
 
-4. Go to the folder that holds both unpacked folders, remove 0.8.0 with its own installer, and install 0.9.0.
+4. Go to the folder that holds both unpacked folders, remove the old version with its own installer, and install 0.9.1.
+
+   If step 2 printed `0.9.0`:
+
+   ```sh
+   cd ~/wsl-resource-download
+   python3 wsl-resource-0.9.0/install.py --uninstall &&
+     python3 wsl-resource-0.9.1/install.py
+   ```
+
+   If step 2 printed `0.8.0`:
 
    ```sh
    cd ~/wsl-resource-download
    python3 wsl-resource-0.8.0/install.py --uninstall &&
-     python3 wsl-resource-0.9.0/install.py
+     python3 wsl-resource-0.9.1/install.py
    ```
 
-   You should see a line that starts with `Removed` and then a line that starts with `Installed WSL Resource Monitor 0.9.0`.
+   You should see a line that starts with `Removed` and then a line that starts with `Installed WSL Resource Monitor 0.9.1`.
 
 5. Check the result.
 
@@ -149,9 +162,11 @@ Four words you will meet:
    "$HOME/.local/bin/wsl-resource" --version
    ```
 
-   You should see `0.9.0`.
+   You should see `0.9.1`.
 
 Your saved records stay where they were. Nothing needs converting.
+
+**If step 4 says `Package and installer versions disagree`,** nothing was changed. The command used the folder of another version than the one installed. Go back to step 2 and use the block for the version it prints.
 
 **If step 4 says that controlled jobs are still running,** nothing was changed. Wait for the jobs to finish and run step 4 again.
 
@@ -163,14 +178,15 @@ Your saved records stay where they were. Nothing needs converting.
    "$HOME/.local/bin/wsl-resource" dashboard
    ```
 
-   You should see two lines like these:
+   You should see three lines like these:
 
    ```
    Open http://127.0.0.1:8765/#token=…
+   Copy the whole link, including the part after #. Without that part the page shows no data.
    Session sources: orca, claude, process-tree; labels: none
    ```
 
-2. Copy the whole first link, including everything after `#token=`, and open it in your browser. The link works only on your own computer. Keep it private: do not put it in screenshots or messages.
+2. Copy the whole link from the line that starts with `Open`, including everything after `#token=`, and open it in your browser. The link works only on your own computer. Keep it private: do not put it in screenshots or messages.
 
 3. Look at the top of the page. After a moment it should read **Live · Connected**.
 
@@ -186,7 +202,10 @@ Your saved records stay where they were. Nothing needs converting.
 "$HOME/.local/bin/wsl-resource" dashboard --port 0
 ```
 
-**If the page says "Access required",** you opened the address without its token. Open the complete link from the terminal again. Each time you start the dashboard it prints a new link.
+**If the page says "Access required",** read the sentence below it. There are two cases:
+
+- **The address came without a usable access code.** This happens when you copy the address from another browser tab or type it: the page removes the code from the address bar as soon as it has loaded. Copy the whole link from the terminal line that starts with `Open`, including the part after `#`.
+- **The dashboard refused the access code.** The link comes from an earlier start of the dashboard, or part of it is missing. Each time you start the dashboard it prints a new link. Copy the whole link from the latest line that starts with `Open`.
 
 ## Scenario 4: See your agents without Orca
 
@@ -346,7 +365,7 @@ The monitor saves nothing by itself. It records only while a recording command r
    claude:3f9c1a2e…  claude_session  source agent_file (claude_session_file)  instances 1  300/300 measured samples  verified
      Observed 2026-12-22T04:12:17+00:00 to 2026-12-22T04:22:17+00:00  root PIDs 41235  terminals pts/3
      CPU seconds 24.10 (lower bound)  measured intervals 299  covered seconds 598.0  gaps 0 (0.0 seconds)
-     Peak sampled RSS (bytes) 478609408  peak processes 6  peak threads 39  GPU unknown
+     Peak sampled RSS 456.4 MiB  peak processes 6  peak threads 39  GPU unknown
    ```
 
 3. To read one session only, copy its whole key from the start of its first line and put it after `report` in quotation marks:
@@ -358,7 +377,7 @@ The monitor saves nothing by itself. It records only while a recording command r
 How to read the numbers:
 
 - **CPU seconds** is how much CPU time the session used while you were recording. It is a lower bound: work between two samples by a program that had already exited is not counted.
-- **Peak sampled RSS** is the highest memory seen at a sample, in bytes. Divide by 1,048,576 for MiB.
+- **Peak sampled RSS** is the highest memory seen at a sample, in MiB, as in `sessions status`.
 - The report covers only the time a recording was running. It is not the whole life of a conversation.
 
 ## Scenario 9: See Codex session IDs
@@ -401,7 +420,7 @@ In the dashboard:
 "$HOME/.local/bin/wsl-resource" dashboard --session-sources orca
 ```
 
-The dashboard's second start-up line should read `Session sources: orca; labels: none`.
+The dashboard's third start-up line should read `Session sources: orca; labels: none`.
 
 ## Scenario 11: Run a command under a limit
 
@@ -436,7 +455,7 @@ This is the only scenario that starts something. It runs **a new command** under
 | --- | --- |
 | `No such file or directory` when you type the command | Type the full path with its quotation marks: `"$HOME/.local/bin/wsl-resource"`. If it is still missing, do Scenario 1 again from step 6. |
 | `Address already in use` when you start the dashboard | Another dashboard is running. Stop it with Ctrl-C in its terminal, or add `--port 0`. |
-| The page says **Access required** | Open the complete link, including `#token=…`, from the terminal where the dashboard is running now. |
+| The page says **Access required** | Copy the whole link, including `#token=…`, from the latest line that starts with `Open` in the terminal where the dashboard is running now. An address copied from another browser tab does not work. See [Scenario 3](#scenario-3-see-what-is-using-your-machine). |
 | The page says **Offline** | The dashboard was stopped, or WSL was shut down. Start the dashboard again and open the new link. |
 | The Sessions list is empty | Read the sentence in the list: it says why. Most often no agent is running, or the agent started less than 3 seconds ago. |
 | My agent is running but has no row | Wait 3 seconds, or up to 30 seconds with Orca. Also check that the agent runs inside the same WSL distribution: agents on the Windows side or in containers are not shown. |
@@ -459,7 +478,7 @@ This is the only scenario that starts something. It runs **a new command** under
 2. Go to the folder you kept in Scenario 1 and run its installer with `--uninstall`.
 
    ```sh
-   cd ~/wsl-resource-download/wsl-resource-0.9.0
+   cd ~/wsl-resource-download/wsl-resource-0.9.1
    python3 install.py --uninstall
    ```
 

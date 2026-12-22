@@ -250,6 +250,24 @@ class SessionRecordsTests(unittest.TestCase):
                 self.assertIsNone(job["outcome"])
         self.assertIn("invalid_registration", summary["unassigned_jobs"][0]["record_issues"])
 
+    def test_text_shows_memory_in_mib_and_json_keeps_bytes(self):
+        self.job("a", start=1, end=5, memory=300 * 1024**2, orca_session_id="one")
+        append_observation(self.state, _snapshot(1))
+        summary = summarize(self.state)
+        declared, = summary["declared_sessions"]
+        observed, = summary["observed_sessions"]
+        self.assertEqual(declared["max_job_peaks"]["memory_peak_bytes_kernel"], 300 * 1024**2)
+        before = json.dumps(summary)
+        for sampled, shown in ((478609408, "456.4 MiB"), (0, "0.0 MiB"), (3 * 1024**3, "3072.0 MiB"), (None, "unknown")):
+            observed["max_sampled_rss_bytes"] = sampled
+            text = render_summary(summary)
+            self.assertIn(f"  Peak sampled RSS {shown}  peak processes", text)
+            self.assertIn("  Highest single-job kernel memory peak 300.0 MiB (jobs with peak 1)", text)
+            self.assertNotIn("bytes", text)
+        declared["max_job_peaks"]["memory_peak_bytes_kernel"] = None
+        self.assertIn("kernel memory peak unknown (jobs", render_summary(summary))
+        self.assertEqual(json.dumps(summarize(self.state)), before)
+
     def test_baseline_zero_gaps_duplicates_and_overlapping_intervals(self):
         append_observation(self.state, _snapshot(1))
         self.assertIsNone(self.observed()["cpu_seconds"])

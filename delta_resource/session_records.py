@@ -1004,6 +1004,11 @@ def _rounded(value):
     return _show(None if value is None else round(value, 3))
 
 
+def _mib(value):
+    # MiB with one decimal, as in sessions status. The JSON output keeps bytes.
+    return "unknown" if value is None else f"{value / 1024**2:.1f} MiB"
+
+
 def _render_local(group):
     c = group["coverage"]
     roots = ", ".join(str(root["pid"]) for root in group["roots"])
@@ -1018,7 +1023,7 @@ def _render_local(group):
         f"  CPU seconds {_rounded(group['cpu_seconds'])} (lower bound)  measured intervals {c['measured_intervals']}"
         f"  covered seconds {_rounded(group['covered_interval_seconds'])}"
         f"  gaps {c['gaps']} ({_show(c['gap_seconds'])} seconds)",
-        f"  Peak sampled RSS (bytes) {_show(group['max_sampled_rss_bytes'])}"
+        f"  Peak sampled RSS {_mib(group['max_sampled_rss_bytes'])}"
         f"  peak processes {_show(group['max_sampled_processes'])}"
         f"  peak threads {_show(group['max_sampled_threads'])}  GPU unknown",
         f"  Samples without CPU {c['samples_without_cpu']}  intervals with unmeasured members "
@@ -1045,8 +1050,8 @@ def render_summary(summary: dict) -> str:
                      f"  summed wall seconds {_show(group['summed_wall_seconds'])}"
                      f"  elapsed union seconds {_show(group['elapsed_union_seconds'])}"
                      f" (jobs with wall time {coverage['jobs_with_wall']})")
-        lines.append(f"  Highest single-job kernel memory peak (bytes) "
-                     f"{_show(group['max_job_peaks']['memory_peak_bytes_kernel'])}"
+        lines.append(f"  Highest single-job kernel memory peak "
+                     f"{_mib(group['max_job_peaks']['memory_peak_bytes_kernel'])}"
                      f" (jobs with peak {coverage['jobs_with_kernel_peak']})"
                      f"  planning budget and remainder unknown")
         if group["varying_fields"]:
@@ -1077,7 +1082,7 @@ def render_summary(summary: dict) -> str:
         lines.append(f"  CPU seconds {_show(group['cpu_seconds'])}  measured intervals {c['measured_intervals']}"
                      f"  covered seconds {_show(group['covered_interval_seconds'])}"
                      f"  gaps {c['gaps']} ({_show(c['gap_seconds'])} seconds)")
-        lines.append(f"  Peak sampled RSS (bytes) {_show(group['max_sampled_rss_bytes'])}"
+        lines.append(f"  Peak sampled RSS {_mib(group['max_sampled_rss_bytes'])}"
                      f"  peak processes {_show(group['max_sampled_processes'])}"
                      f"  peak threads {_show(group['max_sampled_threads'])}  GPU unknown")
         lines.append(f"  Partial samples {c['partial_samples']}  truncated {c['truncated_samples']}"

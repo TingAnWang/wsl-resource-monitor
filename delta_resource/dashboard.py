@@ -1364,6 +1364,8 @@ def serve(state_dir, *, port=8765, interval=2.0, session_interval=6.0, orca_cli=
                 # Follow Ctrl-C's unwind path. Do not take locks from a signal handler.
                 signal.signal(signal.SIGTERM, signal.default_int_handler)
             print(f"Open {server.url}", flush=True)
+            print("Copy the whole link, including the part after #. Without that part the page shows no data.",
+                  flush=True)
             print(f"Session sources: {', '.join(sampler.session_sources)}; "
                   f"labels: {', '.join(sampler.session_labels) or 'none'}", flush=True)
             sampler.run(stopped)

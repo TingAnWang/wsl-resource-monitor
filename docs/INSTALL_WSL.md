@@ -4,7 +4,7 @@ Use your own Linux account in the distribution that runs your work. All code, re
 
 The tested baseline is **Ubuntu 24.04 on WSL 2**, with Python 3.12 and systemd 255. Missing capabilities were also tested with simulated inputs. Other distributions and a second physical machine have not been verified. The installer requires Linux and Python **3.12 or newer**. Reading individual processes needs access to Linux procfs. Controlled jobs have additional requirements below.
 
-If you already use WSL Resource Monitor [0.8.0](#upgrade-from-080), [0.7.1](#upgrade-from-071), [0.7.0](#upgrade-from-070), [0.6.0](#upgrade-from-060), [0.5.0](#upgrade-from-050), [0.4.0](#upgrade-from-040), [0.3.0](#upgrade-from-030) or [Delta Resource 0.2.0](#upgrade-from-020), start with [upgrade preparation](#before-upgrading). The fresh installation below assumes the command is absent.
+If you already use WSL Resource Monitor [0.9.0](#upgrade-from-090), [0.8.0](#upgrade-from-080), [0.7.1](#upgrade-from-071), [0.7.0](#upgrade-from-070), [0.6.0](#upgrade-from-060), [0.5.0](#upgrade-from-050), [0.4.0](#upgrade-from-040), [0.3.0](#upgrade-from-030) or [Delta Resource 0.2.0](#upgrade-from-020), start with [upgrade preparation](#before-upgrading). The fresh installation below assumes the command is absent.
 
 ## Install offline
 
@@ -14,16 +14,16 @@ If you already use WSL Resource Monitor [0.8.0](#upgrade-from-080), [0.7.1](#upg
 4. In that directory, run these commands as your normal user. Stop if any check fails.
 
 ```sh
-sha256sum -c wsl-resource-0.9.0.tar.gz.sha256
-tar -xzf wsl-resource-0.9.0.tar.gz
-cd wsl-resource-0.9.0
+sha256sum -c wsl-resource-0.9.1.tar.gz.sha256
+tar -xzf wsl-resource-0.9.1.tar.gz
+cd wsl-resource-0.9.1
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 "$HOME/.local/bin/wsl-resource" doctor
 ```
 
-The version check should print `0.9.0`. The installer places `wsl-resource` under `~/.local/bin` and versioned program files under `~/.local/lib`. First installation requires a writable Linux filesystem that supports execution, anonymous temporary files (`O_TMPFILE`) and linking the launcher through `/proc/self/fd`. Use a Linux home directory on the distribution's native filesystem. The installer needs no sudo, pip, Node, network access or shell profile changes. It leaves system Python packages alone, following the isolation advice in the [Python Packaging User Guide](https://packaging.python.org/en/latest/guides/installing-stand-alone-command-line-tools/). Keep the extracted release for its documentation and uninstaller.
+The version check should print `0.9.1`. The installer places `wsl-resource` under `~/.local/bin` and versioned program files under `~/.local/lib`. First installation requires a writable Linux filesystem that supports execution, anonymous temporary files (`O_TMPFILE`) and linking the launcher through `/proc/self/fd`. Use a Linux home directory on the distribution's native filesystem. The installer needs no sudo, pip, Node, network access or shell profile changes. It leaves system Python packages alone, following the isolation advice in the [Python Packaging User Guide](https://packaging.python.org/en/latest/guides/installing-stand-alone-command-line-tools/). Keep the extracted release for its documentation and uninstaller.
 
 If the default location has an unrelated command, symlinks or unsafe permissions, leave it intact. Choose a fresh absolute Linux prefix you own. Spaces are supported. Avoid control characters, double quotes, percent signs, dollar signs and backslashes in the installation and interpreter paths.
 
@@ -37,7 +37,7 @@ For a custom prefix, use the executable path printed by the installer throughout
 ## Before upgrading
 
 1. Wait for your controlled jobs to finish, or stop them. A job that is still running when its program files are removed loses its result: see [Controlled jobs during an upgrade](#controlled-jobs-during-an-upgrade). If you ran a real limit test, record the result and verify its cleanup. Test results in server memory disappear on restart. Stop your dashboard with Ctrl-C. Keep the same Linux user, [record directory settings](#choose-a-record-directory) and installation prefix. Back up important records.
-2. Obtain the exact previous release and 0.9.0 from a trusted source. Check both archive checksums, extract the two directories side by side and verify each `MANIFEST.sha256` as in [Install offline](#install-offline). Stop before running either installer.
+2. Obtain the exact previous release and 0.9.1 from a trusted source. Check both archive checksums, extract the two directories side by side and verify each `MANIFEST.sha256` as in [Install offline](#install-offline). Stop before running either installer.
 3. From the parent of both extracted directories, follow **only the section matching your installed version**. For a custom prefix, add the same `--prefix "$HOME/WSL Tools"` (using your original path) to both installer commands and adjust every executable path. Check the printed old version before uninstalling. Stop on any mismatch or failure. If ownership checks fail, leave the files intact and inspect the conflict.
 
 ### Controlled jobs during an upgrade
@@ -46,100 +46,113 @@ A controlled job keeps using the installation that launched it until it ends. It
 
 Since 0.8.0 the installer checks for this before it replaces or removes an installation. It asks your systemd user manager for controlled-job units (`delta-resource-*.service`) that are not inactive, whichever installation started them. If there are any, it changes nothing and stops with a message such as `2 controlled jobs are still running, and removing this installation now would delete files that they use.` Wait for the jobs to finish, or stop them with `"$HOME/.local/bin/wsl-resource" stop JOB_ID` (`status` lists the job IDs of the selected record directory), then run the installer again. To go ahead anyway, add `--ignore-running-jobs`: the installer then warns, and those jobs end as described above. If the user manager cannot be asked, the installer continues and prints `Could not check for running controlled jobs`. A fresh installation removes nothing and does not check. A job started after the check is not covered, so do not start jobs while the installer runs.
 
-The 0.8.0 uninstaller, which you run before installing 0.9.0, checks in the same way. The uninstallers of 0.7.1 and earlier do not check. Before using one of those, list running jobs yourself. The following command should report `0 loaded units listed`.
+The uninstallers of 0.8.0 and 0.9.0, one of which you run before installing 0.9.1, check in the same way. The uninstallers of 0.7.1 and earlier do not check. Before using one of those, list running jobs yourself. The following command should report `0 loaded units listed`.
 
 ```sh
 systemctl --user list-units 'delta-resource-*'
 ```
 
-Finishing jobs first also avoids mixing versions. A job launched by an older copy whose files stay in place, such as an extracted source tree, keeps working after you install a newer version, but it keeps the rules of the version that launched it. A job started by 0.7.1 is labelled by 0.7.1's rules even when 0.8.0 or 0.9.0 stops it, so a stop of such a job that ignores TERM still ends as `timeout` with exit 124. Its stop also holds the per-user lock while systemd waits for the job to exit, as in 0.7.1, and new launches wait meanwhile.
+Finishing jobs first also avoids mixing versions. A job launched by an older copy whose files stay in place, such as an extracted source tree, keeps working after you install a newer version, but it keeps the rules of the version that launched it. A job started by 0.7.1 is labelled by 0.7.1's rules even when 0.8.0 or a later version stops it, so a stop of such a job that ignores TERM still ends as `timeout` with exit 124. Its stop also holds the per-user lock while systemd waits for the job to exit, as in 0.7.1, and new launches wait meanwhile.
+
+### Upgrade from 0.9.0
+
+After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.9.0`. The 0.9.1 installer refuses to replace or remove a 0.9.0 installation. From the parent directory of both releases, use the matching uninstaller first.
+
+```sh
+python3 wsl-resource-0.9.0/install.py --uninstall &&
+  python3 wsl-resource-0.9.1/install.py
+```
+
+The 0.9.0 uninstaller checks for running controlled jobs, as described in [Controlled jobs during an upgrade](#controlled-jobs-during-an-upgrade). While any are running, it changes nothing and stops with exit status 2, so the 0.9.1 installer does not run either. With `--ignore-running-jobs` on the uninstaller it goes ahead anyway, and those jobs lose their result. If the systemd user manager cannot be asked, it continues and prints `Could not check for running controlled jobs`. It also removes the dashboard's Orca CLI compile cache, which a 0.9.1 dashboard creates again when it runs the Orca CLI.
+
+Continue with [Verify the upgrade](#verify-the-upgrade). No record conversion is needed in either direction: both versions write the same job and session records.
 
 ### Upgrade from 0.8.0
 
-After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.8.0`. The 0.9.0 installer refuses to replace or remove a 0.8.0 installation. From the parent directory of both releases, use the matching uninstaller first.
+After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.8.0`. The 0.9.1 installer refuses to replace or remove a 0.8.0 installation. From the parent directory of both releases, use the matching uninstaller first.
 
 ```sh
 python3 wsl-resource-0.8.0/install.py --uninstall &&
-  python3 wsl-resource-0.9.0/install.py
+  python3 wsl-resource-0.9.1/install.py
 ```
 
-The 0.8.0 uninstaller checks for running controlled jobs, as described in [Controlled jobs during an upgrade](#controlled-jobs-during-an-upgrade). While any are running, it changes nothing and stops with exit status 2, so the 0.9.0 installer does not run either. With `--ignore-running-jobs` on the uninstaller it goes ahead anyway, and those jobs lose their result. If the systemd user manager cannot be asked, it continues and prints `Could not check for running controlled jobs`. It also removes the dashboard's Orca CLI compile cache, which a 0.9.0 dashboard creates again when it runs the Orca CLI.
+The 0.8.0 uninstaller checks for running controlled jobs, as described in [Controlled jobs during an upgrade](#controlled-jobs-during-an-upgrade). While any are running, it changes nothing and stops with exit status 2, so the 0.9.1 installer does not run either. With `--ignore-running-jobs` on the uninstaller it goes ahead anyway, and those jobs lose their result. If the systemd user manager cannot be asked, it continues and prints `Could not check for running controlled jobs`. It also removes the dashboard's Orca CLI compile cache, which a 0.9.1 dashboard creates again when it runs the Orca CLI.
 
-Continue with [Verify the upgrade](#verify-the-upgrade). No record conversion is needed in either direction. Controlled jobs and their records are the same in both versions. 0.9.0 reads the session observations that 0.8.0 recorded. 0.8.0 reads those that 0.9.0 records: it shows their Orca sessions and ignores the rest. Recordings made with `--session-labels` are in a separate file that 0.8.0 does not read.
+Continue with [Verify the upgrade](#verify-the-upgrade). No record conversion is needed in either direction. Controlled jobs and their records are the same in both versions. 0.9.1 reads the session observations that 0.8.0 recorded. 0.8.0 reads those that 0.9.1 records: it shows their Orca sessions and ignores the rest. Recordings made with `--session-labels` are in a separate file that 0.8.0 does not read.
 
 ### Upgrade from 0.7.1
 
-After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.7.1`. The 0.9.0 installer refuses to replace or remove a 0.7.1 installation. From the parent directory of both releases, use the matching uninstaller first.
+After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.7.1`. The 0.9.1 installer refuses to replace or remove a 0.7.1 installation. From the parent directory of both releases, use the matching uninstaller first.
 
 ```sh
 python3 wsl-resource-0.7.1/install.py --uninstall &&
-  python3 wsl-resource-0.9.0/install.py
+  python3 wsl-resource-0.9.1/install.py
 ```
 
 Continue with [Verify the upgrade](#verify-the-upgrade). No record conversion is needed. Receipts written by 0.7.1 lack the new `stop_enforcement` field, which reads as `unknown`.
 
 ### Upgrade from 0.7.0
 
-After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.7.0`. The 0.9.0 installer refuses to replace or remove a 0.7.0 installation. From the parent directory of both releases, use the matching uninstaller first.
+After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.7.0`. The 0.9.1 installer refuses to replace or remove a 0.7.0 installation. From the parent directory of both releases, use the matching uninstaller first.
 
 ```sh
 python3 wsl-resource-0.7.0/install.py --uninstall &&
-  python3 wsl-resource-0.9.0/install.py
+  python3 wsl-resource-0.9.1/install.py
 ```
 
 Continue with [Verify the upgrade](#verify-the-upgrade). Keep the same record directory. Job logs, reports and recorded session observations stay in place.
 
 ### Upgrade from 0.6.0
 
-After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.6.0`. The 0.9.0 installer refuses to replace or remove a 0.6.0 installation. From the parent of both extracted directories, use the matching old uninstaller first.
+After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.6.0`. The 0.9.1 installer refuses to replace or remove a 0.6.0 installation. From the parent of both extracted directories, use the matching old uninstaller first.
 
 ```sh
 python3 wsl-resource-0.6.0/install.py --uninstall &&
-  python3 wsl-resource-0.9.0/install.py
+  python3 wsl-resource-0.9.1/install.py
 ```
 
 Continue with [Verify the upgrade](#verify-the-upgrade). No record conversion or cache migration is needed. The dashboard builds its cache in memory and never uses it to delete stored evidence.
 
 ### Upgrade from 0.5.0
 
-The command name stays `wsl-resource`. Version 0.9.0 refuses to replace or remove a 0.5.0 installation. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.5.0`. Run the matching old uninstaller first.
+The command name stays `wsl-resource`. Version 0.9.1 refuses to replace or remove a 0.5.0 installation. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.5.0`. Run the matching old uninstaller first.
 
 ```sh
 python3 wsl-resource-0.5.0/install.py --uninstall &&
-  python3 wsl-resource-0.9.0/install.py
+  python3 wsl-resource-0.9.1/install.py
 ```
 
 Continue with [Verify the upgrade](#verify-the-upgrade).
 
 ### Upgrade from 0.4.0
 
-The 0.9.0 installer refuses to replace or remove 0.4.0 even though both use `wsl-resource`. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.4.0`. Use the matching uninstaller first.
+The 0.9.1 installer refuses to replace or remove 0.4.0 even though both use `wsl-resource`. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.4.0`. Use the matching uninstaller first.
 
 ```sh
 python3 wsl-resource-0.4.0/install.py --uninstall &&
-  python3 wsl-resource-0.9.0/install.py
+  python3 wsl-resource-0.9.1/install.py
 ```
 
 Continue with [Verify the upgrade](#verify-the-upgrade).
 
 ### Upgrade from 0.3.0
 
-Both releases use `wsl-resource`. The 0.9.0 installer checks the installed version and refuses to replace or remove 0.3.0. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.3.0`. Then run the matching uninstaller and install the new release.
+Both releases use `wsl-resource`. The 0.9.1 installer checks the installed version and refuses to replace or remove 0.3.0. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.3.0`. Then run the matching uninstaller and install the new release.
 
 ```sh
 python3 wsl-resource-0.3.0/install.py --uninstall &&
-  python3 wsl-resource-0.9.0/install.py
+  python3 wsl-resource-0.9.1/install.py
 ```
 
 Continue with [Verify the upgrade](#verify-the-upgrade).
 
 ### Upgrade from 0.2.0
 
-The 0.9.0 installer leaves the old `delta-resource` command alone. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/delta-resource" --version` prints `0.2.0`. Then run the matching uninstaller and install the new release.
+The 0.9.1 installer leaves the old `delta-resource` command alone. After [preparing both releases](#before-upgrading), confirm `"$HOME/.local/bin/delta-resource" --version` prints `0.2.0`. Then run the matching uninstaller and install the new release.
 
 ```sh
 python3 delta-resource-0.2.0/install.py --uninstall &&
-  python3 wsl-resource-0.9.0/install.py
+  python3 wsl-resource-0.9.1/install.py
 ```
 
 Update shortcuts and scripts to use `wsl-resource`. The compatibility launcher at `bin/delta-resource` is available only in the extracted source tree.
@@ -152,7 +165,7 @@ Update shortcuts and scripts to use `wsl-resource`. The compatibility launcher a
 "$HOME/.local/bin/wsl-resource" doctor
 ```
 
-Expect `0.9.0` and check that your earlier history is visible. Neither installer moves or deletes records. Existing record schemas and job ownership identifiers retain their original names. If history is missing, check the state selection below. Read the [preflight results](#read-the-preflight) before starting new work. Start a new dashboard and use its newly printed private link.
+Expect `0.9.1` and check that your earlier history is visible. Neither installer moves or deletes records. Existing record schemas and job ownership identifiers retain their original names. If history is missing, check the state selection below. Read the [preflight results](#read-the-preflight) before starting new work. Start a new dashboard and use its newly printed private link.
 
 ## Choose a record directory
 
@@ -181,7 +194,7 @@ If the old installation used a custom directory, keep that path instead. A diffe
 | Controlled jobs | Checks the local user manager, cgroup hierarchy, helper paths and runtime prerequisites. Every actual launch still verifies the service and kernel limits before releasing the command. |
 | Orca | `cli_found` means an eligible executable was found. Only `sessions status` or active observation can check connectivity and map sessions. Without one, the text shows `not installed`; Orca is optional. |
 | Sessions | Shows the default session sources, the Orca CLI, the Claude configuration directory and its `sessions` directory (found, safe and searchable), the Codex home's `sessions` directory (found and safe) with whether this process can read its own descriptor table (the Codex source reads the descriptors of a Codex process), and whether the process census can run. A missing directory or Orca CLI is neutral. An unsafe Claude directory gives `partial` with a next step. Doctor opens the Claude directory and its `sessions` directory and runs `stat` on the Codex `sessions` directory; it lists neither and reads no session record. |
-| NVIDIA | The CLI device query has a one-second default budget. A slower response can still reach the dashboard. Missing sensors appear as gaps. The status describes device telemetry, independently of the driver process list. |
+| NVIDIA | `doctor` waits up to five seconds for the device query, as long as the dashboard's own one-shot query, and otherwise says how long it waited. On a machine where `nvidia-smi` is slow, `doctor` can therefore take up to five seconds longer. The other commands keep their one-second budget. Missing sensors appear as gaps. The status describes device telemetry, independently of the driver process list. |
 
 To use the dashboard even when controlled jobs are blocked, run this in a WSL terminal.
 
@@ -194,7 +207,7 @@ The default dashboard mode, `auto`, combines individual processes with the **Ses
 
 The dashboard defaults to `--interval 2 --session-interval 6`. Host, job and enabled process sampling target two seconds. The dashboard keeps one [long-running `nvidia-smi`](DASHBOARD.md#gpu-history) in the background and falls back to one query at a time, each with a five-second budget, if that fails. Other readings can advance while a GPU reading is pending. Orca targets the larger of the two intervals, six seconds here. Orca agent and terminal metadata is cached and refreshed about every 30 seconds while a browser is open (`--session-metadata-interval`), sooner when agents start or stop. Use `--session-interval 2` with a two-second base to check healthy Orca sessions every cycle. A failing source can [wait longer before retrying](DASHBOARD.md#when-gpu-or-orca-readings-fail).
 
-Open the complete loopback link printed in **your** terminal. Keep it private. Its access token also authorizes real limit test actions. If the port is busy, use `dashboard --port 0` for a free port. Check [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) for CPU, RAM and swap history even with no jobs running. The [runbook](RUNBOOK.md) walks through monitoring and optional job controls.
+Open the complete loopback link printed in **your** terminal, including the part after `#`. Keep it private. Its access token also authorizes real limit test actions. If the port is busy, use `dashboard --port 0` for a free port. Check [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) for CPU, RAM and swap history even with no jobs running. The [runbook](RUNBOOK.md) walks through monitoring and optional job controls.
 
 **Real limit tests are optional.** Ordinary monitoring and illustrative playback do not launch jobs. Only an explicit start under [Simulation → Real limit tests](DASHBOARD.md#real-limit-tests) or the authenticated [start API](DASHBOARD_API.md#real-limit-tests) requests the fixed test plan. A successful `doctor` cannot guarantee a test will start. Test preflight also requires Linux process file descriptors (pidfds) to track owned processes, an unused controlled group, no competing test for this Linux user and at least 512 MiB available RAM. Nothing is reserved. If blocked, leave other jobs alone and review the reason.
 
@@ -228,4 +241,4 @@ If PID 1 is already systemd, skip this step. For WSL 2, [Microsoft's systemd set
 
 ## Remove the program
 
-Wait for your controlled jobs to finish, verify cleanup of any real test and stop your dashboard before replacing or removing its files. Preserve evidence and investigate any unverified cleanup first. Check the installed version first. To remove 0.9.0, run `python3 install.py --uninstall` from the extracted `wsl-resource-0.9.0` directory. For another version use its own uninstaller. For a custom prefix use the same prefix again, for example `python3 install.py --prefix "$HOME/WSL Tools" --uninstall`. The 0.9.0 uninstaller, like that of 0.8.0, refuses while controlled jobs are running, unless you add `--ignore-running-jobs` (see [Controlled jobs during an upgrade](#controlled-jobs-during-an-upgrade)). Removal preserves records and unrelated files. It also deletes the dashboard's Orca CLI compile cache (`~/.cache/wsl-resource/orca-cli`, or the same path under an absolute `XDG_CACHE_HOME`). It does not change WSL configuration.
+Wait for your controlled jobs to finish, verify cleanup of any real test and stop your dashboard before replacing or removing its files. Preserve evidence and investigate any unverified cleanup first. Check the installed version first. To remove 0.9.1, run `python3 install.py --uninstall` from the extracted `wsl-resource-0.9.1` directory. For another version use its own uninstaller. For a custom prefix use the same prefix again, for example `python3 install.py --prefix "$HOME/WSL Tools" --uninstall`. The 0.9.1 uninstaller, like those of 0.8.0 and 0.9.0, refuses while controlled jobs are running, unless you add `--ignore-running-jobs` (see [Controlled jobs during an upgrade](#controlled-jobs-during-an-upgrade)). Removal preserves records and unrelated files. It also deletes the dashboard's Orca CLI compile cache (`~/.cache/wsl-resource/orca-cli`, or the same path under an absolute `XDG_CACHE_HOME`). It does not change WSL configuration.

@@ -175,6 +175,15 @@ def _processes(platform):
             "default_scope": "user", "next_steps": steps}
 
 
+def _gpu(*, include_gpu_processes):
+    """The GPU sample with the dashboard's five-second budget for the device query.
+
+    Only doctor waits this long. Every other caller of monitor.probe_host and
+    monitor._gpu keeps its own budget, and so does the driver process query here.
+    """
+    return monitor._gpu(include_gpu_processes=include_gpu_processes, dashboard=monitor._DashboardQuery())
+
+
 def _nvidia(host):
     # Match monitor._gpu's fixed search path. Reuse the bounded host sample.
     try:
@@ -276,7 +285,7 @@ def _control(host, platform, state):
 
 def doctor():
     try:
-        host = monitor.probe_host()
+        host = monitor.probe_host(gpu_probe=_gpu)
     except (OSError, RuntimeError, ValueError):
         host = {"reasons": {"host": "host probe failed"}}
     platform = {"python": ".".join(map(str, sys.version_info[:3])),
@@ -301,6 +310,16 @@ def doctor():
     }
 
 
+def _say_wait(host):
+    """For the text only: how long doctor waited for the GPU. The JSON keeps the plain reason."""
+    gpu = host.get("gpu") or {}
+    reasons = gpu.get("reasons") or {}
+    if reasons.get("devices") != "nvidia-smi timed out":
+        return host
+    reason = f"nvidia-smi timed out after {monitor._DASHBOARD_GPU_TIMEOUT:g} seconds"
+    return {**host, "gpu": {**gpu, "reasons": {**reasons, "devices": reason}}}
+
+
 def render_doctor(data):
     def flag(value):
         return "unknown" if value is None else "yes" if value else "no"
@@ -323,7 +342,7 @@ def render_doctor(data):
         f"memory.swap.max {flag(jobs['memory_swap_max'])}",
         f"Private runtime {flag(jobs['runtime_private'])}   helper path supported {flag(jobs['helper_supported'])}   "
         f"state {state}   launcher {monitor._label(data['launcher_cgroup'], 180)}",
-        monitor.render_status([], host).removesuffix("\nNo jobs."),
+        monitor.render_status([], _say_wait(host)).removesuffix("\nNo jobs."),
         f"Dashboard {features['dashboard']['status']}   controlled jobs {jobs['status']}   "
         f"processes {features['processes']['status']}   Orca (optional) {orca}   "
         f"NVIDIA (optional) {features['nvidia']['status']}",

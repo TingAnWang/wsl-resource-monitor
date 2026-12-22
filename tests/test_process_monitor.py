@@ -1182,6 +1182,70 @@ class CensusViewTests(CensusFixture):
         with self.assertRaises(ValueError):
             census.view()
 
+    def test_links_give_the_values_of_the_view(self):
+        self.own_namespace()
+        self.node(10, comm="claude", exe="claude")
+        self.set_tty(10, 34837)
+        for pid in range(11, 16):
+            self.node(pid, parent=10, start=60 + pid, pages=pid)
+        self.node(16, comm="codex", exe="codex", namespace=9)
+        census = self.census()
+        self.assertIsNone(census.links())  # before the first observation
+        for user in (90, 190):
+            self.node(12, parent=10, start=72, user=user, pages=12)
+            self.observe(census)
+            links = census.links()
+            made = [links.full(item) for item in links.entries]
+            again = links.full(links.entries[0])
+            self.assertIs(again, made[0])  # one object per process
+            self.assertEqual([(item.pid, item.ppid, item.start_ticks) for item in links.entries],
+                             [item[:3] for item in made])
+            view = census.view()  # built after the links: they do not need it
+            self.assertEqual(tuple(made), view.entries)
+            self.assertEqual({type(item) for item in made}, {monitor.ViewEntry})
+            self.assertEqual(links.matched(), view.matched())
+            self.assertEqual([item.pid for item in view.matched()], [10, 16])
+            self.assertEqual([view.full(item) for item in view.entries], made)
+            for name in ("boot_id", "scope", "monotonic_ns", "boot_ns", "clock_ticks_per_second", "logical_cpus",
+                         "pid_namespace", "complete", "reasons"):
+                self.assertEqual(getattr(links, name), getattr(view, name), name)
+
+    def test_links_end_with_their_observation(self):
+        # The census reuses its records. Links from an earlier observation refuse to answer; the
+        # entries they returned keep their values.
+        self.own_namespace()
+        self.node(11, comm="claude", exe="claude", threads=2)
+        census = self.census()
+        steps = {"observe": lambda: self.observe(census), "reset": census.reset, "close": census.close}
+        for name, step in steps.items():
+            with self.subTest(step=name):
+                self.observe(census)
+                links = census.links()
+                kept, = links.entries
+                made, = links.matched()
+                before = tuple(made)
+                self.node(11, comm="claude", exe="claude", threads=9)
+                step()
+                for ask in (lambda: links.entries, links.matched, lambda: links.full(kept)):
+                    with self.assertRaises(RuntimeError):
+                        ask()
+                self.assertEqual(tuple(made), before)
+                self.node(11, comm="claude", exe="claude", threads=2)
+        with self.assertRaises(ValueError):
+            census.links()
+
+    def test_links_of_a_failed_observation(self):
+        self.own_namespace()
+        self.node(11, comm="claude", exe="claude")
+        census = self.census()
+        self.observe(census)
+        (self.proc / "sys/kernel/random/boot_id").write_text("")
+        self.observe(census)
+        links = census.links()
+        self.assertEqual((links.boot_id, links.complete, list(links.entries), links.matched()),
+                         (None, False, [], []))
+        self.assertEqual(links.reasons, census.view().reasons)
+
     def test_view_costs_no_read_and_steady_ticks_read_only_kept_descriptors(self):
         self.own_namespace()
         for pid in range(11, 16):
@@ -1197,6 +1261,9 @@ class CensusViewTests(CensusFixture):
                          for name in names}
                 self.observe(census)
                 observed = {name: mock.call_count for name, mock in calls.items()}
+                links = census.links()
+                for item in links.entries:
+                    links.full(item)
                 census.view()
                 self.assertEqual({name: mock.call_count for name, mock in calls.items()}, observed)
             counts.append(observed)

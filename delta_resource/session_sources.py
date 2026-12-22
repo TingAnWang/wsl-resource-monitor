@@ -380,7 +380,7 @@ _PID = attrgetter("pid")
 
 
 def _parent(entries, entry):
-    """The view entry of entry's parent (entries are in PID order), if it is the same process:
+    """entry's parent among a view's entries (which are in PID order), if it is the same process:
     a parent cannot be younger than its child."""
     index = bisect.bisect_left(entries, entry.ppid, key=_PID)
     if index < len(entries) and entries[index].pid == entry.ppid:
@@ -431,11 +431,13 @@ class SessionSources:
         """observe() for a process_monitor.Census after its observe(). With no recognised agent
         in that observation (Census.recognised(), a constant-time check) no view is built: the
         census's outline() (the view without entries) gives exactly the same result, the
-        census's own gaps included, since the full view would hold no agent."""
+        census's own gaps included, since the full view would hold no agent. Otherwise the
+        census's links() replace the view: the same observation, but only recognised processes
+        and tree members get a full entry. The result holds none of the census's own records."""
         recognised = census.recognised()
         if recognised is None:
             return self.observe(None, orca, now)
-        return self.observe(census.view() if recognised else census.outline(), orca, now)
+        return self.observe(census.links() if recognised else census.outline(), orca, now)
 
     @staticmethod
     def _counts():
@@ -450,9 +452,9 @@ class SessionSources:
         self._asked &= {(root.pid, root.start_ticks) for root in roots}
 
     def observe(self, view, orca=None, now=None):
-        """Local rows for one CensusView (or None) and the Orca path's current claims (an
-        OrcaClaims, or None when the Orca source is off or not working). now: the caller's
-        monotonic clock in seconds, for the evidence and label caches."""
+        """Local rows for one CensusView (or CensusLinks, or None) and the Orca path's current
+        claims (an OrcaClaims, or None when the Orca source is off or not working). now: the
+        caller's monotonic clock in seconds, for the evidence and label caches."""
         now = time.monotonic() if now is None else now
         # The wait for Orca's first result: counted from its first observation, for as long as
         # consecutive observations find it pending (decision 5: no hold lasts for ever).
