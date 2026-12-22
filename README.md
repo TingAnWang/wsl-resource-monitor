@@ -3,7 +3,8 @@
 Download the [v0.9.0 installation bundle](downloads/v0.9.0/wsl-resource-0.9.0.tar.gz?raw=true),
 its [SHA-256 checksum](downloads/v0.9.0/wsl-resource-0.9.0.tar.gz.sha256?raw=true),
 and the [file manifest](downloads/v0.9.0/wsl-resource-0.9.0.manifest.sha256?raw=true).
-Start with the [human and AI runbook](docs/RUNBOOK.md).
+New to the monitor? Follow the [beginner runbook](docs/BEGINNER_RUNBOOK.md): numbered steps for each thing you may want to do, with the output to expect.
+For the complete guide, see the [human and AI runbook](docs/RUNBOOK.md).
 The source can also be installed with `python3 install.py`.
 Previous [v0.8.0](downloads/v0.8.0/), [v0.7.1](downloads/v0.7.1/), [v0.7.0](downloads/v0.7.0/), [v0.6.0](downloads/v0.6.0/), [v0.5.0](downloads/v0.5.0/), [v0.4.0](downloads/v0.4.0/), [v0.3.0](downloads/v0.3.0/) and [v0.2.0](downloads/v0.2.0/) downloads remain available for matching-version removal and history migration.
 
