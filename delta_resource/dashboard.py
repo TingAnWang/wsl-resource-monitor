@@ -94,6 +94,8 @@ _WITHHELD = frozenset(("exe_unavailable", "namespace_unavailable", "read_bytes_u
                        "write_bytes_unavailable", "comm_unavailable", "argv_unavailable"))
 _FIRST_SIGHT = frozenset(("baseline", "instance_changed", "cpu_ticks_baseline_missing",
                           "read_bytes_baseline_missing", "write_bytes_baseline_missing"))
+IDLE_SECONDS = 40.0  # default seconds between samples while nobody looks
+_WAKE_SECONDS = 2.0  # the longest a viewer's request waits for the sample it caused
 
 
 def _mapping(value):
@@ -767,19 +769,34 @@ def _accounting(elapsed, live_children=0.0):
 
 
 class Sampler:
-    """A single writer publishes immutable frames. Readers never wait for probes."""
+    """A single writer publishes immutable frames.
+
+    active   One tick per interval. No reader waits for a probe. After a tick, without a hold
+             and with the last viewer more than idle_after seconds ago, the sampler goes idle.
+    idle     One tick per idle interval. A viewer or a hold ends the wait. A frame that started
+             less than one interval ago is served and ticks go on from it. Otherwise: waking.
+    waking   The next tick starts at once. Viewers wait for its publication, at most
+             _WAKE_SECONDS, without the lock. A publication makes the sampler active.
+
+    A viewer is a call of viewed(). read() alone, as for a peek, changes nothing.
+    """
 
     def __init__(self, state_dir, interval, orca_cli=None, *, session_interval=6.0, discovery="orca",
                  process_scope="user", agent_rules=None, metadata_interval=30.0, session_sources=None,
-                 session_labels=(), claude_config_dir=None, codex_home=None):
+                 session_labels=(), claude_config_dir=None, codex_home=None, idle_interval=IDLE_SECONDS):
         if discovery not in ("auto", "process", "orca") or process_scope not in ("user", "all-readable"):
             raise ValueError("unsupported process discovery mode or scope")
         if not cli.valid_interval(interval) or not cli.valid_interval(session_interval):
             raise ValueError("invalid dashboard sampling interval")
         if not cli.valid_interval(metadata_interval):
             raise ValueError("invalid Orca metadata interval")
+        if idle_interval is not None and not cli.valid_interval(idle_interval):
+            raise ValueError("invalid idle sampling interval")
         self.state_dir = state_dir
         self.interval = interval
+        # None: idle sampling is off. The command line refuses a number below the interval.
+        self.idle_interval = None if idle_interval is None else max(interval, idle_interval)
+        self.idle_after = max(10.0, 5 * interval)
         self.session_interval = max(interval, session_interval)
         self.orca_cli = orca_cli
         self.discovery = discovery
@@ -801,8 +818,20 @@ class Sampler:
             # Keeps per-process descriptors and rate baselines between ticks.
             self._process_census = process_monitor.Census(rules=self._process_rules, scope=process_scope)
         self._lock = threading.Lock()
+        # A wake, a publication that viewers wait for, a stop. Entered through the plain lock: an
+        # interrupt inside Condition.__enter__ on the main thread could leave the lock taken.
+        self._changed = threading.Condition(self._lock)
         self._created = time.monotonic()
-        self._sampled = None
+        self._sampled = self._span = None
+        # The pace, all under the lock.
+        self._viewed = self._created  # A new dashboard counts as viewed.
+        self._holds = set()
+        self._idle = self._waking = self._ended = False
+        self._ticks = 0  # finished ticks, with or without a fresh frame
+        self._ticked = self._next = self._created  # start of the last finished tick, end of an idle wait
+        # The next sample is due `delay` seconds after `start`. Kept as a pair, so that the overdue
+        # rule is 0.9.1's own comparison while active, to the last bit.
+        self._due = self._created, interval
         self._session_source = Source(self.session_interval, "waiting" if orca else "disabled")
         # Orca metadata refreshes in the background. Local trees are observed on the sampler thread.
         self.metadata_interval = max(self.session_interval, metadata_interval)
@@ -892,15 +921,21 @@ class Sampler:
 
     def read(self):
         with self._lock:
-            frame, sampled = self._frame, self._sampled
+            frame, sampled, span = self._frame, self._sampled, self._span
+            (start, delay), idle = self._due, self._idle
             session, gpu, in_flight = self._merged or self._session_source, self._gpu_source, self._gpu_in_flight
             metadata = self._metadata_status
             mode = self._gpu_mode
         now = time.monotonic()
         age = None if sampled is None else max(0, now - sampled)
-        sampling = {**frame["sampling"], "age_seconds": age}
+        off = self.idle_interval is None
+        sampling = {**frame["sampling"], "age_seconds": age, "span_seconds": span,
+                    "idle_interval_seconds": self.idle_interval,
+                    "idle_after_seconds": None if off else self.idle_after, "idle": idle}
+        # Late is the next sample, not the frame: now - due > max(5, 2 * interval) - interval. While
+        # active that is the frame's age, or the server's before the first frame, over the maximum.
         # Include collection time. An in-progress first probe can stall too.
-        if (now - self._created if age is None else age) > max(5, 2 * self.interval):
+        if now - start - (delay - self.interval) > max(5, 2 * self.interval):
             sampling.update(status="error", warnings=[
                 "Sampler overdue. No fresh frame available.", *sampling["warnings"]])
         # Metadata ages use the cache's clock, which includes suspended time.
@@ -1043,6 +1078,7 @@ class Sampler:
                                "session_sampling": (merged or source).report(started),
                                "session_discovery": discovery,
                                "sampling": {"status": "error", "warnings": sorted(warnings)}}
+                self._finished(started)  # No fresh frame: the sample that is due stays due.
             return
         frame = {
             "schema": SCHEMA, "sequence": self._frame["sequence"] + 1,
@@ -1073,14 +1109,84 @@ class Sampler:
             self._metadata_status = metadata
             self._gpu_in_flight = gpu.in_flight
             self._gpu_mode = gpu.mode
-            self._frame, self._sampled = frame, started
+            self._span = None if self._sampled is None else started - self._sampled
+            self._frame, self._sampled, self._due = frame, started, (started, self.interval)
+            self._finished(started)
+
+    def _finished(self, started):
+        # Lock held. Every tick ends here, so a waiting viewer never waits for a second one.
+        self._ticked, self._ticks = started, self._ticks + 1
+        if self._waking:
+            self._waking = False
+            self._changed.notify_all()
 
     def viewed(self):
-        # HTTP threads, after authentication. A store, never a lock or a probe.
+        """Somebody looks. HTTP threads, after authentication, before read().
+
+        Returns at once while sampling is active. After a quiet time it returns once a frame is
+        there that is less than one interval old or was published after this call, or after
+        _WAKE_SECONDS, or on a stop."""
         if self._metadata is not None:
             self._metadata.seen()
+        with self._lock:
+            self._viewed = time.monotonic()
+            if self._idle:
+                self._wake(self._viewed)
+            if self._waking and not self._ended:
+                ticks = self._ticks
+                self._changed.wait_for(lambda: self._ticks != ticks or self._ended, _WAKE_SECONDS)
+
+    def hold(self, name):
+        """Keep sampling active until release(name). For features that need every sample."""
+        with self._lock:
+            self._holds.add(name)
+            if self._idle:
+                self._wake(time.monotonic())
+
+    def release(self, name):
+        with self._lock:
+            self._holds.discard(name)
+
+    def _wake(self, now):
+        # Lock held, idle. The sampler can be in its idle wait, just before it, or in an idle tick.
+        # It reads _next under the lock, so no wake is lost.
+        self._idle, self._waking = False, now - self._ticked >= self.interval
+        due = (now, 0) if self._waking else (self._ticked, self.interval)
+        self._next = sum(due)
+        if self._next < sum(self._due):  # A sample that is already late stays late.
+            self._due = due
+        self._changed.notify_all()
+
+    def pace(self, now):
+        """After a tick: choose the state. True means idle, with the next tick at _next."""
+        with self._lock:
+            idle = self._idle = (self.idle_interval is not None and not self._holds
+                                 and now - self._viewed > self.idle_after)
+            if idle:
+                self._next = self._ticked + self.idle_interval
+                if self._ticked == self._sampled:
+                    self._due = self._sampled, self.idle_interval
+        if self._metadata is not None:
+            self._metadata.spaced(self.idle_interval if idle else self.interval, self._metadata.clock())
+        return idle
+
+    def _rest(self, stopped):
+        """The idle wait. Whoever sets `stopped` also calls stop(), which ends this wait at once."""
+        with self._lock:
+            while not (self._ended or stopped.is_set()):
+                remaining = self._next - time.monotonic()
+                if remaining <= 0:
+                    return
+                self._changed.wait(remaining)
+
+    def stop(self):
+        """No tick follows. Ends an idle wait and every waiting request at once."""
+        with self._lock:
+            self._ended = True
+            self._changed.notify_all()
 
     def close(self):
+        self.stop()
         try:
             if self._metadata is not None:
                 self._metadata.close()  # bounded, kills only this cache's own CLI client
@@ -1097,11 +1203,14 @@ class Sampler:
 
     def run(self, stopped):
         try:
-            while not stopped.is_set():
+            while not (self._ended or stopped.is_set()):
                 start = time.monotonic()
                 self.sample()
-                # Avoid scheduling catch-up work on overruns.
-                stopped.wait(max(0, start + self.interval - time.monotonic()))
+                if self.pace(time.monotonic()):
+                    self._rest(stopped)
+                else:
+                    # Avoid scheduling catch-up work on overruns.
+                    stopped.wait(max(0, start + self.interval - time.monotonic()))
         finally:
             self.close()
 
@@ -1221,8 +1330,12 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._allowed():
             return
-        if self.path != _TESTS:  # Only an authenticated /api/snapshot keeps metadata refreshing.
-            self.server.sampler.viewed()
+        if self.path != _TESTS:  # Only an authenticated /api/snapshot counts as somebody looking.
+            peek = self.headers.get_all("Dashboard-Peek", [])
+            if peek not in ([], ["1"]):
+                return self.send_error(400)
+            if not peek:  # A peek takes the frame there is: no wake, no wait, no lease, no Orca renewal.
+                self.server.sampler.viewed()
         try:
             source = self.server.limits if self.path == _TESTS else self.server.sampler
             body = json.dumps(source.read(), allow_nan=False, separators=(",", ":")).encode()
@@ -1341,19 +1454,21 @@ class DashboardServer(ThreadingHTTPServer):
 
 def serve(state_dir, *, port=8765, interval=2.0, session_interval=6.0, orca_cli=None, discovery="auto",
           process_scope="user", agent_rules=None, metadata_interval=30.0, session_sources=None,
-          session_labels=(), claude_config_dir=None, codex_home=None):
+          session_labels=(), claude_config_dir=None, codex_home=None, idle_interval=IDLE_SECONDS):
     # The main sampler handles Ctrl-C and closes its GPU worker on unwind.
     sampler = Sampler(state_dir, interval, orca_cli, session_interval=session_interval, discovery=discovery,
                       process_scope=process_scope, agent_rules=agent_rules, metadata_interval=metadata_interval,
                       session_sources=session_sources, session_labels=session_labels,
-                      claude_config_dir=claude_config_dir, codex_home=codex_home)
+                      claude_config_dir=claude_config_dir, codex_home=codex_home, idle_interval=idle_interval)
     stopped = threading.Event()
     with DashboardServer(sampler, port) as server:
         def serve_http():
             try:
-                server.serve_forever(poll_interval=0.1)
+                # How often the loop looks for a shutdown. A request is accepted at once.
+                server.serve_forever(poll_interval=0.5)
             finally:
                 stopped.set()
+                sampler.stop()
 
         thread = threading.Thread(target=serve_http, name="dashboard-http")
         thread.start()

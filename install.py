@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 SOURCE = Path(__file__).absolute().parent
 RUNTIME = (
     "bin/wsl-resource",

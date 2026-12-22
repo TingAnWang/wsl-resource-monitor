@@ -28,7 +28,7 @@ from delta_resource import records
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 NAME = f"wsl-resource-{VERSION}"
 PYTHON = (sys.executable, "-I", "-S", "-B")
 RUNNING_JOBS = install.running_jobs
@@ -579,6 +579,12 @@ class DistributionTests(unittest.TestCase):
         # As for 0.8.0: the 0.9.0 uninstaller has no user manager to ask in the fixture.
         self.check_upgrade("wsl-resource", "0.9.0",
                            "1aa3747f85302c6bafe09c3ece3fa34cdd77a55b6b1e19323716daeee00a451b",
+                           completed=True)
+
+    def test_migrate_with_matching_091_uninstaller(self):
+        # As for 0.9.0: the 0.9.1 uninstaller has no user manager to ask in the fixture.
+        self.check_upgrade("wsl-resource", "0.9.1",
+                           "5d57fdb125a18feeffa0e222f6e24011b32f0fae2ea12891fb1d2082268eec1f",
                            completed=True)
 
     def check_upgrade(self, command, version, digest, *, completed=False):

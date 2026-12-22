@@ -33,6 +33,15 @@ def _dashboard_port(value):
     return int(value)
 
 
+def _idle_interval(value):
+    if value == "off":
+        return value
+    try:
+        return seconds(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("provide seconds, or off") from None
+
+
 def _orca_path(value):
     if "/" not in value or not value.isprintable():
         raise argparse.ArgumentTypeError("provide a path to the Orca IDE CLI")
@@ -161,6 +170,9 @@ def parser():
                            help="loopback port, default 8765 (0 selects a free port)")
     dashboard.add_argument("--interval", type=seconds, default=2.0,
                            help="target seconds between samples, default 2")
+    dashboard.add_argument("--idle-interval", type=_idle_interval, metavar="SECONDS|off",
+                           help="target seconds between samples while nobody looks at the dashboard, "
+                                "default 40, at least --interval; off: always sample every --interval")
     dashboard.add_argument("--session-interval", type=seconds, default=6.0,
                            help="target seconds between Orca observations, default 6, at least --interval")
     dashboard.add_argument("--session-metadata-interval", type=seconds, default=30.0,
@@ -552,12 +564,19 @@ def main(argv=None):
             return runner.Job(args, state_dir).run()
         if args.action == "dashboard":
             from . import dashboard
+            idle = args.idle_interval
+            if idle is None:
+                idle = max(dashboard.IDLE_SECONDS, args.interval)  # The default follows a longer --interval.
+            elif idle == "off":
+                idle = None
+            elif idle < args.interval:
+                cli.error("argument --idle-interval: must be at least --interval, or off")
             dashboard.serve(state_dir, port=args.port, interval=args.interval,
                             session_interval=args.session_interval, orca_cli=args.orca_cli,
                             discovery=args.discovery, process_scope=args.process_scope, agent_rules=args.agent_rules,
                             metadata_interval=args.session_metadata_interval, session_sources=args.session_sources,
                             session_labels=args.session_labels, claude_config_dir=args.claude_config_dir,
-                            codex_home=args.codex_home)
+                            codex_home=args.codex_home, idle_interval=idle)
         elif args.action == "sessions":
             sessions(args, state_dir)
         elif args.action == "stop":

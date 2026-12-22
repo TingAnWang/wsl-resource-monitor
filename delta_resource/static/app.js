@@ -610,6 +610,10 @@
     process: { selected: null, page: 0, sort: "cpu_percent_one_core", descending: true, query: "", agentsOnly: false },
     gpuRef: null, gpuPinned: false,
     sequence: -1, interval: 2, state: "connecting", sampleAt: null, received: null,
+    // The server's sampling interval while nobody looks; null without idle sampling.
+    idleInterval: null,
+    // From hiding the tab to the first viewer reply after its return: a frame's age is no fault.
+    quiet: false,
     warnings: [], session: null, gpu: null, cost: ""
   };
   let simulating = false;
@@ -649,7 +653,8 @@
         source.mode === "stream" ? "Received · " : "Query started · ") + sampleTime(source) : "");
     }
     const age = live.paused || source.sampleAt === null ? source.age : (performance.now() - source.sampleAt) / 1000;
-    const stale = source.usable && known(age) && age > Math.max(5, 2 * source.interval);
+    // The age of a paused reading is fixed, so hiding the tab changes nothing about it.
+    const stale = (live.paused || !live.quiet) && source.usable && known(age) && age > Math.max(5, 2 * source.interval);
     // With a local session source the line describes the merged list; Orca
     // keeps its own metadata, named as such.
     const parts = [(name === "gpu" ? "GPU" : source.heading) + " · " + source.status];
@@ -712,7 +717,7 @@
     let state = live.state;
     if (["ok", "partial", "waiting"].includes(state)) {
       const unchanged = (now - live.received) / 1000;
-      if (Math.max(age || 0, unchanged) > Math.max(5, live.interval * 2)) state = "stale";
+      if (!live.quiet && Math.max(age || 0, unchanged) > Math.max(5, live.interval * 2)) state = "stale";
       else if (age === null && state === "ok") state = "unknown";
     }
     const issue = problem(state);
@@ -763,6 +768,8 @@
     live.sequence = data.sequence;
     live.state = data.sampling.status;
     if (known(data.interval_seconds) && data.interval_seconds > 0) live.interval = data.interval_seconds;
+    const idle = data.sampling.idle_interval_seconds;
+    live.idleInterval = known(idle) && idle > 0 ? idle : null;
     live.warnings = list(data.sampling.warnings).filter(validText);
     if (changed) live.received = now;
     // A failed probe republishes the last sample. Mark its outgoing edge
@@ -813,13 +820,14 @@
     return false;
   }
 
-  function dashboardRequest(path, signal, body) {
+  function dashboardRequest(path, signal, body, peek) {
     const token = sessionStorage.getItem(tokenKey);
     if (!authorized || !token) throw new Error("Dashboard access required");
     const options = {
       headers: { Authorization: "Bearer " + token },
       mode: "same-origin", redirect: "error", cache: "no-store", credentials: "omit", signal
     };
+    if (peek) options.headers["Dashboard-Peek"] = "1";
     if (body) {
       options.method = "POST";
       options.headers["Content-Type"] = "application/json";
@@ -830,6 +838,7 @@
 
   function revokeAccess() {
     authorized = false;
+    live.quiet = false; // No viewer's reply will come to end it.
     live.state = "access";
     codeRefused = true;
     sessionStorage.removeItem(tokenKey);
@@ -864,9 +873,18 @@
   // apart whatever the server reports. The bucket is a safety net: at one
   // token per interval each retry after a late publication was repaid later
   // with a skipped sequence once the bucket ran dry.
+  //
+  // A hidden tab is not a viewer. Once a frame has named the server's idle
+  // interval, the hidden page starts one request per idle interval and marks
+  // it as a peek: the server answers with the frame it has and does not wake
+  // its sampler. The reply is stored like any other, but its age says nothing
+  // about the sampler's phase, so it teaches no pacing. A tab shown again is a
+  // viewer at once and learns afresh. Without an idle interval (an older
+  // server, or idle sampling off) a hidden page polls like a visible one.
   const pacing = {
     floor: 250, burst: 4, rate: 1.25, margin: 50, lag: 250,
     tokens: 4, filled: null, started: -Infinity, timer: null, inFlight: false,
+    peek: null, // The controller of a peek in flight.
     due: null, late: 0, extra: 0, tick: null, periods: [], ticks: [], last: null
   };
   const pollInterval = () => Math.max(pacing.floor, live.interval * 1000);
@@ -947,21 +965,48 @@
     return Math.max(0, delay, pacing.started + pacing.floor - now, token);
   }
 
-  // A tab shown again polls at once, still at most one request at a time and
-  // 250 ms after the previous start. It may borrow one token, repaid by the
-  // following polls.
-  function pollSoon() {
-    if (!authorized || pacing.inFlight || pacing.timer === null) return;
-    clearTimeout(pacing.timer);
-    const now = performance.now();
+  const peeking = () => Boolean(document.hidden) && live.idleInterval !== null;
+  // Counted from the previous request's start, so hiding a tab again and again
+  // cannot put the next peek off.
+  const peekDelay = now => Math.max(pacing.floor,
+    pacing.started + Math.max(pollInterval(), live.idleInterval * 1000) - now);
+
+  // At once, but 250 ms after the previous start. It may borrow one token,
+  // repaid by the following polls.
+  function soonDelay(now) {
     refill(now);
     const token = pacing.tokens >= 0 ? 0 : -pacing.tokens * tokenTime();
-    pacing.timer = setTimeout(poll, timerDelay(Math.max(0, pacing.started + pacing.floor - now, token)));
+    return Math.max(0, pacing.started + pacing.floor - now, token);
+  }
+
+  // Move the waiting poll, if there is one. Never add a second.
+  function rearm(delay) {
+    if (!authorized || pacing.inFlight || pacing.timer === null) return;
+    clearTimeout(pacing.timer);
+    pacing.timer = setTimeout(poll, timerDelay(delay(performance.now())));
+  }
+
+  function hidePolling() {
+    if (!authorized || live.idleInterval === null) return;
+    live.quiet = true;
+    rearm(peekDelay);
+  }
+
+  // A tab shown again polls at once, still at most one request at a time. A
+  // viewer request in flight schedules the next poll when it ends. A peek in
+  // flight is given up: poll() then follows it at once with a viewer request.
+  function showPolling() {
+    if (live.quiet) resetPacing();
+    const peek = pacing.peek;
+    pacing.peek = null;
+    peek?.abort();
+    rearm(soonDelay);
   }
 
   async function poll() {
     pacing.timer = null;
     if (!authorized) return;
+    const peek = peeking();
     const started = performance.now();
     refill(started);
     pacing.tokens--;
@@ -970,28 +1015,39 @@
     const expected = pacing.late > 0 || (pacing.due !== null && started >= pacing.due);
     const before = live.sequence;
     const request = new AbortController();
+    pacing.peek = peek ? request : null;
+    // The failure of a peek that was given up says nothing about the server.
+    const failed = () => {
+      if (!peek || pacing.peek === request) live.state = "offline";
+    };
     const timeout = setTimeout(() => request.abort(), 6000);
     try {
-      const response = await dashboardRequest("/api/snapshot", request.signal);
+      const response = await dashboardRequest("/api/snapshot", request.signal, null, peek);
       if (!authorized) return;
       if (response.status === 401 || response.status === 403) {
         revokeAccess();
       } else if (!response.ok) {
-        live.state = "offline";
+        failed();
       } else {
         const data = await response.json();
         if (authorized) {
           receive(data);
-          learn(data, before, expected);
+          if (!peek) learn(data, before, expected);
         }
       }
     } catch {
-      if (authorized) live.state = "offline";
+      if (authorized) failed();
     } finally {
       clearTimeout(timeout);
       pacing.inFlight = false;
+      pacing.peek = null;
+      // Quiet while hidden, and on from there until a viewer's reply is in.
+      live.quiet = authorized && live.idleInterval !== null && (Boolean(document.hidden) || (peek && live.quiet));
       health();
-      if (authorized) pacing.timer = setTimeout(poll, timerDelay(pollDelay(performance.now())));
+      if (authorized) {
+        const delay = peeking() ? peekDelay : peek ? soonDelay : pollDelay;
+        pacing.timer = setTimeout(poll, timerDelay(delay(performance.now())));
+      }
     }
   }
 
@@ -2377,7 +2433,10 @@
     $("limitTitle").focus?.();
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) return;
+    if (document.hidden) {
+      hidePolling();
+      return;
+    }
     if (viewDirty) {
       viewDirty = false;
       if (simulating) renderSimulation();
@@ -2386,7 +2445,7 @@
     if (tests.reportDirty) renderTestReport(tests.status);
     health();
     pollTests(true);
-    pollSoon();
+    showPolling();
   });
 
   function mode(simulation) {

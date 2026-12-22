@@ -213,7 +213,9 @@ class Sampling(unittest.TestCase):
         self.assertEqual(initial["schema"], "delta-resource/dashboard-v1")
         self.assertEqual(initial["sequence"], 0)
         self.assertIsNone(initial["timestamp_utc"])
-        self.assertEqual(initial["sampling"], {"status": "waiting", "age_seconds": None, "warnings": []})
+        self.assertEqual(initial["sampling"], {
+            "status": "waiting", "age_seconds": None, "warnings": [], "span_seconds": None,
+            "idle_interval_seconds": 40, "idle_after_seconds": 10, "idle": False})
         self.assertEqual(initial["session_sampling"], {
             "status": "waiting", "sequence": 0, "age_seconds": None, "timestamp_utc": None,
             "interval_seconds": 6, "warnings": [], "consecutive_failures": 0, "retry_after_seconds": None,
@@ -833,14 +835,14 @@ class DashboardCLI(unittest.TestCase):
             serve.assert_called_once_with(Path("unused"), port=8765, interval=2, session_interval=6, orca_cli=None,
                                           discovery="auto", process_scope="user", agent_rules=None,
                                           metadata_interval=30, session_sources=None, session_labels=(),
-                                          claude_config_dir=None, codex_home=None)
+                                          claude_config_dir=None, codex_home=None, idle_interval=40)
             self.assertEqual(cli.main(["dashboard", "--port", "0", "--interval", "0.5",
                                        "--session-interval", "3.25", "--orca-cli", "./fixture",
-                                       "--session-metadata-interval", "45"]), 0)
+                                       "--session-metadata-interval", "45", "--idle-interval", "50"]), 0)
             serve.assert_called_with(Path("unused"), port=0, interval=.5, session_interval=3.25, orca_cli="./fixture",
                                      discovery="auto", process_scope="user", agent_rules=None,
                                      metadata_interval=45, session_sources=None, session_labels=(),
-                                     claude_config_dir=None, codex_home=None)
+                                     claude_config_dir=None, codex_home=None, idle_interval=50)
             for option, value in (("--port", "-1"), ("--port", "65536"), ("--port", "1.2"),
                                   ("--interval", "0"), ("--interval", "NaN"), ("--interval", "inf"),
                                   ("--session-interval", "-1"), ("--session-interval", "0.09"),

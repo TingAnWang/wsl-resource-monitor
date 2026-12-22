@@ -145,7 +145,8 @@ class LocalRows(Base):
         first = self.tick(sampler)
         frame = self.tick(sampler)
         # Orca absent is a normal state (decision 4): nothing is partial for that alone.
-        self.assertEqual(frame["sampling"], {"status": "ok", "warnings": [], "age_seconds": 0})
+        self.assertEqual({key: frame["sampling"][key] for key in ("status", "warnings", "age_seconds")},
+                         {"status": "ok", "warnings": [], "age_seconds": 0})
         sampling = frame["session_sampling"]
         self.assertEqual((sampling["status"], sampling["sequence"], sampling["warnings"],
                           sampling["interval_seconds"], sampling["retry_after_seconds"]),

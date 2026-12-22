@@ -133,46 +133,70 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
         const status = typeof result === "number" ? result : result.http ?? 200;
         return { status, ok: status >= 200 && status < 300, json: async () => result.payload ?? result };
       }
-      requests.push({ url, options, hash: location.hash, at: now });
+      requests.push({ url, options, hash: location.hash, at: now, hidden: Boolean(context.document.hidden) });
       now += latency;
-      // A function stands for a server that reads its frame on arrival.
-      const value = typeof reply === "function" ? reply(now) : reply;
+      // A function stands for a server that reads its frame on arrival. A
+      // promise keeps the request in flight until it settles or is aborted.
+      const value = await Promise.race([typeof reply === "function" ? reply(now, options) : reply,
+        new Promise((_, fail) => options.signal.addEventListener("abort", () => fail(new Error("aborted"))))]);
       if (value instanceof Error) throw value;
       const status = typeof value === "number" ? value : 200;
       return { status, ok: status === 200, json: async () => value };
     }
   };
+  const pendingPolls = () => [...timers].filter(([, timer]) => !timer.repeat && timer.cb.name === "poll");
+  function outstanding() {
+    const pending = pendingPolls();
+    assert.equal(pending.length, 1, "one outstanding poll");
+    return pending[0];
+  }
+  // Start the outstanding poll. Its request stays in flight while `data` is an unsettled promise.
+  async function begin(data) {
+    reply = data;
+    const [id, { cb }] = outstanding();
+    timers.delete(id);
+    const done = cb();
+    await flush();
+    return { done };
+  }
   for (const el of elements.values()) el.ownerDocument = context.document;
   script.runInNewContext(context);
   await flush();
   return {
     $, location, requests, limitRequests, storage, plotCount: () => plots,
-    visibility(hidden) {
+    visibility(hidden, event = true) {
       context.document.hidden = hidden;
-      context.document.listeners.visibilitychange();
+      if (event) context.document.listeners.visibilitychange();
     },
     text: () => Array.from(elements.values()).map(el => el.textContent).join(" "),
     tick(ms = 1000) {
       now += ms;
       for (const { cb, repeat } of timers.values()) if (repeat) cb();
     },
-    // Scheduling checks: the outstanding poll's delay, a clock that moves
-    // without running interval timers, and a per-request response time.
-    pollDelay() {
-      const pending = [...timers.values()].filter(timer => !timer.repeat && timer.cb.name === "poll");
-      assert.equal(pending.length, 1, "one outstanding poll");
-      return pending[0].ms;
+    // Scheduling checks: the outstanding poll's delay and due time, a clock that
+    // moves without running interval timers, and a per-request response time.
+    pollDelay: () => outstanding()[1].ms,
+    pollAt() {
+      const [, { at, ms }] = outstanding();
+      return at + ms;
+    },
+    polls: () => pendingPolls().length,
+    // Let the request in flight run into its own time limit; returns that limit.
+    expire() {
+      const limits = [...timers].filter(([, timer]) => !timer.repeat && timer.cb.name !== "poll");
+      assert.equal(limits.length, 1, "one time limit");
+      const [[id, { cb, at, ms }]] = limits;
+      timers.delete(id);
+      now = Math.max(now, at + ms);
+      cb();
+      return ms;
     },
     advance(ms) { now += ms; },
     now: () => now,
     latency(ms) { latency = ms; },
+    begin,
     async next(data) {
-      reply = data;
-      const pending = [...timers].filter(([, timer]) => !timer.repeat && timer.cb.name === "poll");
-      assert.equal(pending.length, 1, "one outstanding poll");
-      const [[id, { cb }]] = pending;
-      timers.delete(id);
-      await cb();
+      await (await begin(data)).done;
       await flush();
     }
   };
@@ -2144,6 +2168,561 @@ test("a long interval never overflows the browser's timer delay into a tight loo
     for (const delay of delays) {
       assert.ok(Number.isFinite(delay) && delay >= 0 && delay <= 2 ** 31 - 1, interval + " s: " + delay);
     }
+  }
+});
+
+// The server of 0.9.2 with idle sampling: a tick per interval while a viewer asked in the last
+// `after` ms, else one per idle interval. A viewer that finds an older frame gets a new one; a
+// peek (the header Dashboard-Peek: 1) gets the frame there is and changes nothing.
+function idleServer({ interval = 2000, idle = 40000, after = 10000, tick = 40, begin = -1234, cpu = 25 } = {}) {
+  const starts = [begin];
+  let viewed = 0;
+  const waits = () => starts.at(-1) + tick - viewed > after;
+  const due = () => starts.at(-1) + (waits() ? idle : interval);
+  const frameAt = (k, now) => {
+    const data = paced(k + 1, { age: Math.max(0, now - starts[k]) / 1000, tick: tick / 1000, interval: interval / 1000,
+      stamp: Date.UTC(2001, 0, 1) + starts[k] });
+    Object.assign(data.sampling, { span_seconds: k ? (starts[k] - starts[k - 1]) / 1000 : null,
+      idle_interval_seconds: idle / 1000, idle_after_seconds: after / 1000, idle: waits() });
+    return { ...data, host: { ...wslHost, cpu_percent_all_cores: cpu } };
+  };
+  const run = now => { while (due() <= now) starts.push(due()); };
+  return {
+    starts, run,
+    reply(now, options) {
+      run(now);
+      if (options?.headers["Dashboard-Peek"] === undefined) {
+        const late = now - starts.at(-1) >= interval;
+        viewed = now;
+        if (late) {
+          starts.push(now);
+          return frameAt(starts.length - 1, now + tick);
+        }
+      }
+      return frameAt(starts.findLastIndex(start => start + tick <= now), now);
+    }
+  };
+}
+// Run every poll that is due up to `end` on the page's clock.
+async function runUntil(app, reply, end) {
+  while (app.pollAt() <= end) {
+    app.advance(Math.max(0, app.pollAt() - app.now()));
+    await app.next(reply);
+  }
+  app.advance(end - app.now());
+}
+const peeked = request => {
+  const { Authorization, ...rest } = request.options.headers;
+  assert.equal(Authorization, "Bearer " + token);
+  if (!Object.keys(rest).length) return false;
+  assert.deepEqual(rest, { "Dashboard-Peek": "1" });
+  return true;
+};
+const connected = app => assert.equal(app.$("status").textContent, "Live · Connected");
+// A frame of a server with idle sampling, `age` seconds old when read.
+const idlePaced = (sequence, options, idle = 40) => {
+  const data = paced(sequence, options);
+  data.sampling.idle_interval_seconds = idle;
+  return data;
+};
+
+test("a hidden tab peeks once per idle interval, a visible one never does, and the hidden time shows as dots", async () => {
+  const dots = app => overallPaths(app.$)[0].map(d => /h0\.01$/.test(d) ? "dot" : "line");
+  for (const [away, expected] of [[30, []], [600, Array(15).fill("dot")]]) {
+    const server = idleServer();
+    const app = await dashboard(server.reply(0));
+    app.latency(5);
+    await runUntil(app, server.reply, 20000);
+    const last = app.requests.at(-1).at;
+    const seen = app.requests.length;
+    app.visibility(true);
+    const back = 20000 + away * 1000;
+    await runUntil(app, server.reply, back);
+    const hidden = app.requests.slice(seen);
+    assert.equal(hidden.length, expected.length);
+    hidden.forEach((request, i) => assert.equal(request.at, last + (i + 1) * 40000, "one idle interval apart"));
+    server.run(back);
+    const ticks = server.starts.length;
+    app.visibility(false);
+    assert.equal(app.pollAt(), back, "shown again: at once");
+    connected(app);
+    await app.next(server.reply);
+    assert.equal(app.requests.at(-1).at, back);
+    assert.equal(server.starts.length, ticks + 1, "the return woke the sampler");
+    await runUntil(app, server.reply, back + 20000);
+    assert.equal(app.requests.filter(request => !request.hidden && request.at > back).length, 9, "2 s apart again");
+    for (const request of app.requests) assert.equal(peeked(request), request.hidden);
+    assert.deepEqual(dots(app), ["line", ...expected, "line"]);
+    connected(app);
+  }
+  // A night: the 180 slots hold the last two hours, and six minutes of live samples replace them.
+  const server = idleServer();
+  const app = await dashboard(server.reply(0));
+  await runUntil(app, server.reply, 20000);
+  app.visibility(true);
+  const morning = 20000 + 8 * 3600 * 1000;
+  await runUntil(app, server.reply, morning);
+  assert.equal(app.requests.filter(peeked).length, 720);
+  assert.ok(server.starts.length < 8 * 90 + 20, server.starts.length + " samples");
+  app.visibility(false);
+  connected(app);
+  await runUntil(app, server.reply, morning + 3000);
+  assert.deepEqual(dots(app), [...Array(178).fill("dot"), "line"]);
+  await runUntil(app, server.reply, morning + 361000);
+  assert.deepEqual(dots(app), ["line"]);
+});
+
+test("a poll armed while the tab was visible never asks as a viewer once it is hidden", async () => {
+  const app = await dashboard(idlePaced(1, { age: 0.1 }));
+  assert.equal(app.pollDelay(), 1990);
+  app.advance(500);
+  app.visibility(true);
+  assert.equal(app.pollAt(), 40000, "one idle interval after the last request");
+  // Hiding again and again neither starves the peek nor adds a second one.
+  app.advance(30000);
+  app.visibility(true);
+  assert.equal(app.pollAt(), 40000);
+  // A timer that runs before the visibility event has arrived is a peek as well.
+  const early = await dashboard(idlePaced(1, { age: 0.1 }));
+  early.visibility(true, false);
+  early.advance(1990);
+  await early.next(idlePaced(2, { age: 0.1 }));
+  assert.deepEqual(early.requests.map(peeked), [false, true]);
+  assert.equal(early.pollDelay(), 40000);
+  early.visibility(false, false);
+  early.advance(40000);
+  await early.next(idlePaced(3, { age: 0.1 }));
+  assert.equal(peeked(early.requests.at(-1)), false, "visible at the moment of asking: a viewer");
+});
+
+test("a tab shown again is not Stale before a viewer's reply is in; then an old frame is, and a failure is Offline", async () => {
+  const sources = (sequence, age) => ({
+    session_sampling: { sequence, timestamp_utc: paced(sequence).timestamp_utc, status: "ok", interval_seconds: 6,
+      age_seconds: age, warnings: [] },
+    gpu_sampling: gpuSampling(sequence, { timestamp_utc: paced(sequence).timestamp_utc, age_seconds: age })
+  });
+  const sample = (sequence, age) => ({ ...idlePaced(sequence, { age }), ...sources(sequence, age) });
+  const lines = app => ["status", "sessionSampling", "gpuSampling", "notice"].map(id => app.$(id).textContent).join(" | ");
+  const calm = app => {
+    connected(app);
+    assert.equal(app.$("notice").hidden, true);
+    assert.doesNotMatch(app.$("sessionSampling").textContent + app.$("gpuSampling").textContent, /stale/);
+    for (const id of ["sessionSampling", "gpuSampling"]) assert.equal(app.$(id).dataset.warning, "false");
+  };
+  const returned = async () => {
+    const app = await dashboard(sample(1, 0.1));
+    app.advance(1000);
+    app.visibility(true);
+    app.advance(app.pollAt() - app.now());
+    await app.next(sample(7, 28));
+    app.advance(11000);
+    app.visibility(false);
+    calm(app);
+    assert.equal(app.$("age").textContent, "Last sample 39s ago", "the true age");
+    assert.match(app.$("gpuSampling").textContent, /age 39 s/);
+    return app;
+  };
+  // The server may let the first viewer wait two seconds for a sample.
+  const app = await returned();
+  const reply = delayed();
+  const request = await app.begin(reply.promise);
+  for (let i = 0; i < 2; i++) {
+    app.tick(1000);
+    calm(app);
+  }
+  assert.equal(app.$("age").textContent, "Last sample 41s ago");
+  reply.resolve(sample(8, 0.1));
+  await request.done;
+  calm(app);
+  assert.equal(app.$("age").textContent, "Last sample 0s ago");
+  // From here the rules of a visible page hold again.
+  app.tick(6000);
+  assert.match(lines(app), /Live · Stale.*GPU · ok · stale.*stopped providing fresh readings/);
+  // The first viewer reply still carries an old frame: the known one, or a newer one.
+  for (const sequence of [7, 8]) {
+    const old = await returned();
+    await old.next(sample(sequence, 41));
+    assert.match(lines(old), /Live · Stale.*GPU · ok.*stale/);
+  }
+  for (const failure of [new Error("refused"), 503]) {
+    const gone = await returned();
+    await gone.next(failure);
+    assert.equal(gone.$("status").textContent, "Live · Offline");
+    assert.equal(gone.pollDelay(), 2000);
+    await gone.next(sample(9, 0.1));
+    calm(gone);
+  }
+  // A paused reading keeps the word it had: its age was fixed when it was read.
+  const paused = await dashboard({ ...sample(1, 0.1), gpu_sampling: gpuSampling(1, { age_seconds: 9 }) });
+  paused.$("freeze").click();
+  const before = paused.$("gpuSampling").textContent;
+  assert.match(before, /stale.*age at read 9 s/);
+  paused.visibility(true);
+  paused.advance(20000);
+  paused.visibility(false);
+  assert.equal(paused.$("gpuSampling").textContent, before);
+});
+
+test("peeks teach the pacing nothing and the return starts it afresh", async () => {
+  const first = idlePaced(40, { age: 0.1, tick: 0.3 });
+  const fresh = (await dashboard(first)).pollDelay();
+  assert.equal(fresh, 2000 - 100 + 300 + 50);
+  // Before hiding, a slow tick and a late publication are learned.
+  const learned = async () => {
+    const app = await dashboard(idlePaced(1, { age: 0.1 }));
+    app.advance(app.pollDelay());
+    await app.next(idlePaced(1, { age: 2 }));
+    app.advance(app.pollDelay());
+    await app.next(idlePaced(2, { age: 1.8, tick: 1.7 }));
+    app.visibility(true);
+    return app;
+  };
+  const app = await learned();
+  // Repeated and old frames of an idle sampler.
+  for (const [sequence, age] of [[9, 30], [9, 35], [10, 5]]) {
+    app.advance(app.pollAt() - app.now());
+    await app.next(idlePaced(sequence, { age, tick: 1.9 }));
+    assert.equal(app.pollDelay(), 40000);
+  }
+  app.advance(3000);
+  app.visibility(false);
+  await app.next(first);
+  assert.equal(app.pollDelay(), fresh);
+  // The same when the reply of a peek arrives only after the return.
+  const late = await learned();
+  late.advance(late.pollAt() - late.now());
+  await late.next(() => {
+    late.visibility(false);
+    return idlePaced(9, { age: 30, tick: 1.9 });
+  });
+  assert.deepEqual(late.requests.slice(-1).map(peeked), [true]);
+  assert.equal(late.pollDelay(), 250, "at once, 250 ms after the peek's start");
+  late.advance(250);
+  await late.next(first);
+  assert.equal(peeked(late.requests.at(-1)), false);
+  assert.equal(late.pollDelay(), fresh);
+});
+
+test("while hidden a failure waits the idle interval, a refused code ends polling, and the return asks at once", async () => {
+  for (const failure of [new Error("refused"), 503, 400, { schema: "other" }]) {
+    const app = await dashboard(idlePaced(1, { age: 0.1 }));
+    app.visibility(true);
+    for (let i = 1; i <= 3; i++) {
+      app.advance(app.pollAt() - app.now());
+      await app.next(failure);
+      assert.equal(app.pollAt(), (i + 1) * 40000);
+      assert.equal(app.requests.at(-1).at, i * 40000);
+    }
+    assert.deepEqual(app.requests.map(peeked), [false, true, true, true]);
+    app.advance(1000);
+    app.visibility(false);
+    assert.equal(app.pollDelay(), 0);
+    await app.next(idlePaced(2, { age: 0.1 }));
+    assert.equal(peeked(app.requests.at(-1)), false);
+    connected(app);
+    assert.equal(app.pollDelay(), 1990);
+  }
+  const denied = await dashboard(idlePaced(1, { age: 0.1 }));
+  denied.visibility(true);
+  await denied.next(401);
+  assert.equal(denied.polls(), 0);
+  denied.visibility(false);
+  denied.visibility(true);
+  denied.visibility(false);
+  assert.equal(denied.polls(), 0);
+  assert.equal(denied.requests.length, 2);
+  assert.equal(denied.$("status").textContent, "Live · Access required");
+  assert.equal(denied.storage.size, 0);
+});
+
+test("a request that hangs is given up after six seconds, also a peek in a tab that stays hidden", async () => {
+  const app = await dashboard(idlePaced(1, { age: 0.1 }));
+  app.visibility(true);
+  for (let i = 1; i <= 2; i++) {
+    app.advance(app.pollAt() - app.now());
+    const { done } = await app.begin(new Promise(() => {}));
+    assert.equal(app.polls(), 0);
+    assert.equal(app.expire(), 6000);
+    await done;
+    assert.equal(app.pollAt(), (i + 1) * 40000);
+  }
+  assert.deepEqual(app.requests.map(peeked), [false, true, true]);
+  app.visibility(false);
+  assert.equal(app.$("status").textContent, "Live · Offline", "what the last peek found, until a viewer's reply is in");
+  assert.equal(app.pollDelay(), 0);
+  const { done } = await app.begin(new Promise(() => {}));
+  assert.equal(peeked(app.requests.at(-1)), false);
+  assert.equal(app.expire(), 6000);
+  await done;
+  assert.equal(app.$("status").textContent, "Live · Offline");
+  assert.equal(app.pollDelay(), 2000);
+  app.advance(2000);
+  await app.next(idlePaced(2, { age: 0.1 }));
+  connected(app);
+});
+
+test("after a refused code no viewer reply will come, so the source lines of a page shown again say stale", async () => {
+  const sample = age => {
+    const source = { timestamp_utc: paced(1).timestamp_utc, age_seconds: age };
+    return { ...idlePaced(1, { age }), gpu_sampling: gpuSampling(1, source),
+      session_sampling: { ...source, sequence: 1, status: "ok", interval_seconds: 6, warnings: [] } };
+  };
+  const old = app => {
+    assert.equal(app.$("status").textContent, "Live · Access required");
+    for (const id of ["sessionSampling", "gpuSampling"]) {
+      assert.match(app.$(id).textContent, /ok · stale .*age 60 s/);
+      assert.equal(app.$(id).dataset.warning, "true");
+    }
+  };
+  // The dashboard was started again: the code is refused while the tab is hidden.
+  const hidden = await dashboard(sample(0));
+  hidden.visibility(true);
+  hidden.advance(40000);
+  await hidden.next(401);
+  hidden.advance(20000);
+  hidden.visibility(false);
+  old(hidden);
+  // It was refused before, and the tab is hidden and shown afterwards.
+  const before = await dashboard(sample(0));
+  before.advance(2000);
+  await before.next(401);
+  before.visibility(true);
+  before.advance(58000);
+  before.visibility(false);
+  old(before);
+  // The limit-test panel is the first to be refused, at the moment of the return.
+  let refused = false;
+  const panel = await dashboard(sample(0), undefined, undefined, { respond: () => refused ? 401 : testStatus() });
+  panel.visibility(true);
+  refused = true;
+  panel.advance(39000);
+  panel.visibility(false);
+  await flush();
+  assert.equal(panel.$("status").textContent, "Live · Access required");
+  panel.advance(21000);
+  panel.tick(0);
+  old(panel);
+});
+
+test("fast hiding and showing leaves one polling chain in the right mode, also with a request in flight", async () => {
+  const start = async () => {
+    const app = await dashboard(idlePaced(1, { age: 0.1 }));
+    app.advance(1000);
+    return app;
+  };
+  const viewer = async app => {
+    app.advance(app.pollAt() - app.now());
+    await app.next(idlePaced(20, { age: 0.1 }));
+    assert.equal(peeked(app.requests.at(-1)), false);
+    assert.equal(app.pollDelay(), 1990);
+    connected(app);
+  };
+  const peek = async app => {
+    app.advance(app.pollAt() - app.now());
+    await app.next(idlePaced(20, { age: 30 }));
+    assert.equal(peeked(app.requests.at(-1)), true);
+    assert.equal(app.pollDelay(), 40000);
+  };
+  // No request in flight.
+  const quick = await start();
+  for (let i = 0; i < 3; i++) {
+    quick.visibility(true);
+    assert.equal(quick.pollAt(), 40000);
+    quick.advance(200);
+    quick.visibility(false);
+    assert.equal(quick.pollDelay(), 0);
+  }
+  assert.equal(quick.requests.length, 1);
+  await viewer(quick);
+  // A peek in flight when the tab is shown is given up, even one that would never end.
+  for (const again of [false, true]) {
+    const app = await start();
+    app.visibility(true);
+    app.advance(app.pollAt() - app.now());
+    const { done } = await app.begin(new Promise(() => {}));
+    app.advance(300);
+    app.visibility(false);
+    assert.equal(app.requests.at(-1).options.signal.aborted, true);
+    if (again) app.visibility(true);
+    await done;
+    assert.equal(app.requests.length, 2);
+    assert.equal(app.pollAt(), again ? 80000 : 40300);
+    if (again) {
+      await peek(app);
+    } else {
+      connected(app);
+      await viewer(app);
+    }
+  }
+  // Shown, hidden and shown again before the given-up peek has ended.
+  const twice = await start();
+  twice.visibility(true);
+  const stuck = await twice.begin(new Promise(() => {}));
+  for (const hidden of [false, true, false]) twice.visibility(hidden);
+  await stuck.done;
+  assert.equal(twice.pollDelay(), 250);
+  await viewer(twice);
+  // The peek's answer was already there, good or bad: it changes no word before the viewer's reply.
+  for (const answer of [idlePaced(9, { age: 30 }), 503, 400]) {
+    const app = await start();
+    app.visibility(true);
+    app.advance(app.pollAt() - app.now());
+    await app.next(() => {
+      app.visibility(false);
+      return answer;
+    });
+    connected(app);
+    assert.equal(app.pollDelay(), 250);
+    await viewer(app);
+  }
+  // A viewer's request in flight when the tab is hidden, and shown again or not.
+  for (const shown of [false, true]) {
+    const app = await start();
+    app.advance(app.pollAt() - app.now());
+    const reply = delayed();
+    const { done } = await app.begin(reply.promise);
+    app.visibility(true);
+    if (shown) app.visibility(false);
+    assert.equal(app.polls(), 0);
+    reply.resolve(idlePaced(2, { age: 0.1 }));
+    await done;
+    assert.equal(app.requests.at(-1).options.signal.aborted, false);
+    assert.deepEqual(app.requests.map(peeked), [false, false]);
+    assert.equal(app.pollDelay(), shown ? 1990 : 40000);
+    if (shown) {
+      app.tick(6000);
+      assert.equal(app.$("status").textContent, "Live · Stale", "its reply ended the quiet time");
+    } else {
+      app.advance(39000);
+      app.visibility(false);
+      connected(app);
+      assert.equal(app.pollDelay(), 0);
+      await viewer(app);
+    }
+  }
+});
+
+test("a tab opened in the background peeks from the first frame on; a frame without the interval ends that", async () => {
+  const app = await dashboard(new Error("not yet"));
+  app.visibility(true);
+  assert.equal(app.pollDelay(), 2000, "no idle interval known: as before");
+  app.advance(2000);
+  await app.next(idlePaced(1, { age: 0.1 }));
+  assert.equal(app.pollDelay(), 40000);
+  app.advance(30000);
+  app.visibility(false);
+  connected(app);
+  assert.equal(app.pollDelay(), 0);
+  app.visibility(true);
+  app.advance(app.pollAt() - app.now());
+  await app.next(paced(2, { age: 0.1 }));
+  assert.deepEqual(app.requests.map(peeked), [false, false, true]);
+  assert.equal(app.pollDelay(), 250, "a viewer again, at once");
+  app.advance(250);
+  await app.next(paced(3, { age: 0.1 }));
+  assert.equal(peeked(app.requests.at(-1)), false);
+  assert.equal(app.pollDelay(), 1990);
+  app.advance(6000);
+  app.visibility(false);
+  assert.equal(app.$("status").textContent, "Live · Stale", "the rule of a page without idle sampling");
+  // Only a positive number is an interval. A long one stays within the timer's range, and one
+  // below the sampling interval does not make a hidden tab ask more often than that.
+  for (const value of [null, 0, -40, "40", true, {}, NaN]) {
+    const none = await dashboard(idlePaced(1, { age: 0.1 }, value));
+    none.visibility(true);
+    assert.equal(none.pollDelay(), 1990, String(value));
+    none.advance(1990);
+    await none.next(idlePaced(2, { age: 0.1 }, value));
+    assert.equal(peeked(none.requests.at(-1)), false);
+  }
+  for (const [value, delay] of [[1e300, 2 ** 31 - 1], [31536000, 2 ** 31 - 1], [0.001, 2000], [2, 2000]]) {
+    const odd = await dashboard(idlePaced(1, { age: 0.1 }, value));
+    odd.visibility(true);
+    assert.equal(odd.pollDelay(), delay);
+  }
+});
+
+// One session with a server that names no idle interval: hidden for a while, late publications,
+// failures, throttled timers, fast changes. Returns when each request went out, and what the
+// header said along the way.
+async function olderServerSession(keys) {
+  const server = sampler({ offset: 900 });
+  const plus = data => ({ ...data, sampling: { ...data.sampling, ...keys } });
+  const read = now => plus(server.read(now));
+  const app = await dashboard(read(0));
+  app.latency(15);
+  const words = [];
+  const look = () => {
+    app.tick(0);
+    words.push(app.$("status").textContent.slice("Live · ".length));
+  };
+  const polls = async (...replies) => {
+    for (const reply of replies) {
+      app.advance(Math.max(0, app.pollAt() - app.now()));
+      await app.next(reply);
+    }
+  };
+  await polls(read, read, read);
+  look();
+  app.visibility(true);
+  await polls(read, read, read, 503, read, new Error("refused"), 400, read);
+  const repeated = plus(paced(server.seen.at(-1), { age: 2.1 }));
+  await polls(repeated, repeated, read, plus(paced(server.seen.at(-1), { age: 6, status: "error" })), read);
+  app.advance(400);
+  app.visibility(false);
+  look();
+  await polls(read, read);
+  for (let i = 0; i < 3; i++) {
+    app.visibility(true);
+    app.advance(100);
+    app.visibility(false);
+    await polls(read);
+  }
+  look();
+  await polls(read, read, read);
+  // A browser that holds the timers of a hidden tab back.
+  app.visibility(true);
+  app.advance(9000);
+  await app.next(read);
+  app.advance(9000);
+  app.visibility(false);
+  look();
+  await polls(read);
+  look();
+  for (const during of [[true], [false], [true, false], [false, true, false]]) {
+    app.visibility(!during[0]);
+    await polls(now => {
+      during.forEach(hidden => app.visibility(hidden));
+      return read(now);
+    });
+    await polls(read);
+    look();
+  }
+  app.visibility(true);
+  await polls(read, 401);
+  app.visibility(false);
+  look();
+  assert.equal(app.polls(), 0);
+  for (const { url, options } of app.requests) {
+    assert.equal(url, "/api/snapshot");
+    const { headers, signal, ...rest } = options;
+    assert.deepEqual({ ...headers }, { Authorization: "Bearer " + token });
+    assert.deepEqual(rest, { mode: "same-origin", redirect: "error", cache: "no-store", credentials: "omit" });
+  }
+  return { times: app.requests.map(request => request.at), words };
+}
+
+test("without idle sampling the page sends the requests of the 0.9.1 page and keeps its Stale rule", async () => {
+  // Recorded from the page of tag v0.9.1 with this function (delta_resource/static/app.js at 4c443d4).
+  const recorded = {
+    times: [0, 1190, 3190, 5190, 7190, 9190, 11190, 13190, 15205, 17190, 19205, 21220, 23190, 23455, 23970, 25290,
+      27305, 27720, 29190, 29440, 29690, 31190, 34390, 35990, 37590, 46605, 55620, 55870, 57190, 59190, 61190,
+      61440, 63190, 65190, 67190, 69190, 71190],
+    words: ["Connected", "Connected", "Connected", "Stale", "Connected", "Connected", "Connected", "Connected",
+      "Connected", "Access required"]
+  };
+  for (const keys of [{}, { idle_interval_seconds: null, idle_after_seconds: null, idle: false, span_seconds: 2 }]) {
+    assert.deepEqual(await olderServerSession(keys), recorded);
   }
 });
 

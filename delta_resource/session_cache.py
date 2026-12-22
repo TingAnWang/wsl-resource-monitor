@@ -60,9 +60,10 @@ class MetadataCache:
         # Failed refreshes follow the session source's backoff. Its interval
         # also spaces refreshes, so no rule can run the CLI more often than 0.7.1.
         self.source = Source(session_interval)
+        self.horizon = session_interval  # seconds until the next observation, see spaced()
         self.status = Status(interval)
         self.bundle = self.fetched = self.latest = None
-        self.in_flight = self.urgent = False
+        self.in_flight = self.urgent = self._late = False
         self.viewed = clock()  # A new dashboard counts as viewed.
         self._wanted = self._local = False
         self._roots = self._last_roots = self._requested = _UNKNOWN
@@ -83,6 +84,13 @@ class MetadataCache:
         # HTTP threads: one monotonic store. Never a lock or a probe.
         self.viewed = self.clock()
 
+    def spaced(self, seconds, now):
+        """The sampler's next tick is `seconds` away. Rule (a) looks that far ahead, and at least
+        one session interval. When ticks become rarer, what the longer view asks for starts now."""
+        before, self.horizon = self.horizon, max(self.source.interval, seconds)
+        if self.horizon > before:
+            self._start(now)
+
     def poll(self, now):
         """Consume a finished refresh, then start at most one if a rule asks for it."""
         with self._condition:
@@ -96,8 +104,10 @@ class MetadataCache:
         self.latest = status, bundle
         self.source = self.source.finish(self._started, self._stamp, max(finished, self._started), status, ())
         if status in ("ok", "partial"):
-            # A refresh for a local change, or different rows, is observed on the next tick.
-            self.urgent |= self._local or self._used is None or bundle.rows() != self._used.rows()
+            # A refresh for a local change, different rows, or one that ends the out-of-date
+            # warning of the first observation after rare ticks, is observed on the next tick.
+            self.urgent |= (self._local or self._late or self._used is None
+                            or bundle.rows() != self._used.rows())
             self.bundle, self.fetched, self._roots = bundle, self._started, self._requested
             self.status = Status(self.interval, status, self.status.sequence + 1, self.fetched)
         else:
@@ -109,9 +119,9 @@ class MetadataCache:
             return
         age = None if self.fetched is None else now - self.fetched
         viewed = now - self.viewed < VIEWER_SECONDS
-        # (a) no bundle that is still usable at the next session tick; (c) and (d)
+        # (a) no bundle that is still usable at the next observation; (c) and (d)
         # set _wanted; a withheld root that has settled; (b) periodic, only while viewed.
-        if (age is None or age >= self.expiry - self.source.interval or self._wanted
+        if (age is None or age >= self.expiry - self.horizon or self._wanted
                 or any(at <= now for at in self._settle) or viewed and age >= self.interval):
             self._submit(now)
 
@@ -201,9 +211,10 @@ class MetadataCache:
             self._scheduled &= ledger.became.keys()  # forget roots that are gone
 
     def warnings(self, now):
-        if self.bundle is not None and self._used is self.bundle and now - self.fetched > 2 * self.interval:
-            return {OUT_OF_DATE}
-        return set()
+        old = self.bundle is not None and self._used is self.bundle and now - self.fetched > 2 * self.interval
+        # Never set while ticks follow each other at the sampling interval.
+        self._late = old and self.horizon > self.source.interval
+        return {OUT_OF_DATE} if old else set()
 
     def close(self):
         with self._condition:

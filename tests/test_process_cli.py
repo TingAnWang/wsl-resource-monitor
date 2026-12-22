@@ -148,5 +148,5 @@ class ProcessCLI(unittest.TestCase):
                                       orca_cli=None, discovery="process", process_scope="all-readable",
                                       agent_rules="/fixture/agents.toml", metadata_interval=30.0,
                                       session_sources=None, session_labels=(), claude_config_dir=None,
-                                      codex_home=None)
+                                      codex_home=None, idle_interval=40.0)
         self.assertEqual(cli.parser().prog, "wsl-resource")

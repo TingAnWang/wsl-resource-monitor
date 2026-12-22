@@ -49,6 +49,7 @@ PUBLIC = (
     "tests/test_dashboard_compat.js",
     "tests/test_dashboard_frontend.js",
     "tests/test_dashboard_frontend.py",
+    "tests/test_dashboard_idle.py",
     "tests/test_dashboard_limit_tests.py",
     "tests/test_dashboard_review.py",
     "tests/test_dashboard_statuses.py",
