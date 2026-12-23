@@ -15,8 +15,8 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
 
-from delta_resource import cli, dashboard, session_cache, session_monitor, session_records
-from delta_resource.session_monitor import Metadata
+from wsl_resource import cli, dashboard, session_cache, session_monitor, session_records
+from wsl_resource.session_monitor import Metadata
 
 if __package__:
     from . import test_session_monitor as fixture
@@ -597,7 +597,8 @@ class Frames(unittest.TestCase):
         self.assertEqual(report["status"], "partial")
         self.assertEqual(report["warnings"], [session_cache.OUT_OF_DATE])
         self.assertEqual((report["metadata_status"], report["metadata_age_seconds"]), ("ok", 66))
-        self.observer.assert_called_once_with(mock.ANY, metadata=BUNDLE, roots=self.sampler._metadata.roots)
+        self.observer.assert_called_once_with(mock.ANY, metadata=BUNDLE, roots=self.sampler._metadata.roots,
+                                              states={})
         self.clock.monotonic.return_value = 100
         self.sampler.sample()
         report = self.sampler.read()["session_sampling"]

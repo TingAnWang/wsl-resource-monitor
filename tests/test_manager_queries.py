@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from delta_resource import backend
+from wsl_resource import backend
 
 JOB = "1" * 32
 UNIT = backend.unit_name(JOB)

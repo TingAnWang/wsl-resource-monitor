@@ -59,6 +59,19 @@
     </div>
     <div id="notice" class="notice" hidden></div>
     <div id="paused" class="notice" hidden>View paused. Sampling continues. Resume to see the latest readings.</div>
+    <section id="alertPanel" class="panel" aria-labelledby="alertTitle" hidden>
+      <div class="alertHead">
+        <h2 id="alertTitle">Alerts</h2>
+        <span id="notifyState" role="status"></span>
+        <button id="notifyEnable" class="action">Enable notifications</button>
+        <button id="notifyPause" class="action" hidden>Pause notifications</button>
+      </div>
+      <p id="noAlerts">No alerts.</p>
+      <div class="alertLists">
+        <ol id="activeAlerts" aria-label="Active alerts, oldest first"></ol>
+        <ol id="recentAlerts" aria-label="Ended alerts, newest first"></ol>
+      </div>
+    </section>
     <section id="overview" aria-label="Linux host and controlled slice">
       <div id="host" class="cards"></div>
       <div class="panel slice">

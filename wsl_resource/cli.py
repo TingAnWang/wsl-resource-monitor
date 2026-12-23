@@ -42,6 +42,42 @@ def _idle_interval(value):
         raise argparse.ArgumentTypeError("provide seconds, or off") from None
 
 
+def _alert(value):
+    """NAME=VALUE of --alert, as the rule's name and the rule, or None for off."""
+    from . import alerts
+    name, _, setting = value.partition("=")
+    if name not in alerts.RULES:
+        raise argparse.ArgumentTypeError(f"provide NAME=VALUE, NAME being one of {', '.join(alerts.RULES)}")
+    if setting == "off":
+        return name, None
+
+    def lasting(text):
+        number = seconds(text)
+        return int(number) if number == int(number) else number
+
+    limit = unit = duration = None
+    try:
+        if name == alerts.JOB:
+            takes = "on"
+            if setting != "on":
+                raise ValueError
+        elif name in (alerts.WAITING, alerts.FINISHED):
+            takes = "seconds in [0.1, 31536000]"
+            duration = lasting(setting)
+        else:
+            number, slash, length = setting.partition("/")
+            if name == alerts.SESSION_MEMORY:
+                takes, unit = "MiB (an integer from 16 to 1073741824), optionally /seconds,", "bytes"
+                limit = config.integer(16, 2**30)(number) * config.MIB
+            else:
+                takes, unit = "percent (an integer from 1 to 100), optionally /seconds,", "percent"
+                limit = config.integer(1, 100)(number)
+            duration = lasting(length) if slash else alerts.NUMBER_SECONDS
+    except (ValueError, argparse.ArgumentTypeError):
+        raise argparse.ArgumentTypeError(f"{name} takes {takes} or off") from None
+    return name, alerts.Rule(name, limit, unit, duration)
+
+
 def _orca_path(value):
     if "/" not in value or not value.isprintable():
         raise argparse.ArgumentTypeError("provide a path to the Orca IDE CLI")
@@ -173,6 +209,14 @@ def parser():
     dashboard.add_argument("--idle-interval", type=_idle_interval, metavar="SECONDS|off",
                            help="target seconds between samples while nobody looks at the dashboard, "
                                 "default 40, at least --interval; off: always sample every --interval")
+    dashboard.add_argument("--alert", type=_alert, action="append", default=[], metavar="NAME=VALUE",
+                           help="set one alert rule; repeatable, the last one for a name wins. "
+                                "waiting=SECONDS, finished=SECONDS, job=on, memory=PERCENT[/SECONDS], "
+                                "swap=PERCENT[/SECONDS], session-memory=MIB[/SECONDS], "
+                                "gpu-memory=PERCENT[/SECONDS], or NAME=off. Default: waiting=15 finished=60 "
+                                "job=on memory=90/60, the others off; /SECONDS is 60 when left out. SECONDS: 0.1 to "
+                                "31536000; PERCENT: an integer from 1 to 100; MIB: an integer from 16 to 1073741824")
+    dashboard.add_argument("--alerts", choices=("off",), help="off: no alerts, whatever --alert says")
     dashboard.add_argument("--session-interval", type=seconds, default=6.0,
                            help="target seconds between Orca observations, default 6, at least --interval")
     dashboard.add_argument("--session-metadata-interval", type=seconds, default=30.0,
@@ -563,7 +607,7 @@ def main(argv=None):
                 cli.error("task description exceeds 4096 characters")
             return runner.Job(args, state_dir).run()
         if args.action == "dashboard":
-            from . import dashboard
+            from . import alerts, dashboard
             idle = args.idle_interval
             if idle is None:
                 idle = max(dashboard.IDLE_SECONDS, args.interval)  # The default follows a longer --interval.
@@ -576,7 +620,8 @@ def main(argv=None):
                             discovery=args.discovery, process_scope=args.process_scope, agent_rules=args.agent_rules,
                             metadata_interval=args.session_metadata_interval, session_sources=args.session_sources,
                             session_labels=args.session_labels, claude_config_dir=args.claude_config_dir,
-                            codex_home=args.codex_home, idle_interval=idle)
+                            codex_home=args.codex_home, idle_interval=idle,
+                            alert_rules=None if args.alerts == "off" else alerts.chosen(args.alert))
         elif args.action == "sessions":
             sessions(args, state_dir)
         elif args.action == "stop":

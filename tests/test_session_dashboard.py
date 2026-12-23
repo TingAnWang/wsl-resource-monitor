@@ -16,8 +16,8 @@ import threading
 import unittest
 from unittest import mock
 
-from delta_resource import cli, dashboard, process_monitor, session_cache, session_monitor
-from delta_resource import session_sources as ss
+from wsl_resource import cli, dashboard, process_monitor, session_cache, session_monitor
+from wsl_resource import session_sources as ss
 
 if __package__:
     from .test_dashboard import PRIVATE, controlled
@@ -417,7 +417,8 @@ class Settings(Base):
         self.assertEqual(output.getvalue().splitlines(), [
             "Open http://127.0.0.1:1/#token=fixture",
             "Copy the whole link, including the part after #. Without that part the page shows no data.",
-            "Session sources: claude, process-tree; labels: directory"])
+            "Session sources: claude, process-tree; labels: directory",
+            "Alerts: waiting 15 s, finished 60 s, job, memory 90% for 60 s"])
 
 
 class Statuses(Base):

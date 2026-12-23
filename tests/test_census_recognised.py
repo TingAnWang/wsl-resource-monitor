@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from delta_resource import process_monitor as monitor
+from wsl_resource import process_monitor as monitor
 
 BOOT = "00000000-1111-2222-3333-444444444444"
 

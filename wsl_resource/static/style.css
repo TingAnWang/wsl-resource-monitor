@@ -119,6 +119,32 @@ h3 { font-size: 13px; color: var(--muted); font-weight: 600; }
   overflow-wrap: anywhere;
 }
 #paused { background: #e9f2ff; color: #22588c; border-color: #c2dbfa; }
+/* Alerts. An active one has a filled dot and "Since", an ended one a ring and both its times. */
+#alertPanel { margin-bottom: var(--gap); padding-block: 15px; }
+.alertHead { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.alertHead h2 { margin-right: auto; }
+#notifyState { font-size: 12px; color: var(--muted); }
+#noAlerts { margin-top: 6px; font-size: 13px; color: var(--muted); }
+.alertLists { max-height: 210px; overflow: auto; }
+.alertLists ol { list-style: none; padding: 0; }
+.alertLists li {
+  display: grid;
+  grid-template-columns: auto minmax(165px, auto) 1fr;
+  align-items: baseline;
+  gap: 2px 12px;
+  padding: 7px 0;
+  font-size: 13px;
+  border-top: 1px solid var(--line);
+}
+.alertLists li::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--muted); }
+.alertLists .active::before { border-color: var(--indigo); background: var(--indigo); }
+.alertLists time { font-size: 12px; color: var(--muted); }
+.alertLists :is(span, button) { min-width: 0; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.alertLists button { justify-self: start; justify-content: flex-start; text-align: left; font-weight: 550; }
+.alertLists button:enabled { text-decoration: underline; text-decoration-color: #a4b7c9; text-underline-offset: 3px; }
+.alertLists button:enabled:hover { color: var(--teal); }
+.alertLists button:disabled { opacity: 1; }
+.alertLists .active :is(span, button) { font-weight: 650; }
 .panel {
   min-width: 0;
   background: white;
@@ -310,6 +336,11 @@ td button svg { color: var(--muted); }
 td button span { min-width: 0; }
 td strong { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-size: 14px; font-weight: 620; }
 td small { display: block; color: var(--muted); font-weight: 450; font-size: 11px; line-height: 1.4; }
+/* The state an agent reports. The mark's shape and the word carry the meaning, the colour only repeats it. Never the
+   colours of a warning or an error: those mean a failure of the monitor or of a job. */
+.state { color: var(--muted); }
+.state.busy { color: var(--teal); }
+.state.waiting { color: var(--indigo); font-weight: 700; }
 /* A session label is text of any direction; a long one is cut, and shown whole on keyboard focus. */
 td strong { unicode-bidi: isolate; }
 td button:focus-visible strong { white-space: normal; overflow-wrap: anywhere; }
@@ -588,6 +619,8 @@ footer { padding: 19px 0 30px; }
   .playback { gap: 0; }
 }
 @media (max-width: 570px) {
+  .alertLists li { grid-template-columns: auto minmax(0, 1fr); }
+  .alertLists :is(span, button) { grid-column: 2; }
   #gpuData { grid-template-columns: minmax(0, 1fr); }
   #gpuData .chart p:empty { display: none; }
   #gpuData .plotWrap { margin-top: 7px; }

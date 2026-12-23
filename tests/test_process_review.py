@@ -4,7 +4,7 @@ from functools import partial
 import os
 from unittest.mock import patch
 
-from delta_resource import cli, dashboard, process_monitor
+from wsl_resource import cli, dashboard, process_monitor
 
 if __package__:
     from . import test_process_monitor as proc_fixture

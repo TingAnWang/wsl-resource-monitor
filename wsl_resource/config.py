@@ -75,7 +75,8 @@ def environment(job_id, limits):
     env.update(dict.fromkeys(THREAD_VARS, str(limits["threads"])))
     if limits["gpu_visibility"] == "hide":
         env.update(GPU_HIDE)
-    env["DELTA_RESOURCE_JOB_ID"] = job_id
+    # The second name is the one up to 0.9.2, for commands that read it.
+    env["WSL_RESOURCE_JOB_ID"] = env["DELTA_RESOURCE_JOB_ID"] = job_id
     return env
 
 

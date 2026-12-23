@@ -7,15 +7,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import io
 import json
+import math
 import os
 import re
 import resource
 import secrets
+import select
 import signal
+import stat
+import sys
 import threading
 import time
 
-from . import backend, cli, limit_tests, monitor, records, session_identity, session_monitor, session_records
+from . import agent_state, alerts, backend, cli, limit_tests, monitor, records
+from . import session_identity, session_monitor, session_records
 from .sampling import GpuProbe, Source
 from . import session_cache
 from . import session_sources as local_sources
@@ -95,6 +100,7 @@ _WITHHELD = frozenset(("exe_unavailable", "namespace_unavailable", "read_bytes_u
 _FIRST_SIGHT = frozenset(("baseline", "instance_changed", "cpu_ticks_baseline_missing",
                           "read_bytes_baseline_missing", "write_bytes_baseline_missing"))
 IDLE_SECONDS = 40.0  # default seconds between samples while nobody looks
+WATCH_SECONDS = 10.0  # while idle, a changed agent record brings at most one sample in this time
 _WAKE_SECONDS = 2.0  # the longest a viewer's request waits for the sample it caused
 
 
@@ -403,9 +409,10 @@ def _controlled(snapshot, warnings, *, gpu_devices=None):
     return host, aggregate, jobs, previous
 
 
-def _sessions(observation, warnings):
+def _sessions(observation, warnings, states):
     # Validate and bound the private baseline with the recorder's pure protocol
     # filter. Do not append the snapshot or publish its identifiers and members.
+    # states: Orca's own state of its verified rows (probe_sessions), by session key.
     clean = session_records._snapshot(observation)
     flags, rows = clean["coverage"], clean["sessions"]
     available = flags.get("metadata_complete") is True and bool(clean["boot_id"])
@@ -462,12 +469,15 @@ def _sessions(observation, warnings):
             # for a verified row, the root process.
             "source": "orca", "evidence": row["mapping_source"],
             "root_pid": row["root"]["pid"] if status == "verified" and row["root"] else None,
+            # 0.10.0, additive: the state that Orca reports, or None. It has no time, so no age.
+            "agent_state": agent_state.project(states.get(key), 0) if status == "verified" else None,
         })
     return sessions, clean if available else None
 
 
-def _local_row(row):
-    """Project one session_sources.LocalRow. Every field an Orca row has, plus the local fields."""
+def _local_row(row, now_ms):
+    """Project one session_sources.LocalRow. Every field an Orca row has, plus the local fields.
+    now_ms: the wall clock (session_sources.wall_ms) for the age of the reported state."""
     metrics = dict.fromkeys(_METRICS)
     if row.measured:
         metrics.update(cpu_percent_one_core=row.cpu_percent_one_core,
@@ -487,6 +497,7 @@ def _local_row(row):
         "missing": {"cpu_percent_one_core": row.missing.cpu_percent_one_core,
                     "memory_bytes": row.missing.rss_bytes, "tasks": row.missing.threads_count}
         if row.measured else None,
+        "agent_state": agent_state.project(row.agent_state, now_ms),
     }
     if row.sessions_count is not None:
         projected["sessions_count"] = row.sessions_count
@@ -528,6 +539,13 @@ def _overlapping(rows, keys):
             row = {**row, "reasons": reasons, "coverage": (row["coverage"] + [_REASONS["nested_overlap"]])[:6]}
         marked.append(row)
     return marked
+
+
+def _reported(rows, states, now_ms):
+    """Orca rows, each with the state chosen between Orca's word and the record of its claude process
+    (LocalSessions.orca_states). The rows without such a record, and every other field, stay."""
+    return [{**row, "agent_state": agent_state.project(states[row["id"]], now_ms)}
+            if row["id"] in states else row for row in rows]
 
 
 def _same_interval(before, after):
@@ -768,6 +786,77 @@ def _accounting(elapsed, live_children=0.0):
     return usage
 
 
+class _Terminal:
+    """One line in the dashboard's terminal for each alert that began: local time and sentence.
+
+    A terminal that is gone, paused, full or never read costs the line, never the sampler's thread. poll()
+    alone cannot promise that: a terminal says it can be written to when it has less room than the line
+    needs. So the line goes through a descriptor that is opened for it and does not block. The one the
+    dashboard inherited stays as it is, because the shell has the same one."""
+
+    def __init__(self):
+        self._cut = None, b""  # (stream, the end of its last line that did not fit any more)
+
+    def __call__(self, began):
+        try:
+            stream = sys.stdout
+            lines = [f"{datetime.fromisoformat(alert['started_utc']).astimezone():%Y-%m-%d %H:%M:%S}"
+                     f"  {alert['message']}\n" for alert in began]
+            descriptor = self._open(stream)
+            if descriptor is None:
+                return self._print(stream, lines)
+            try:
+                for line in lines:
+                    self._write(stream, descriptor, line.encode())
+            finally:
+                os.close(descriptor)
+        except (OSError, ValueError, AttributeError):  # Failed, closed, or no stdout at all.
+            pass
+
+    @staticmethod
+    def _open(stream):
+        """A descriptor of our own for a terminal, another device or a pipe, or None. A file is not opened
+        anew: it would be written from its start again, and it never waits for a reader."""
+        try:
+            number = stream.fileno()
+            mode = os.fstat(number).st_mode
+            if stat.S_ISCHR(mode) or stat.S_ISFIFO(mode):
+                return os.open(f"/proc/self/fd/{number}", os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        except (OSError, ValueError):  # Not a file, such as a StringIO; a pipe without a reader; a socket.
+            pass
+        return None
+
+    def _write(self, stream, descriptor, line):
+        """A line that finds no room is dropped. A terminal may take all but the end of the one that fills it:
+        that end goes before the next line, so that no line stays cut and none begins behind another."""
+        cut = self._cut[1] if self._cut[0] is stream else b""
+        try:
+            if cut:
+                cut = cut[os.write(descriptor, cut):]
+            if not cut:
+                written = os.write(descriptor, line)
+                cut = line[written:] if written else b""
+        except BlockingIOError:  # No room at all: what was cut before, if anything, is still to come.
+            pass
+        self._cut = stream, cut
+
+    @staticmethod
+    def _print(stream, lines):
+        """Without a descriptor of our own: only what poll() lets through."""
+        ready = select.poll()
+        try:
+            ready.register(stream.fileno(), select.POLLOUT)
+        except (OSError, ValueError):
+            ready = None
+        for line in lines:
+            if ready is None or [event for _, event in ready.poll(0)] == [select.POLLOUT]:
+                stream.write(line)
+                stream.flush()
+
+
+_tell = _Terminal()
+
+
 class Sampler:
     """A single writer publishes immutable frames.
 
@@ -775,6 +864,8 @@ class Sampler:
              and with the last viewer more than idle_after seconds ago, the sampler goes idle.
     idle     One tick per idle interval. A viewer or a hold ends the wait. A frame that started
              less than one interval ago is served and ticks go on from it. Otherwise: waking.
+             A changed agent record or the time of a pending alert brings the next tick
+             earlier; the sampler stays idle.
     waking   The next tick starts at once. Viewers wait for its publication, at most
              _WAKE_SECONDS, without the lock. A publication makes the sampler active.
 
@@ -783,7 +874,8 @@ class Sampler:
 
     def __init__(self, state_dir, interval, orca_cli=None, *, session_interval=6.0, discovery="orca",
                  process_scope="user", agent_rules=None, metadata_interval=30.0, session_sources=None,
-                 session_labels=(), claude_config_dir=None, codex_home=None, idle_interval=IDLE_SECONDS):
+                 session_labels=(), claude_config_dir=None, codex_home=None, idle_interval=IDLE_SECONDS,
+                 alert_rules=alerts.DEFAULTS, tell=None):
         if discovery not in ("auto", "process", "orca") or process_scope not in ("user", "all-readable"):
             raise ValueError("unsupported process discovery mode or scope")
         if not cli.valid_interval(interval) or not cli.valid_interval(session_interval):
@@ -860,6 +952,17 @@ class Sampler:
         self._observed = None
         self._events = deque(maxlen=MAX_EVENTS)
         self._event_id = 0
+        # Judges every sample on the sampler thread. alert_rules None: alerts are off. tell gets the
+        # alerts that began in a sample, after its frame is published.
+        run = secrets.token_hex(8)
+        self._alerts = None if alert_rules is None else alerts.Engine(alert_rules, run)
+        self._tell = tell
+        # For an alert about an agent the idle wait can end early (_rest). _pending: when the next alert
+        # can begin, or None. _watch: whether an agent's record changed since the last sample.
+        self._early = alert_rules is not None and any(
+            rule.rule in (alerts.WAITING, alerts.FINISHED) for rule in alert_rules)
+        self._watch = self._local.changed if self._early and "claude" in self.session_sources else None
+        self._pending, self._watched = None, -math.inf
         self._frame = {
             "schema": SCHEMA, "sequence": 0, "timestamp_utc": None, "interval_seconds": interval,
             "sampling": {"status": "waiting", "warnings": []}, "host": _host({}, set()),
@@ -868,7 +971,7 @@ class Sampler:
             "jobs": [], "sessions": [], "aggregate": None, "events": [],
             "processes": [], "process_discovery": _process_discovery(
                 discovery, process_scope, "disabled" if discovery == "orca" else "unavailable"),
-            "monitor": None,
+            "monitor": None, "alerts": alerts.block(run, alert_rules),
         }
 
     def _discovery_report(self, local, source, sessions=(), failures=(), *, initial=False):
@@ -962,17 +1065,43 @@ class Sampler:
                 return [], None, "unavailable", [session_cache.EXPIRED]
             return [], None, "error", ["Orca session probe failed."]
         try:
-            raw = session_monitor.probe_sessions(self._observed, metadata=bundle, roots=self._metadata.roots)
-            sessions, observed = _sessions(raw, warnings)
+            states = {}
+            raw = session_monitor.probe_sessions(self._observed, metadata=bundle, roots=self._metadata.roots,
+                                                 states=states)
+            sessions, observed = _sessions(raw, warnings, states)
             self._metadata.observed(raw, sessions, now)
             # The roots this observation reports, for the local tiers (session_sources).
-            self._orca_claims = local_sources.orca_claims(raw, self._metadata.roots)
+            self._orca_claims = local_sources.orca_claims(raw, self._metadata.roots, states, bundle.boot_ticks)
         except Exception:
             return [], None, "error", ["Orca session probe failed."]
         warnings.update(self._metadata.warnings(now))
         if observed is None:
             return sessions, None, "unavailable", sorted(warnings)
         return sessions, observed, "partial" if warnings else "ok", sorted(warnings)
+
+    def _event(self, stamp, scope, kind, message, severity):
+        self._event_id += 1
+        self._events.append({
+            "id": str(self._event_id), "timestamp_utc": stamp, "scope_id": scope,
+            "kind": kind, "message": message, "severity": severity,
+        })
+
+    def _judge(self, frame, changes, now, stamp, warnings, listing=None):
+        """What this sample means for the alerts: (the block for its frame, the alerts that began).
+        Each begin and each end becomes an event; an alert that ends as it begins makes one."""
+        if self._alerts is None:
+            return self._frame["alerts"], []
+        try:
+            block, began, ended, self._pending = self._alerts.update(frame, changes, now, stamp, listing)
+        except Exception:  # The other readings go on. Never expose exception text.
+            self._pending = None
+            warnings.add("Alert evaluation failed.")
+            return self._frame["alerts"], []
+        for alert in ended:
+            self._event(stamp, alert["scope_id"] or "host", "alert", f"Ended: {alert['message']}", "info")
+        for alert in began:
+            self._event(stamp, alert["scope_id"] or "host", "alert", alert["message"], alerts.severity(alert))
+        return block, began
 
     def sample(self):
         started = time.monotonic()
@@ -1040,7 +1169,9 @@ class Sampler:
             usable = source.status in ("ok", "partial")
             sessions = sessions if usable else []
             if local is not None:
-                sessions = _overlapping(sessions, local.overlaps) + [_local_row(row) for row in local.rows]
+                now_ms = local_sources.wall_ms()
+                sessions = (_reported(_overlapping(sessions, local.overlaps), local.orca_states, now_ms)
+                            + [_local_row(row, now_ms) for row in local.rows])
             failed = local is None or not local.available
             orca_warnings = set(source.warnings) - {_OPTIONAL_ORCA_MISSING}
             status = (("partial" if usable else "error") if failed
@@ -1068,6 +1199,9 @@ class Sampler:
             if gpu.devices is not None:
                 old_host = {**old_host, "gpu": host["gpu"]}
             self._orca_rows = orca_rows
+            # Without a reading of the host or the jobs. An alert ends when that lasts.
+            block, began = self._judge({"host": host, "sessions": sessions, "session_discovery": discovery},
+                                       (), started + elapsed, stamp, warnings)
             with self._lock:
                 self._session_source, self._gpu_source = source, gpu.source
                 self._merged = merged or self._merged
@@ -1076,9 +1210,11 @@ class Sampler:
                 self._gpu_mode = gpu.mode
                 self._frame = {**self._frame, "host": old_host, "sessions": sessions,
                                "session_sampling": (merged or source).report(started),
-                               "session_discovery": discovery,
+                               "session_discovery": discovery, "alerts": block, "events": list(self._events),
                                "sampling": {"status": "error", "warnings": sorted(warnings)}}
                 self._finished(started)  # No fresh frame: the sample that is due stays due.
+            if began and self._tell:
+                self._tell(began)
             return
         frame = {
             "schema": SCHEMA, "sequence": self._frame["sequence"] + 1,
@@ -1087,12 +1223,11 @@ class Sampler:
             "host": host, "aggregate": aggregate, "jobs": jobs, "sessions": sessions,
             "processes": processes, "process_discovery": process_discovery,
         }
-        for scope, kind, message, severity in _changes(self._frame, frame, self._jobs, previous):
-            self._event_id += 1
-            self._events.append({
-                "id": str(self._event_id), "timestamp_utc": stamp, "scope_id": scope,
-                "kind": kind, "message": message, "severity": severity,
-            })
+        changes = list(_changes(self._frame, frame, self._jobs, previous))
+        for change in changes:
+            self._event(stamp, *change)
+        frame["alerts"], began = self._judge(frame, changes, started + elapsed, stamp, warnings,
+                                             None if previous is None else snapshot["jobs"])
         frame["events"] = list(self._events)
         status = "partial" if warnings else "ok"
         if self._event_id > MAX_EVENTS:
@@ -1112,6 +1247,8 @@ class Sampler:
             self._span = None if self._sampled is None else started - self._sampled
             self._frame, self._sampled, self._due = frame, started, (started, self.interval)
             self._finished(started)
+        if began and self._tell:
+            self._tell(began)
 
     def _finished(self, started):
         # Lock held. Every tick ends here, so a waiting viewer never waits for a second one.
@@ -1164,6 +1301,9 @@ class Sampler:
                                  and now - self._viewed > self.idle_after)
             if idle:
                 self._next = self._ticked + self.idle_interval
+                if self._early and self._pending is not None and self._pending > self._ticked:
+                    # The sample that a pending alert needs, never closer than while somebody looks.
+                    self._next = min(self._next, max(self._pending, self._ticked + self.interval))
                 if self._ticked == self._sampled:
                     self._due = self._sampled, self.idle_interval
         if self._metadata is not None:
@@ -1171,13 +1311,32 @@ class Sampler:
         return idle
 
     def _rest(self, stopped):
-        """The idle wait. Whoever sets `stopped` also calls stop(), which ends this wait at once."""
-        with self._lock:
-            while not (self._ended or stopped.is_set()):
-                remaining = self._next - time.monotonic()
-                if remaining <= 0:
-                    return
-                self._changed.wait(remaining)
+        """The idle wait. Whoever sets `stopped` also calls stop(), which ends this wait at once.
+
+        With the watch it looks once per interval whether an agent's record changed, and ends when one
+        did. Between two such ends there are at least WATCH_SECONDS. The look takes the time of a few
+        stat calls, without the lock; the sampler stays idle, and a viewer who comes meanwhile wakes it
+        as at any other moment of this wait. A look that fails has found nothing."""
+        look = math.inf if self._watch is None else max(self._ticked + self.interval, self._watched + WATCH_SECONDS)
+        while True:
+            with self._lock:
+                while True:
+                    if self._ended or stopped.is_set():
+                        return
+                    now = time.monotonic()
+                    if self._next <= now:
+                        return
+                    if look <= now:
+                        break
+                    self._changed.wait(min(self._next, look) - now)
+            look = now + self.interval
+            try:
+                changed = self._watch()
+            except Exception:  # It costs this look. The samples go on, and the next look comes as ever.
+                changed = False
+            if changed:  # At once is right too if somebody came: the last sample is an interval old.
+                self._watched = now
+                return
 
     def stop(self):
         """No tick follows. Ends an idle wait and every waiting request at once."""
@@ -1236,7 +1395,7 @@ def _unique_object(pairs):
 
 
 def _assets():
-    root = resources.files("delta_resource").joinpath("static")
+    root = resources.files("wsl_resource").joinpath("static")
     return {path: (mime, root.joinpath(name).read_bytes()) for path, (name, mime) in _STATIC.items()}
 
 
@@ -1454,12 +1613,14 @@ class DashboardServer(ThreadingHTTPServer):
 
 def serve(state_dir, *, port=8765, interval=2.0, session_interval=6.0, orca_cli=None, discovery="auto",
           process_scope="user", agent_rules=None, metadata_interval=30.0, session_sources=None,
-          session_labels=(), claude_config_dir=None, codex_home=None, idle_interval=IDLE_SECONDS):
+          session_labels=(), claude_config_dir=None, codex_home=None, idle_interval=IDLE_SECONDS,
+          alert_rules=alerts.DEFAULTS):
     # The main sampler handles Ctrl-C and closes its GPU worker on unwind.
     sampler = Sampler(state_dir, interval, orca_cli, session_interval=session_interval, discovery=discovery,
                       process_scope=process_scope, agent_rules=agent_rules, metadata_interval=metadata_interval,
                       session_sources=session_sources, session_labels=session_labels,
-                      claude_config_dir=claude_config_dir, codex_home=codex_home, idle_interval=idle_interval)
+                      claude_config_dir=claude_config_dir, codex_home=codex_home, idle_interval=idle_interval,
+                      alert_rules=alert_rules, tell=_tell)
     stopped = threading.Event()
     with DashboardServer(sampler, port) as server:
         def serve_http():
@@ -1483,6 +1644,7 @@ def serve(state_dir, *, port=8765, interval=2.0, session_interval=6.0, orca_cli=
                   flush=True)
             print(f"Session sources: {', '.join(sampler.session_sources)}; "
                   f"labels: {', '.join(sampler.session_labels) or 'none'}", flush=True)
+            print(f"Alerts: {alerts.describe(alert_rules)}", flush=True)
             sampler.run(stopped)
         finally:
             try:

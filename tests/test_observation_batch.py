@@ -11,7 +11,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from delta_resource import backend, cli, monitor, records
+from wsl_resource import backend, cli, monitor, records
 
 
 BOOT = "11111111-2222-3333-4444-555555555555"

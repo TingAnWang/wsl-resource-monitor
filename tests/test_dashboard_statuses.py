@@ -7,7 +7,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from delta_resource import cli, dashboard, process_monitor, session_cache, session_monitor
+from wsl_resource import cli, dashboard, process_monitor, session_cache, session_monitor
 
 if __package__:
     from .test_dashboard import PRIVATE, controlled

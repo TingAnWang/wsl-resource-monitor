@@ -10,8 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from delta_resource import records, session_records as sr
-from delta_resource.session_records import append_observation, render_summary, summarize
+from wsl_resource import records, session_records as sr
+from wsl_resource.session_records import append_observation, render_summary, summarize
 
 
 def _at(second):

@@ -1,4 +1,4 @@
-"""The launch gate (delta_resource/_gate.py) as systemd runs it, against a fake launcher.
+"""The launch gate (wsl_resource/_gate.py) as systemd runs it, against a fake launcher.
 
 The gate runs as a real `python -I -S -B` process on a real abstract socket, except where
 a property cannot be produced without privileges (a peer with another uid): those run the
@@ -23,7 +23,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-GATE = Path(__file__).resolve().parents[1] / "delta_resource" / "_gate.py"
+try:
+    from .test_scenarios import switch
+except ImportError:
+    from test_scenarios import switch
+
+GATE = Path(__file__).resolve().parents[1] / "wsl_resource" / "_gate.py"
 UID = os.getuid()
 INVOCATION = "0123456789abcdef0123456789abcdef"
 
@@ -358,7 +363,7 @@ class GateInProcessTests(unittest.TestCase):
 
 
 OLD_GATE = Path(__file__).with_name("gate_85e29ee.py")
-INPUTS = int(os.environ.get("DELTA_RESOURCE_GATE_INPUTS", "600"))
+INPUTS = int(switch("GATE_INPUTS", "600"))
 SYSTEMD_KEYS = (b"INVOCATION_ID", b"SERVICE_RESULT", b"EXIT_CODE", b"EXIT_STATUS")
 ODD_VALUES = [b"", b"success", b"exit-code", b"0", b'"\\', b"\t\n\r\x08\x0c\x01\x1f\x7f", b"caf\xc3\xa9",
               b"\xe2\x98\x83", b"\xf0\x9f\x98\x80", b"\xff\xfe", b"\xc0\x80", b"\xed\xa0\x80", b"\x80",

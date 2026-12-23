@@ -4,18 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wsl-resource"
-version = "0.9.2"
+version = "0.10.0"
 description = "WSL Resource Monitor for Linux processes, agent sessions and bounded jobs"
 readme = "DISTRIBUTION_README.md"
 requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
-wsl-resource = "delta_resource.cli:main"
+wsl-resource = "wsl_resource.cli:main"
 
 [tool.setuptools]
-packages = ["delta_resource"]
+packages = ["wsl_resource"]
 include-package-data = false
 
 [tool.setuptools.package-data]
-delta_resource = ["static/index.html", "static/app.js", "static/style.css"]
+wsl_resource = ["static/index.html", "static/app.js", "static/style.css"]

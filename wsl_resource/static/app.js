@@ -270,6 +270,46 @@
     return hours < 48 ? hours + " h " + (minutes % 60) + " min" : Math.floor(hours / 24) + " d " + (hours % 24) + " h";
   }
 
+  // The state an agent reports about itself (agent_state, from 0.10.0). It is a
+  // label with a source and an age, passed on by a monitor that cannot check
+  // it. A row without the key (an older server) has undefined here, a row
+  // without a reported state has null. Of what the server sends only the age is
+  // ever shown, as a duration; every word comes from these tables.
+  const stateWords = { __proto__: null,
+    busy: ["●", "Busy"], idle: ["○", "Idle"], background: ["◐", "Background commands"],
+    waiting: ["◆", "Waiting for you"], other: ["", "State not known to this page"]
+  };
+  const stateSources = { __proto__: null,
+    claude_session_file: "Reported by Claude Code in its session record.", orca_agent_list: "Reported by Orca."
+  };
+  const stateNotes = { __proto__: null,
+    busy: "Busy includes background agents of the session.",
+    background: "The agent's turn has ended; commands it started are still running."
+  };
+  function reportedState(value, prior) {
+    if (value === undefined) return undefined;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const state = validText(value.state) && value.state in stateWords ? value.state : "other";
+    const source = validText(value.source) && value.source in stateSources ? value.source : null;
+    const age = known(value.age_seconds) ? value.age_seconds : null;
+    return prior && prior.state === state && prior.source === source && prior.age === age ? prior : { state, source, age };
+  }
+  // How long a state lasts says nothing when the state itself is not known.
+  const stateText = ({ state, age }) => stateWords[state][1] + (age === null || state === "other" ? "" : " " + duration(age));
+
+  // The inspector's line on the state.
+  function stateSentence(report) {
+    if (!report) return "State: the monitor has no reported state for this session.";
+    const { state, source, age } = report;
+    const lasting = age === null ? "" : duration(age);
+    const what = state === "other" ? "not known to this page" + (lasting && ", unchanged for " + lasting) :
+      stateWords[state][1] + (lasting && " for " + lasting);
+    // That busy includes background agents is known of Claude Code's record only.
+    const note = state === "busy" && source !== "claude_session_file" ? "" : stateNotes[state];
+    return ["State: " + what + ".", stateSources[source], "The monitor cannot check this.", note]
+      .filter(Boolean).join(" ");
+  }
+
   // Normalize scopes separately. A session label is never evidence of job ownership.
   function workload(row, job, prior) {
     const inconsistent = job && (row.record_consistent === false || row.status === "inconsistent");
@@ -296,6 +336,7 @@
       session: job ? row.session_id : null, detail, codes: !job && Array.isArray(row.reasons) ?
         codeList(row.reasons, prior?.codes) : null, age: local && known(row.age_seconds) ? row.age_seconds : null,
       instance: !job && validText(row.instance_key) && row.instance_key.trim() ? row.instance_key : null, source,
+      reported: job ? undefined : reportedState(row.agent_state, prior?.reported),
       state: inconsistent ? "inconsistent" : waiting ? "waiting for confirmation" : local ? localState(row, detail) :
         words(job ? row.outcome || row.status : row.mapping_status),
       metrics: (active || archived) && row.metrics || {},
@@ -598,7 +639,8 @@
       gapAfter: data.sampling.status === "error", session, gpu,
       host: hostSample(data.host || {}), aggregate: data.aggregate,
       devices: gpu ? gpu.devices : gpuDevices(data),
-      events: shareEvents(list(data.events).filter(e => e?.message)),
+      // The server also sends each begin and end of an alert as an event, for older pages. This one has the list Alerts.
+      events: shareEvents(list(data.events).filter(e => e?.message && !(e.kind === "alert" && alertsOn(data.alerts)))),
       warnings: list(data.sampling.warnings).filter(validText),
       rows: new Map(rows.map(row => [row.key, row])), discovery: processSample(data),
       monitor: monitorSample(data.monitor)
@@ -614,7 +656,8 @@
     idleInterval: null,
     // From hiding the tab to the first viewer reply after its return: a frame's age is no fault.
     quiet: false,
-    warnings: [], session: null, gpu: null, cost: ""
+    warnings: [], session: null, gpu: null, cost: "",
+    alerts: null // The server's alerts as last received; null when it sends none or has them switched off.
   };
   let simulating = false;
 
@@ -708,6 +751,7 @@
 
   function health() {
     if (document.hidden) return;
+    renderAlerts();
     if (!simulating) {
       sourceHealth("session");
       sourceHealth("gpu");
@@ -760,6 +804,8 @@
       live.session = null;
       live.gpu = null;
     }
+    setAlerts(alertSample(data.alerts, live.alerts));
+    if (live.alerts) notifyNew(live.alerts, data, now);
     const previousSession = live.session;
     const previousGpu = live.gpu;
     const stamp = changed || !live.frames.length ? Date.parse(data.timestamp_utc) : live.frames.at(-1).stamp;
@@ -842,6 +888,7 @@
     live.state = "access";
     codeRefused = true;
     sessionStorage.removeItem(tokenKey);
+    setAlerts(null); // This tab hears no more of them: no count that can never change.
     renderLimitControls();
     health();
   }
@@ -881,6 +928,13 @@
   // about the sampler's phase, so it teaches no pacing. A tab shown again is a
   // viewer at once and learns afresh. Without an idle interval (an older
   // server, or idle sampling off) a hidden page polls like a visible one.
+  //
+  // A hidden tab that raises notifications (the server's alerts are on, the
+  // browser allows them, they are not paused here) peeks every 5 s instead of
+  // once per idle interval, if that is longer. It never asks less often than it
+  // would without them. These peeks take no token: with a long sampling interval
+  // the bucket refills more slowly than they come, and the tab's return would
+  // have to wait until the debt was repaid.
   const pacing = {
     floor: 250, burst: 4, rate: 1.25, margin: 50, lag: 250,
     tokens: 4, filled: null, started: -Infinity, timer: null, inFlight: false,
@@ -966,10 +1020,12 @@
   }
 
   const peeking = () => Boolean(document.hidden) && live.idleInterval !== null;
+  const notifyPeek = 5000;
+  const watching = () => live.idleInterval * 1000 > notifyPeek && live.alerts !== null && notifying();
   // Counted from the previous request's start, so hiding a tab again and again
   // cannot put the next peek off.
   const peekDelay = now => Math.max(pacing.floor,
-    pacing.started + Math.max(pollInterval(), live.idleInterval * 1000) - now);
+    pacing.started + (watching() ? notifyPeek : Math.max(pollInterval(), live.idleInterval * 1000)) - now);
 
   // At once, but 250 ms after the previous start. It may borrow one token,
   // repaid by the following polls.
@@ -1009,7 +1065,7 @@
     const peek = peeking();
     const started = performance.now();
     refill(started);
-    pacing.tokens--;
+    if (!peek || !watching()) pacing.tokens--;
     pacing.started = started;
     pacing.inFlight = true;
     const expected = pacing.late > 0 || (pacing.due !== null && started >= pacing.due);
@@ -1345,9 +1401,22 @@
   function sessionCaption(row) {
     const detail = row.detail;
     const caption = node("small");
+    if (row.reported) {
+      // The mark repeats the word for the eye only. renderRows fills in the word and the age.
+      const { state } = row.reported;
+      const [mark] = stateWords[state];
+      const label = node("span", "state " + state);
+      if (mark) {
+        const symbol = node("span", "", mark);
+        symbol.setAttribute("aria-hidden", "true");
+        label.append(symbol, " ");
+      }
+      label.append(node("span"));
+      caption.append(label, " · ");
+    }
     if (!detail) {
       // A server before 0.9.0 lists Orca rows only: as the 0.8.0 page showed them.
-      caption.textContent = "Orca · Observe only · " + row.state;
+      caption.append("Orca · Observe only · " + row.state);
       return caption;
     }
     // A label replaces the generated name, which held the agent and an ID
@@ -1367,8 +1436,8 @@
   }
 
   // Everything sessionCaption reads, as one string.
-  const captionKey = row => !row.detail ? "" : [row.generated, row.detail.origin, row.detail.agent,
-    row.detail.terminal, row.detail.rootPid, row.detail.labelName, row.detail.labelDirectory].join("\n");
+  const captionKey = row => (row.reported?.state || "") + "\n" + (!row.detail ? "" : [row.generated, row.detail.origin,
+    row.detail.agent, row.detail.terminal, row.detail.rootPid, row.detail.labelName, row.detail.labelDirectory].join("\n"));
 
   // Sums of a local row over members of which some lack a value are lower
   // bounds (missing counts; partial_baseline for CPU without counts).
@@ -1459,7 +1528,11 @@
           button.title = row.id;
           if (row.name !== row.generated) name.title = row.name;
         }
+        tr.stateNode = session && row.reported ? caption.firstChild.lastElementChild : null;
       }
+      // A state's age can move with every observation. Its words change in
+      // place, so the name keeps its tooltip and a press on the button its target.
+      if (tr.stateNode) setText(tr.stateNode, stateText(row.reported));
       // A final reading isn't comparable with current interval rates. A sum
       // over members of which some have no value yet is a lower bound.
       const bounds = session ? lowerBounds(row) : noBounds;
@@ -1844,6 +1917,8 @@
       const source = live.paused ? live.paused.session : live.session;
       ({ quiet, warnings: notes } = sessionNotes(row, source?.discovery?.failures));
     }
+    // An older server says nothing about states, so neither does the page.
+    if (row.reported !== undefined) quiet = [stateSentence(row.reported), ...quiet];
     paragraphs($("explain"), quiet);
     $("coverage").textContent = notes.join(" · ");
     $("identity").hidden = simulating;
@@ -1972,6 +2047,260 @@
     $("window").textContent = time(frame?.timestamp) + " · " + frames.length + " / " + capacity;
     renderInspector(frames, index, row);
     events(frame?.events || []);
+  }
+
+  // Alerts (the frame's key alerts, from 0.10.0). The server decides what is an
+  // alert and writes its sentence. The page lists the active and the ended ones
+  // and counts the active ones in the tab's title, also while the tab is hidden.
+  // An older server sends no such key, and a server with alerts off says so: then
+  // there is no list and the title is the plain one. An entry without a usable ID
+  // or sentence is left out. An unchanged alert keeps its object, and with it its
+  // place on the page.
+  const appTitle = "WSL Resource Monitor";
+  const alertCap = 64;
+  function alertItem(value, active) {
+    if (!value || !Number.isSafeInteger(value.id) || value.id < 1 || !validText(value.message)) return null;
+    const message = value.message.slice(0, 200).replace(/\p{C}/gu, "").trim();
+    if (!message) return null;
+    return {
+      id: value.id, active, message, waiting: value.rule === "waiting", repeat: Boolean(value.repeat),
+      row: ["session", "job"].includes(value.scope) && validText(value.scope_id) ? value.scope + "/" + value.scope_id : null,
+      started: validText(value.started_utc) ? value.started_utc : null,
+      ended: !active && validText(value.ended_utc) ? value.ended_utc : null
+    };
+  }
+  const alertsOn = value => value?.status === "on";
+  function alertSample(value, previous) {
+    if (!alertsOn(value)) return null;
+    const before = new Map(previous ? [...previous.active, ...previous.recent].map(alert => [alert.id, alert]) : []);
+    const seen = new Set();
+    const read = (items, active) => list(items).slice(0, alertCap).flatMap(item => {
+      const alert = alertItem(item, active);
+      if (!alert || seen.has(alert.id)) return [];
+      seen.add(alert.id);
+      const old = before.get(alert.id);
+      return [old && Object.keys(alert).every(key => old[key] === alert[key]) ? old : alert];
+    });
+    return { run: validText(value.run) && value.run.length <= 128 ? value.run : null,
+      active: read(value.active, true), recent: read(value.recent, false) };
+  }
+  function setAlerts(alerts) {
+    live.alerts = alerts;
+    const count = alerts?.active.length;
+    const title = (count ? "(" + count + ") " : "") + appTitle;
+    if (document.title !== title) document.title = title;
+  }
+
+  // An event such as "finished" ends at once and has one time.
+  function alertTimes({ active, started, ended }) {
+    const from = time(started, true);
+    if (active) return "Since " + from;
+    const to = time(ended, true);
+    if (to === dash || to === from) return from;
+    const day = text => text.split(" · ")[0];
+    return from + " to " + time(ended, day(from) !== day(to));
+  }
+
+  // The row an alert is about, if the sample on the page lists it.
+  function alertRow(key) {
+    const frame = live.paused || live.frames.at(-1);
+    const source = live.paused ? live.paused.session : live.session;
+    const row = frame?.rows.get(key);
+    return row && (row.job || !source || source.usable) ? row : null;
+  }
+  function openRow(key) {
+    if (simulating) mode(false);
+    const row = alertRow(key);
+    if (!row) return;
+    live.filter = row.job ? "jobs" : "sessions";
+    live.selected = key;
+    updateWorkloads();
+    revealed = key;
+    revealRow();
+  }
+  // A notification can be clicked before the tab is visible. Its row is drawn, and scrolled to, once it is.
+  let revealed = null;
+  function revealRow() {
+    if (document.hidden || revealed === null) return;
+    rowNodes.get(revealed)?.scrollIntoView?.({ block: "center" });
+    revealed = null;
+  }
+
+  // The browser's permission to notify belongs to this address with its port.
+  // The page asks for it on a click on this one button and nowhere else. The
+  // browser's answer is read anew each time, since the user can change it in the
+  // browser's settings at any moment.
+  const secure = globalThis.isSecureContext === true;
+  const canNotify = secure && typeof globalThis.Notification === "function";
+  let refused = false; // The browser would not show a notification, although allowed to. It is not tried again before a reload.
+  function permission() {
+    if (!canNotify) return "unsupported";
+    if (refused) return "refused";
+    return ["granted", "denied"].includes(Notification.permission) ? Notification.permission : "default";
+  }
+  const permissionText = {
+    default: "Not asked", granted: "Notifications on",
+    denied: "Blocked by the browser. Its settings for this address can allow them again.",
+    refused: "The browser refused to show a notification. Reload the page to try again.",
+    unsupported: "Not supported here: " + (secure ? "this browser offers no notifications." :
+      "the page's address is not a secure one.")
+  };
+  function renderPermission() {
+    const state = permission();
+    const granted = state === "granted";
+    setText($("notifyState"), granted && tab.paused ? "Paused in this tab" : permissionText[state]);
+    const button = $("notifyEnable");
+    const pause = $("notifyPause");
+    setText(pause, (tab.paused ? "Resume" : "Pause") + " notifications");
+    pause.hidden = !granted;
+    if (granted && document.activeElement === button) pause.focus();
+    setText(button, state === "unsupported" ? "Notifications not supported" : "Enable notifications");
+    button.hidden = granted;
+    button.disabled = state !== "default";
+  }
+  $("notifyEnable").addEventListener("click", () => {
+    if (permission() === "default") Promise.resolve(Notification.requestPermission()).then(health, health);
+  });
+
+  // What belongs to this tab: the last alert it has received in a run of the
+  // server, and the pause. Kept in the tab's storage, so that a reload neither
+  // repeats a notification nor ends the pause.
+  const tabKey = "wsl-resource.dashboard.alerts";
+  const tab = { run: null, seen: 0, paused: false };
+  try {
+    const { run, seen, paused } = JSON.parse(sessionStorage.getItem(tabKey));
+    if (validText(run) && Number.isSafeInteger(seen) && seen >= 0) Object.assign(tab, { run, seen });
+    tab.paused = paused === true;
+  } catch {
+    // Nothing kept yet, or no storage: the tab starts afresh.
+  }
+  function keepTab() {
+    try {
+      sessionStorage.setItem(tabKey, JSON.stringify(tab));
+    } catch {
+      // Without storage it holds until the page is loaded again.
+    }
+  }
+  const notifying = () => permission() === "granted" && !tab.paused;
+  $("notifyPause").addEventListener("click", () => {
+    tab.paused = !tab.paused;
+    keepTab();
+    renderPermission();
+  });
+
+  // One notification for each alert that this tab has not received before.
+  // Every alert counts as received, also one that raises none: one that arrives
+  // while somebody looks at the page, while notifications are paused or not
+  // allowed, a repeat, a wait that was over before the page heard of it, or one
+  // that began more than a minute before the page was loaded. When that was is
+  // read off the server's own clock, as the time of this frame minus the time the
+  // page has been open: the browser's wall clock is never compared with the
+  // server's. An agent's wait is raised also as a repeat: the notification of the
+  // wait before it has been closed, so nothing else would tell of it.
+  const loaded = performance.now();
+  function notifyNew({ run, active, recent }, data, now) {
+    if (run === null) return; // Without a run an ID says nothing.
+    if (tab.run !== run) {
+      Object.assign(tab, { run, seen: 0 });
+      waitingNotes.clear();
+    }
+    closeEnded(run, data.alerts);
+    const fresh = [...active, ...recent].filter(alert => alert.id > tab.seen).sort((a, b) => a.id - b.id);
+    if (!fresh.length) return;
+    tab.seen = fresh.at(-1).id;
+    keepTab();
+    if (!notifying() || (!document.hidden && document.hasFocus())) return;
+    const age = data.sampling.age_seconds;
+    const opened = Date.parse(data.timestamp_utc) + (known(age) ? age * 1000 : 0) - (now - loaded);
+    const due = fresh.filter(alert => (alert.waiting ? alert.active : !alert.repeat) &&
+      Date.parse(alert.started) >= opened - 60000);
+    if (due.length <= 3) {
+      for (const alert of due) {
+        const tag = run + ":" + alert.id;
+        const note = raise(alert.message, tag, alert.waiting, alert.row);
+        if (note && alert.waiting) keepNote(tag, note);
+      }
+    } else {
+      raise(due.length + " new alerts. The dashboard lists them.", run + ":" + due.at(-1).id, due.some(alert => alert.waiting), null);
+    }
+  }
+  // It stays on the screen until it is dismissed only if it tells of a waiting agent, alone or among others.
+  function raise(body, tag, requireInteraction, row) {
+    try {
+      const note = new Notification(appTitle, { body, tag, requireInteraction });
+      note.onclick = () => {
+        window.focus();
+        waitingNotes.delete(tag);
+        closeNote(note);
+        openRow(row);
+      };
+      return note;
+    } catch {
+      refused = true;
+      return null;
+    }
+  }
+
+  // A notification that an agent waits would stay on the screen after the agent
+  // has its answer. This tab closes the ones it raised itself, found by their
+  // tag, once the server lists the alert as ended or in neither list. The server
+  // sends at most 64 active alerts, so while it sends that many, one in neither
+  // list may have been cut and stays. The server's own entries decide, also those
+  // the page cannot show. A failed request, a frame without the block or a new
+  // run closes nothing.
+  const waitingNotes = new Map();
+  function keepNote(tag, note) {
+    waitingNotes.set(tag, note);
+    if (waitingNotes.size > alertCap) waitingNotes.delete(waitingNotes.keys().next().value);
+  }
+  function closeEnded(run, { active, recent }) {
+    const tags = items => new Set(list(items).filter(item => Number.isSafeInteger(item?.id)).map(item => run + ":" + item.id));
+    const going = tags(active), ended = tags(recent);
+    const complete = Array.isArray(active) && active.length < alertCap;
+    for (const [tag, note] of waitingNotes) {
+      if (going.has(tag) || !(complete || ended.has(tag))) continue;
+      waitingNotes.delete(tag);
+      closeNote(note);
+    }
+  }
+  function closeNote(note) {
+    try {
+      note.close();
+    } catch {
+      // It stays until the user dismisses it.
+    }
+  }
+
+  let alertNodes = new Map();
+  function alertNode(alert) {
+    const item = node("li", alert.active ? "active" : "");
+    // An alert about a session or a job leads to its row.
+    const text = node(alert.row ? "button" : "span", "", alert.message);
+    if (alert.row) text.addEventListener("click", () => openRow(alert.row));
+    item.append(node("time", "", alertTimes(alert)), text);
+    return item;
+  }
+  function renderAlerts() {
+    const alerts = live.alerts;
+    $("alertPanel").hidden = simulating || !alerts;
+    if (simulating || !alerts) return;
+    renderPermission();
+    const previous = alertNodes;
+    alertNodes = new Map();
+    for (const [id, items] of [["activeAlerts", alerts.active], ["recentAlerts", alerts.recent]]) {
+      const entries = items.map(alert => {
+        const item = previous.get(alert) ?? alertNode(alert);
+        if (alert.row) item.lastElementChild.disabled = !alertRow(alert.row);
+        alertNodes.set(alert, item);
+        return item;
+      });
+      const target = $(id);
+      if (entries.length === target.children.length && entries.every((item, i) => target.children[i] === item)) continue;
+      const focused = document.activeElement;
+      target.replaceChildren(...entries);
+      if (focused && document.activeElement !== focused && target.contains(focused)) focused.focus({ preventScroll: true });
+    }
+    $("noAlerts").hidden = alertNodes.size > 0;
   }
 
   // These fixtures never enter the live frame buffer or invoke a system probe.
@@ -2443,6 +2772,7 @@
       else renderLive();
     }
     if (tests.reportDirty) renderTestReport(tests.status);
+    revealRow();
     health();
     pollTests(true);
     showPolling();

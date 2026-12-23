@@ -8,7 +8,7 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-const asset = name => readFileSync(join(__dirname, "../delta_resource/static", name), "utf8");
+const asset = name => readFileSync(join(__dirname, "../wsl_resource/static", name), "utf8");
 const html = asset("index.html");
 const script = new vm.Script(asset("app.js"), { filename: "app.js" });
 const token = "test-token_123";
@@ -100,6 +100,8 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
   let now = 0;
   let reply = first;
   let plots = 0;
+  let focused = true;
+  let focusCalls = 0;
   class Svg extends Element {
     setAttribute(key, value) {
       if (key === "class" && value === "plot") plots++;
@@ -111,9 +113,10 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
   function schedule(cb, repeat, ms = 0) { timers.set(++id, { cb, repeat, ms, at: now }); return id; }
   const context = {
     URLSearchParams, AbortController, location, crypto: testApi.crypto ?? webcrypto,
-    window: new Element("window"),
-    document: Object.assign(new Element("document"), {
-      body: new Element("body"), getElementById: $,
+    isSecureContext: testApi.secure ?? true, ...(testApi.Notification && { Notification: testApi.Notification }),
+    window: Object.assign(new Element("window"), { focus: () => focusCalls++ }),
+    document: Object.assign(new Element("document"), { hasFocus: () => focused,
+      body: new Element("body"), getElementById: $, title: html.match(/<title>(.*)<\/title>/)[1],
       createElement: tag => Object.assign(new Element(tag), { ownerDocument: context.document }),
       createElementNS: (_, tag) => new Svg(tag)
     }),
@@ -162,7 +165,16 @@ async function dashboard(first, hash = "#token=" + token, stored, testApi = {}) 
   for (const el of elements.values()) el.ownerDocument = context.document;
   script.runInNewContext(context);
   await flush();
+  const snapshot = el => !(el instanceof Element) ? el :
+    [el.tag, el.attrs, el.title, el.hidden, el.disabled, el.value, el.dataset, el.children.map(snapshot)];
   return {
+    title: () => context.document.title,
+    // Whether the window has the focus, and how often the page has asked for it.
+    focused(value) { focused = value; },
+    focusCalls: () => focusCalls,
+    // Everything on the page and every request so far, as text: each page has its own built-in objects.
+    page: () => JSON.stringify([...elements].map(([id, el]) => [id, snapshot(el)])),
+    asked: () => JSON.stringify(requests),
     $, location, requests, limitRequests, storage, plotCount: () => plots,
     visibility(hidden, event = true) {
       context.document.hidden = hidden;
@@ -4132,4 +4144,1505 @@ test("the selection does not follow an Orca row's PID to a process that started 
   selectRow($, "claude e1112d29");
   await next(sessionsFrame(2, [claudeRow(), treeRow(777, "claude", { age_seconds: 0.5 })]));
   assert.equal($("name").textContent, "claude 7d41c3b0-1f2", "a reused PID is another agent");
+});
+
+// The state an agent reports about itself (agent_state on a session row, from 0.10.0).
+const reported = (state, age_seconds = null, source = "claude_session_file") => ({ agent_state: { state, source, age_seconds } });
+const rowLine = ($, name) => $("rows").children.find(tr => tr.textContent.includes(name))
+  .cells[0].firstChild.descendants().find(el => el.tag === "small");
+const claudeLine = "Agent record · verified · pts/3";
+const odd = "<img src=x onerror=alert(1)>";
+// Text, titles and attributes of the list and the inspector: nowhere a word of the frame's own, and no element made from one.
+const clean = app => {
+  const shown = [app.$("rows"), app.$("explain"), app.$("context"), app.$("metrics")].flatMap(el => el.descendants());
+  assert.ok(shown.every(el => el.tag !== "img" && ![el.title, ...Object.values(el.attrs)].join(" ").includes("onerror")));
+  assert.ok(!app.text().includes("onerror"));
+};
+
+test("a session row's second line starts with the state its agent reports: a mark, the word and the age", async () => {
+  const cases = [
+    ["busy", 720, "● Busy 12 min"], ["busy", null, "● Busy"], ["idle", 180.9, "○ Idle 3 min"], ["idle", null, "○ Idle"],
+    ["background", 40, "◐ Background commands 40 s"], ["background", null, "◐ Background commands"],
+    ["waiting", 40.2, "◆ Waiting for you 40 s"], ["waiting", 0, "◆ Waiting for you 0 s"], ["waiting", null, "◆ Waiting for you"],
+    ["busy", 7384, "● Busy 2 h 3 min"], ["idle", 200000, "○ Idle 2 d 7 h"],
+    ["other", 300, "State not known to this page"], ["other", null, "State not known to this page"]
+  ];
+  for (const [state, age, words] of cases) {
+    const { $ } = await dashboard(sessionsFrame(1, [claudeRow(reported(state, age))]));
+    $("sessions").click();
+    const line = rowLine($, "claude 7d41c3b0");
+    assert.equal(line.textContent, words + " · " + claudeLine);
+    // The mark is for the eye; the word is text for everybody.
+    const [label] = line.children;
+    assert.equal(label.className, "state " + state);
+    const marks = label.descendants().filter(el => el.attrs["aria-hidden"] === "true");
+    assert.deepEqual(marks.map(el => el.textContent), state === "other" ? [] : [words[0]]);
+    assert.equal(label.lastElementChild.textContent, state === "other" ? words : words.slice(2));
+    assert.equal(label.lastElementChild.attrs["aria-hidden"], undefined);
+  }
+  // Orca gives no age. Labels keep their place after the state. The row's description stays its ID.
+  const { $ } = await dashboard(sessionsFrame(1, [orcaRow(reported("busy", null, "orca_agent_list")),
+    claudeRow({ ...reported("idle", 60), labels: { directory: "work" } })]));
+  $("sessions").click();
+  assert.equal(rowLine($, "claude e1112d29").textContent, "● Busy · Orca · verified");
+  assert.equal(rowLine($, "work").textContent, "○ Idle 1 min · claude · " + claudeLine + " · PID 4242");
+  assert.equal($("rows").children[1].cells[0].firstChild.title, claudeRow().id);
+});
+
+test("a row without a reported state, or from a server that sends none, keeps the line it had", async () => {
+  const shape = el => el.descendants().map(item => [item.tag, item.attrs, item.title, item.textContent]);
+  const lines = [];
+  for (const extra of [{}, { agent_state: null }, { agent_state: undefined }, { agent_state: "busy" }, { agent_state: 7 },
+    { agent_state: ["busy"] }]) {
+    const { $ } = await dashboard(sessionsFrame(1, [claudeRow(extra), orcaRow(extra), treeRow(5000, "gemini", extra)]));
+    $("sessions").click();
+    assert.equal(rowLine($, "claude 7d41c3b0").textContent, claudeLine);
+    lines.push(shape($("rows")));
+  }
+  for (const line of lines) assert.deepEqual(line, lines[0]);
+});
+
+test("values of a reported state that the page does not know read as another state or as no age, never as text", async () => {
+  const line = async agent_state => {
+    const app = await dashboard(sessionsFrame(1, [claudeRow({ agent_state })]));
+    app.$("sessions").click();
+    clean(app);
+    return rowLine(app.$, "claude 7d41c3b0").textContent;
+  };
+  const source = "claude_session_file";
+  const unknown = "State not known to this page · " + claudeLine;
+  for (const state of ["shell", "Busy", "", odd, "constructor", "__proto__", ["busy"], { busy: 1 }, 1, true, null, undefined]) {
+    assert.equal(await line({ state, source, age_seconds: 60 }), unknown);
+  }
+  assert.equal(await line({}), unknown);
+  for (const age_seconds of [-1, NaN, Infinity, "60", odd, [60], true, null, undefined]) {
+    assert.equal(await line({ state: "busy", source, age_seconds }), "● Busy · " + claudeLine);
+  }
+  for (const other of ["codex_hook", odd, "constructor", ["orca_agent_list"], 3, null, undefined]) {
+    assert.equal(await line({ state: "busy", source: other, age_seconds: 60 }), "● Busy 1 min · " + claudeLine);
+  }
+});
+
+test("a state that ages changes its words in place; another state changes the line; the button keeps the focus", async () => {
+  const label = { labels: { name: "refactor" } };
+  const sample = (n, state) => sessionsFrame(n, [claudeRow({ ...label, ...state })]);
+  const { $, next } = await dashboard(sample(1, reported("busy", 10)));
+  $("sessions").click();
+  const button = $("rows").children[0].cells[0].firstChild;
+  button.focus();
+  const name = button.descendants().find(el => el.tag === "strong");
+  const words = rowLine($, "refactor").children[0].lastElementChild;
+  const rest = " · claude · " + claudeLine + " · PID 4242";
+  await next(sample(2, reported("busy", 12)));
+  assert.equal(rowLine($, "refactor").textContent, "● Busy 12 s" + rest);
+  assert.equal(button.descendants().find(el => el.tag === "strong"), name, "the name is not rebuilt for an age");
+  assert.equal(rowLine($, "refactor").children[0].lastElementChild, words);
+  const steps = [[reported("waiting", 2), "◆ Waiting for you 2 s"], [reported("idle", 0), "○ Idle 0 s"],
+    [reported("background"), "◐ Background commands"], [reported("other", 4), "State not known to this page"]];
+  let sequence = 2;
+  for (const [state, text] of steps) {
+    await next(sample(++sequence, state));
+    assert.equal(rowLine($, "refactor").textContent, text + rest);
+  }
+  await next(sample(++sequence, { agent_state: null }));
+  assert.equal(rowLine($, "refactor").textContent, rest.slice(3));
+  await next(sample(++sequence, reported("busy", 1)));
+  assert.equal(rowLine($, "refactor").textContent, "● Busy 1 s" + rest);
+  assert.equal($("rows").children[0].cells[0].firstChild, button);
+  assert.equal(button.ownerDocument.activeElement, button);
+  // An earlier sample shows the state it had.
+  $("history").scrub(2);
+  assert.equal(rowLine($, "refactor").textContent, "◆ Waiting for you 2 s" + rest);
+});
+
+test("reported states change no request, visible or hidden, and store nothing", async () => {
+  const run = async state => {
+    const server = idleServer();
+    const reply = (now, options) => {
+      const data = server.reply(now, options);
+      return { ...sessionsFrame(data.sequence, [claudeRow(state(data.sequence))]), ...data };
+    };
+    const app = await dashboard(reply(0));
+    await runUntil(app, reply, 20000);
+    app.visibility(true);
+    await runUntil(app, reply, 200000);
+    app.visibility(false);
+    await runUntil(app, reply, 220000);
+    app.$("sessions").click();
+    // As text: every page has its own built-in objects.
+    return { requests: JSON.stringify(app.requests), peeks: app.requests.filter(peeked).length, delay: app.pollDelay(),
+      stored: [...app.storage], line: rowLine(app.$, "claude 7d41c3b0").textContent };
+  };
+  const states = ["busy", "waiting", "idle", "background", "other"];
+  const without = await run(() => ({}));
+  const changing = await run(n => reported(states[n % 5], n));
+  assert.equal(without.line, claudeLine);
+  assert.notEqual(changing.line, claudeLine);
+  assert.equal(without.peeks, 4);
+  assert.deepEqual({ ...changing, line: "" }, { ...without, line: "" });
+  assert.deepEqual(without.stored.map(([, value]) => value), [token]);
+  assert.doesNotMatch(asset("app.js"), /localStorage/);
+});
+
+test("a state's colours are never those of a warning or an error", () => {
+  const css = asset("style.css");
+  const rules = [...css.matchAll(/^(\.state[^{]*) \{([^}]*)\}$/gm)].map(([, selector, body]) => [selector, body.trim()]);
+  assert.deepEqual(rules, [[".state", "color: var(--muted);"], [".state.busy", "color: var(--teal);"],
+    [".state.waiting", "color: var(--indigo); font-weight: 700;"]]);
+});
+
+const byClaude = " Reported by Claude Code in its session record. The monitor cannot check this.";
+const stateLine = $ => paragraphTexts($("explain")).filter(text => text.startsWith("State: "));
+
+test("the inspector says what state an agent reports, who says so, and that the monitor cannot check it", async () => {
+  const cases = [
+    [reported("busy", 720), "State: Busy for 12 min." + byClaude + " Busy includes background agents of the session."],
+    [reported("busy"), "State: Busy." + byClaude + " Busy includes background agents of the session."],
+    [reported("idle", 180), "State: Idle for 3 min." + byClaude], [reported("idle"), "State: Idle." + byClaude],
+    [reported("background", 40), "State: Background commands for 40 s." + byClaude +
+      " The agent's turn has ended; commands it started are still running."],
+    [reported("background"), "State: Background commands." + byClaude +
+      " The agent's turn has ended; commands it started are still running."],
+    [reported("waiting", 40), "State: Waiting for you for 40 s." + byClaude],
+    [reported("waiting"), "State: Waiting for you." + byClaude],
+    [reported("other", 300), "State: not known to this page, unchanged for 5 min." + byClaude],
+    [reported("other"), "State: not known to this page." + byClaude],
+    [{ agent_state: null }, "State: the monitor has no reported state for this session."]
+  ];
+  const plain = await dashboard(sessionsFrame(1, [claudeRow()]));
+  plain.$("sessions").click();
+  const before = paragraphTexts(plain.$("explain"));
+  assert.deepEqual(stateLine(plain.$), [], "an older server says nothing about states");
+  for (const [state, sentence] of cases) {
+    const { $ } = await dashboard(sessionsFrame(1, [claudeRow(state)]));
+    $("sessions").click();
+    // One line before the sentences there were, and no warning.
+    assert.deepEqual(paragraphTexts($("explain")), [sentence, ...before]);
+    assert.equal($("coverage").textContent, "");
+  }
+  // A list with states and without them: each row says its own.
+  const { $ } = await dashboard(sessionsFrame(1, [orcaRow(reported("busy", null, "orca_agent_list")),
+    treeRow(5000, "gemini", { agent_state: null }), claudeRow(reported("idle", 60))]));
+  $("sessions").click();
+  selectRow($, "claude e1112d29");
+  assert.deepEqual(stateLine($), ["State: Busy. Reported by Orca. The monitor cannot check this."],
+    "what busy includes is known of Claude Code's record only");
+  selectRow($, "gemini pid 5000");
+  assert.deepEqual(stateLine($), ["State: the monitor has no reported state for this session."]);
+  selectRow($, "claude 7d41c3b0");
+  assert.deepEqual(stateLine($), ["State: Idle for 1 min." + byClaude]);
+  // Individual processes and jobs have no such line.
+  const other = await dashboard(sessionsFrame(1, [], {}, { jobs: [{ ...job, ...reported("busy", 5) }] }));
+  assert.equal(other.$("name").textContent, job.name);
+  assert.deepEqual(stateLine(other.$), []);
+  assert.doesNotMatch(other.$("rows").textContent, /Busy/);
+});
+
+test("the inspector names no state, source or age it does not know, and shows no text of the frame's own", async () => {
+  const line = async agent_state => {
+    const app = await dashboard(sessionsFrame(1, [claudeRow({ agent_state })]));
+    app.$("sessions").click();
+    clean(app);
+    const [text, ...more] = stateLine(app.$);
+    assert.deepEqual(more, []);
+    return text;
+  };
+  const source = "claude_session_file";
+  for (const state of ["shell", odd, "constructor", ["idle"], null, undefined]) {
+    assert.equal(await line({ state, source, age_seconds: 60 }), "State: not known to this page, unchanged for 1 min." + byClaude);
+  }
+  for (const other of ["codex_hook", odd, "constructor", ["orca_agent_list"], null, undefined]) {
+    assert.equal(await line({ state: "idle", source: other, age_seconds: 60 }), "State: Idle for 1 min. The monitor cannot check this.");
+  }
+  for (const age_seconds of [-1, NaN, Infinity, "60", odd, null, undefined]) {
+    assert.equal(await line({ state: "idle", source, age_seconds }), "State: Idle." + byClaude);
+  }
+  assert.equal(await line({ state: odd, source: odd, age_seconds: odd }), "State: not known to this page. The monitor cannot check this.");
+  assert.equal(await line("busy"), "State: the monitor has no reported state for this session.");
+});
+
+// That busy includes background agents was seen in Claude Code's record only.
+test("busy from Orca does not say that it includes background agents", async () => {
+  for (const [age, lasting] of [[null, ""], [60, " for 1 min"]]) {
+    const { $ } = await dashboard(sessionsFrame(1, [orcaRow(reported("busy", age, "orca_agent_list"))]));
+    $("sessions").click();
+    assert.deepEqual(stateLine($), ["State: Busy" + lasting + ". Reported by Orca. The monitor cannot check this."]);
+  }
+});
+
+test("busy from a source this page does not know does not say that it includes background agents", async () => {
+  for (const source of ["codex_hook", "", odd, ["claude_session_file"], null]) {
+    const { $ } = await dashboard(sessionsFrame(1, [claudeRow(reported("busy", 60, source))]));
+    $("sessions").click();
+    assert.deepEqual(stateLine($), ["State: Busy for 1 min. The monitor cannot check this."]);
+  }
+  // What background commands mean does not depend on who says it.
+  const { $ } = await dashboard(sessionsFrame(1, [claudeRow(reported("background", 60, "codex_hook"))]));
+  $("sessions").click();
+  assert.deepEqual(stateLine($), ["State: Background commands for 1 min. The monitor cannot check this. " +
+    "The agent's turn has ended; commands it started are still running."]);
+});
+
+test("the inspector follows a state from frame to frame, and shows an earlier sample's own state", async () => {
+  const sample = (n, state) => sessionsFrame(n, [claudeRow(state)]);
+  const { $, next } = await dashboard(sample(1, reported("busy", 58)));
+  $("sessions").click();
+  await next(sample(2, reported("busy", 60)));
+  assert.match(stateLine($)[0], /^State: Busy for 1 min\. .*Busy includes background agents/);
+  await next(sample(3, reported("waiting", 1)));
+  assert.deepEqual(stateLine($), ["State: Waiting for you for 1 s." + byClaude]);
+  // The same state and age from another source.
+  await next(sample(4, reported("waiting", 1, "orca_agent_list")));
+  assert.deepEqual(stateLine($), ["State: Waiting for you for 1 s. Reported by Orca. The monitor cannot check this."]);
+  await next(sample(5, { agent_state: null }));
+  assert.deepEqual(stateLine($), ["State: the monitor has no reported state for this session."]);
+  await next(sample(6, {}));
+  assert.deepEqual(stateLine($), []);
+  $("history").scrub(0);
+  assert.match(stateLine($)[0], /^State: Busy for 58 s\./);
+});
+
+test("the document explains every mark and word of a reported state, and that the monitor cannot check it", async () => {
+  const guide = readFileSync(join(__dirname, "../docs/DASHBOARD.md"), "utf8");
+  const section = guide.split("### Read the session list")[1].split("\n## ")[0];
+  for (const state of ["busy", "idle", "background", "waiting", "other"]) {
+    const { $ } = await dashboard(sessionsFrame(1, [claudeRow(reported(state))]));
+    $("sessions").click();
+    const words = rowLine($, "claude 7d41c3b0").children[0].textContent;
+    assert.ok(section.includes("\n| **" + words + "** | "), words);
+  }
+  const { $ } = await dashboard(sessionsFrame(1, [claudeRow({ agent_state: null })]));
+  $("sessions").click();
+  assert.ok(section.includes("**" + stateLine($)[0].slice(0, -1) + "**"));
+  assert.match(section, /The monitor passes it on and cannot check it/);
+  assert.match(section, /For Claude Code, busy includes background agents of the session/);
+  assert.match(section, /Outside Orca, agents other than Claude Code report no state\./);
+});
+
+// Alerts (the frame's key alerts, from 0.10.0). `at` counts seconds from the time of frame 0.
+const alertTime = at => new Date(1800000000000 + at * 1000).toISOString();
+const waitingText = "claude 7d41c3b0 (pts/3) is waiting for you.";
+const anAlert = (id, at = 0, changes = {}) => ({
+  id, rule: "waiting", scope: "session", scope_id: claudeRow().id, started_utc: alertTime(at), ended_utc: null,
+  value: 20, limit: 15, repeat: false, message: waitingText, ...changes
+});
+const memoryAlert = (id, at = 0, changes = {}) => anAlert(id, at, { rule: "memory", scope: "host", scope_id: null, value: 93,
+  limit: 90, message: "Memory in use has been at or above 90% for 60 s.", ...changes });
+const alertsBlock = (active = [], recent = [], changes = {}) => ({ alerts: { status: "on", run: "run-A",
+  rules: [{ rule: "waiting", limit: null, unit: null, seconds: 15 }], active, recent, ...changes } });
+const appTitle = "WSL Resource Monitor";
+// The page's times are local: the clock part of an ISO time in this process's zone.
+const clock = at => new Date(alertTime(at)).toTimeString().slice(0, 8);
+const alertLines = ($, id) => $(id).children.map(item => item.children.map(el => el.textContent));
+
+test("alerts are listed with their sentence and times, and the tab's title counts the active ones, also in a hidden tab", async () => {
+  const finished = anAlert(2, 10, { rule: "finished", ended_utc: alertTime(10), message: "claude 7d41c3b0 (pts/3) has finished." });
+  const ended = memoryAlert(1, 5, { ended_utc: alertTime(125) });
+  const long = memoryAlert(3, 5, { ended_utc: alertTime(5 + 3 * 86400) });
+  const app = await dashboard(sessionsFrame(1, [claudeRow()], {}, alertsBlock()));
+  const { $ } = app;
+  assert.equal($("alertPanel").hidden, false);
+  assert.equal($("noAlerts").hidden, false);
+  assert.equal(app.title(), appTitle);
+  // A repeat is listed and counted like the others.
+  await app.next(sessionsFrame(2, [claudeRow()], {},
+    alertsBlock([memoryAlert(4, 1), anAlert(5, 12, { repeat: true })], [finished, ended, long])));
+  assert.equal(app.title(), "(2) " + appTitle);
+  assert.equal($("noAlerts").hidden, true);
+  const [[memorySince, memoryText], [since, text]] = alertLines($, "activeAlerts");
+  assert.match(memorySince, new RegExp("^Since \\w{3} \\d+ · " + clock(1) + "$"));
+  assert.equal(memoryText, memoryAlert(4).message);
+  assert.match(since, new RegExp("^Since \\w{3} \\d+ · " + clock(12) + "$"));
+  assert.equal(text, waitingText);
+  assert.ok($("activeAlerts").children.every(item => item.className === "active"));
+  const recent = alertLines($, "recentAlerts");
+  assert.deepEqual(recent.map(([, message]) => message), [finished.message, ended.message, long.message]);
+  assert.match(recent[0][0], new RegExp("^\\w{3} \\d+ · " + clock(10) + "$"), "one time for an event");
+  assert.match(recent[1][0], new RegExp("^\\w{3} \\d+ · " + clock(5) + " to " + clock(125) + "$"));
+  assert.match(recent[2][0], new RegExp("^\\w{3} \\d+ · " + clock(5) + " to \\w{3} \\d+ · " + clock(5) + "$"));
+  // Hidden: the title follows every reply; the list is drawn when the tab is shown again.
+  app.visibility(true);
+  await app.next(sessionsFrame(3, [claudeRow()], {}, alertsBlock([memoryAlert(4, 1)], [finished, ended, long])));
+  assert.equal(app.title(), "(1) " + appTitle);
+  assert.equal($("activeAlerts").children.length, 2);
+  await app.next(sessionsFrame(4, [claudeRow()], {}, alertsBlock()));
+  assert.equal(app.title(), appTitle);
+  app.visibility(false);
+  assert.equal($("activeAlerts").children.length + $("recentAlerts").children.length, 0);
+  assert.equal($("noAlerts").hidden, false);
+  // The list is live also while the view is paused. The simulation shows no live data; the title still counts.
+  $("freeze").click();
+  await app.next(sessionsFrame(5, [claudeRow()], {}, alertsBlock([anAlert(6, 20)])));
+  assert.equal($("activeAlerts").children.length, 1);
+  $("simulation").click();
+  assert.equal($("alertPanel").hidden, true);
+  await app.next(sessionsFrame(6, [claudeRow()], {}, alertsBlock([anAlert(6, 20), memoryAlert(7, 21)])));
+  assert.equal($("alertPanel").hidden, true);
+  assert.equal(app.title(), "(2) " + appTitle);
+  $("live").click();
+  assert.equal($("alertPanel").hidden, false);
+  assert.equal($("activeAlerts").children.length, 2);
+  // An unreachable server keeps the last list. A tab whose code is refused hears nothing more: it drops them.
+  await app.next(new Error("refused"));
+  assert.equal(app.title(), "(2) " + appTitle);
+  await app.next(401);
+  assert.equal(app.title(), appTitle);
+  assert.equal($("alertPanel").hidden, true);
+});
+
+test("without the key alerts, or with alerts off, the page is the one of an older server and asks the same", async () => {
+  const run = async extra => {
+    const server = idleServer();
+    const reply = (now, options) => {
+      const data = server.reply(now, options);
+      return { ...sessionsFrame(data.sequence, [claudeRow()]), ...data, ...extra };
+    };
+    const app = await dashboard(reply(0));
+    const seen = [app.page()];
+    await runUntil(app, reply, 20000);
+    app.visibility(true);
+    await runUntil(app, reply, 200000);
+    app.visibility(false);
+    await runUntil(app, reply, 220000);
+    app.$("sessions").click();
+    seen.push(app.page());
+    assert.equal(app.title(), appTitle);
+    assert.equal(app.$("alertPanel").hidden, true);
+    return { seen, asked: app.asked(), stored: JSON.stringify([...app.storage]) };
+  };
+  const older = await run({});
+  const lists = { active: [anAlert(1)], recent: [memoryAlert(2, 0, { ended_utc: alertTime(1) })] };
+  for (const alerts of [{ status: "off", run: "run-A", rules: [], active: [], recent: [] }, { status: "off", run: "run-A", ...lists },
+    { status: "On", ...lists }, { status: ["on"], ...lists }, lists, null, "on", 1, true, [], [{ status: "on" }]]) {
+    assert.deepEqual(await run({ alerts }), older);
+  }
+  // Alerts that a restarted server has switched off disappear.
+  const app = await dashboard(sessionsFrame(5, [claudeRow()], {}, alertsBlock([anAlert(1)])));
+  assert.equal(app.title(), "(1) " + appTitle);
+  await app.next(sessionsFrame(1, [claudeRow()], {}, { alerts: { status: "off", run: "run-B", rules: [], active: [], recent: [] } }));
+  assert.equal(app.title(), appTitle);
+  assert.equal(app.$("alertPanel").hidden, true);
+});
+
+test("an alert about a session or a job leads to its row, if the page has it", async () => {
+  const other = claudeRow({ id: "claude:other", name: "claude other", root_pid: 7, instance_key: "k-other" });
+  const jobAlert = anAlert(3, 2, { rule: "job", scope: "job", scope_id: "j1", ended_utc: alertTime(2), message: "Job j1 failed." });
+  const gone = anAlert(4, 1, { scope_id: "claude:gone", ended_utc: alertTime(2), message: "claude gone is waiting for you." });
+  const block = alertsBlock([memoryAlert(1), anAlert(2, 1)], [jobAlert, gone]);
+  const sample = (n, extra = {}) => sessionsFrame(n, [other, claudeRow()], {}, { ...block, jobs: [job], processes: [ordinary],
+    process_discovery: processFrame(1, [ordinary]).process_discovery, ...extra });
+  const { $, next } = await dashboard(sample(1));
+  const entry = (id, i) => $(id).children[i].lastElementChild;
+  const selected = () => $("rows").children.filter(tr => tr.className === "selected").map(tr => tr.cells[0].firstChild.title);
+  assert.equal($("processes").attrs["aria-pressed"], "true", "the default list has no session rows");
+  assert.deepEqual([entry("activeAlerts", 0), entry("activeAlerts", 1), entry("recentAlerts", 0), entry("recentAlerts", 1)]
+    .map(el => [el.tag, Boolean(el.disabled)]), [["span", false], ["button", false], ["button", false], ["button", true]]);
+  let scrolled = 0;
+  $("sessions").click();
+  $("rows").children[1].scrollIntoView = () => scrolled++;
+  $("processes").click();
+  entry("activeAlerts", 1).click();
+  assert.equal($("sessions").attrs["aria-pressed"], "true");
+  assert.deepEqual(selected(), [claudeRow().id]);
+  assert.equal($("name").textContent, claudeRow().name);
+  await next(sample(2));
+  assert.deepEqual(selected(), [claudeRow().id], "the selection stays");
+  // The same click from another selection of the same list, where the row is drawn already.
+  $("rows").children[0].cells[0].firstChild.click();
+  $("rows").children[1].scrollIntoView = () => scrolled++;
+  entry("activeAlerts", 1).click();
+  assert.deepEqual(selected(), [claudeRow().id]);
+  assert.equal($("name").textContent, claudeRow().name);
+  assert.equal(scrolled, 1);
+  entry("recentAlerts", 0).click();
+  assert.equal($("jobs").attrs["aria-pressed"], "true");
+  assert.deepEqual(selected(), ["j1"]);
+  // A row that is not there, or not shown because its source failed, changes nothing.
+  for (const forced of [false, true]) {
+    if (forced) entry("recentAlerts", 1).disabled = false;
+    entry("recentAlerts", 1).click();
+    assert.equal($("jobs").attrs["aria-pressed"], "true");
+    assert.deepEqual(selected(), ["j1"]);
+  }
+  const failed = sample(3);
+  failed.session_sampling.status = "error";
+  await next(failed);
+  assert.equal(entry("activeAlerts", 1).disabled, true);
+  assert.equal(entry("recentAlerts", 0).disabled, false);
+  await next(sample(4));
+  assert.equal(entry("activeAlerts", 1).disabled, false);
+  // The source can also fail without a new sample: the frame still has the row, but the list no longer shows it.
+  failed.sequence = 4;
+  await next(failed);
+  assert.equal(entry("activeAlerts", 1).disabled, true);
+  await next(sample(4));
+  assert.equal(entry("activeAlerts", 1).disabled, false);
+  // In a paused view the sample on the page counts, not the newest one.
+  $("freeze").click();
+  await next(sample(5, { sessions: [other] }));
+  assert.equal(entry("activeAlerts", 1).disabled, false);
+  $("freeze").click();
+  await next(sample(6, { sessions: [other] }));
+  assert.equal(entry("activeAlerts", 1).disabled, true);
+});
+
+test("an unchanged alert keeps its place in the list and the focus; a change touches only its own entry", async () => {
+  const row = [claudeRow()];
+  const app = await dashboard(sessionsFrame(1, row, {}, alertsBlock([memoryAlert(1), anAlert(2)])));
+  const { $ } = app;
+  const [memory, waiting] = $("activeAlerts").children;
+  waiting.lastElementChild.focus();
+  await app.next(sessionsFrame(2, row, {}, alertsBlock([memoryAlert(1), anAlert(2)])));
+  assert.deepEqual([...$("activeAlerts").children], [memory, waiting]);
+  await app.next(sessionsFrame(3, row, {}, alertsBlock([anAlert(2), anAlert(3, 5)], [memoryAlert(1, 0, { ended_utc: alertTime(6) })])));
+  assert.equal($("activeAlerts").children.length, 2);
+  assert.equal($("activeAlerts").children[0], waiting);
+  assert.equal(waiting.lastElementChild.ownerDocument.activeElement, waiting.lastElementChild);
+  assert.match($("recentAlerts").children[0].firstChild.textContent, new RegExp(clock(0) + " to " + clock(6) + "$"));
+  // The same ID in another run is another alert.
+  await app.next(sessionsFrame(4, row, {}, alertsBlock([anAlert(2, 8)], [], { run: "run-B" })));
+  assert.match($("activeAlerts").children[0].firstChild.textContent, new RegExp(clock(8) + "$"));
+});
+
+test("whatever a frame puts into its alerts, the page shows text, no element made from it, and stays connected", async () => {
+  const texts = $ => ["activeAlerts", "recentAlerts"].flatMap(id => alertLines($, id).map(([, text]) => text));
+  const shown = async (alerts, count, expected) => {
+    const app = await dashboard(sessionsFrame(1, [claudeRow()], {}, { alerts }));
+    connected(app);
+    const nodes = app.$("alertPanel").children.concat(app.$("activeAlerts").descendants(), app.$("recentAlerts").descendants());
+    assert.ok(nodes.every(el => ["ol", "li", "time", "span", "button"].includes(el.tag) &&
+      ![el.title, ...Object.values(el.attrs)].join(" ").includes("onerror")));
+    assert.equal(app.title(), (count ? "(" + count + ") " : "") + appTitle);
+    if (expected) assert.deepEqual(texts(app.$), expected);
+    await app.next(sessionsFrame(2, [claudeRow()], {}, { alerts }));
+    connected(app);
+    return app;
+  };
+  const on = (active, recent = [], more = {}) => alertsBlock(active, recent, more).alerts;
+  await shown({ status: "on" }, 0, []);
+  for (const lists of [null, "abc", 7, {}, { length: 3 }]) await shown({ status: "on", active: lists, recent: lists }, 0, []);
+  // Entries without a usable ID or sentence are left out.
+  const values = [null, 3, "x", [], {}, ...[0, -1, 1.5, "7", null, [1], NaN, 2 ** 53].map(id => anAlert(id)),
+    ...[null, 5, "", "  ", ["text"], { text: 1 }, "\u202e\u0007"].map(message => anAlert(9, 0, { message }))];
+  await shown(on(values, values), 0, []);
+  const app = await shown(on([anAlert(1, 0, { message: odd, rule: odd, scope: odd, scope_id: odd }), anAlert(2, 0, { scope_id: odd }),
+    anAlert(3, 0, { scope: "constructor", scope_id: "__proto__" }), anAlert(4, 0, { scope_id: ["x"] }), anAlert(2)],
+  [anAlert(1, 0, { message: "again" })], { run: { a: 1 }, rules: odd }), 4, [odd, waitingText, waitingText, waitingText]);
+  assert.deepEqual(app.$("activeAlerts").children.map(item => [item.lastElementChild.tag, Boolean(item.lastElementChild.disabled)]),
+    [["span", false], ["button", true], ["span", false], ["span", false]]);
+  // Control and direction characters go, and so does everything after 200 characters.
+  await shown(on([anAlert(1, 0, { message: "a\u202eb\u0000c" }), anAlert(2, 0, { message: "x".repeat(5000) })]), 2, ["abc", "x".repeat(200)]);
+  // Times of any type, and in any order.
+  for (const time of [null, undefined, 5, "yesterday", {}, [], odd, "9".repeat(400)]) {
+    const page = await shown(on([anAlert(1, 0, { started_utc: time })], [anAlert(2, 0, { started_utc: time, ended_utc: alertTime(1) }),
+      anAlert(3, 0, { ended_utc: time })]), 1, [waitingText, waitingText, waitingText]);
+    const times = ["activeAlerts", "recentAlerts"].flatMap(id => alertLines(page.$, id).map(([text]) => text));
+    assert.equal(times[0], "Since —");
+    assert.match(times[1], /^— to \w{3} \d+ · [\d:]{8}$/);
+    assert.match(times[2], /^\w{3} \d+ · [\d:]{8}$/);
+  }
+  // At most 64 of each list, whatever a server sends.
+  const many = from => Array.from({ length: 3000 }, (_, i) => memoryAlert(from + i));
+  const full = await shown(on(many(1), many(5000)), 64);
+  assert.equal(full.$("activeAlerts").children.length, 64);
+  assert.equal(full.$("recentAlerts").children.length, 64);
+});
+
+// A browser with notifications. `answer` is what its user replies to the question.
+function browser(permission = "default", answer = "granted") {
+  const web = { asked: 0, raised: [] };
+  web.Notification = class {
+    constructor(title, options) {
+      if (web.broken) throw new TypeError("Illegal constructor");
+      web.raised.push(Object.assign(this, { title, options, open: true }));
+    }
+    close() {
+      this.open = false;
+      this.closed = (this.closed ?? 0) + 1;
+      if (web.stuck) throw new Error("cannot close");
+    }
+    static permission = permission;
+    static async requestPermission() {
+      web.asked++;
+      return web.Notification.permission = answer;
+    }
+  };
+  return web;
+}
+const openIn = (web, first, more = {}) => dashboard(first, undefined, undefined, { ...more, Notification: web.Notification });
+
+test("the browser is asked for permission on a click on Enable notifications and at no other moment", async () => {
+  const web = browser();
+  const server = idleServer();
+  const reply = (now, options) => {
+    const data = server.reply(now, options);
+    return { ...sessionsFrame(data.sequence, [claudeRow()], {}, { jobs: [job] }), ...data,
+      ...alertsBlock([anAlert(data.sequence), memoryAlert(1000 + data.sequence)]) };
+  };
+  const app = await openIn(web, reply(0));
+  const { $ } = app;
+  assert.equal($("notifyState").textContent, "Not asked");
+  assert.equal($("notifyEnable").textContent, "Enable notifications");
+  assert.deepEqual([$("notifyEnable").hidden, Boolean($("notifyEnable").disabled)], [false, false]);
+  await runUntil(app, reply, 30000);
+  app.tick(0);
+  app.visibility(true);
+  await runUntil(app, reply, 300000);
+  app.visibility(false);
+  await runUntil(app, reply, 310000);
+  // Every other control of the page, in both views.
+  const others = [...html.matchAll(/<(?:button|input|select|summary)[^>]*\sid="([^"]+)"/g)].map(([, id]) => id)
+    .filter(id => id !== "notifyEnable");
+  assert.ok(others.length > 30);
+  for (const view of ["live", "simulation", "live"]) {
+    $(view).click();
+    for (const id of others) if (!["live", "simulation"].includes(id)) $(id).click();
+    for (const item of [...$("activeAlerts").children, ...$("rows").children]) item.lastElementChild.click();
+    await flush();
+    app.tick();
+  }
+  assert.equal(web.asked, 0);
+  $("notifyEnable").click();
+  assert.equal(web.asked, 1);
+  await flush();
+  $("notifyPause").click(); // Pressed three times above.
+  assert.equal($("notifyState").textContent, "Notifications on");
+  assert.equal($("notifyEnable").hidden, true);
+  assert.equal(asset("app.js").split("requestPermission").length, 2, "one place in the page asks");
+});
+
+test("the status beside the button follows the browser's answer, also when it is changed in the browser's settings", async () => {
+  const sample = n => sessionsFrame(n, [claudeRow()], {}, alertsBlock([anAlert(1)]));
+  const look = $ => [$("notifyState").textContent, $("notifyEnable").textContent, $("notifyEnable").hidden,
+    Boolean($("notifyEnable").disabled)];
+  const blocked = ["Blocked by the browser. Its settings for this address can allow them again.", "Enable notifications", false, true];
+  const open = ["Not asked", "Enable notifications", false, false];
+  // Refused, and a question closed without an answer.
+  for (const [answer, expected] of [["denied", blocked], ["default", open]]) {
+    const web = browser("default", answer);
+    const app = await openIn(web, sample(1));
+    app.$("notifyEnable").click();
+    await flush();
+    assert.deepEqual(look(app.$), expected);
+    app.$("notifyEnable").click();
+    assert.equal(web.asked, answer === "denied" ? 1 : 2);
+    assert.equal(app.$("activeAlerts").children.length, 1, "the list does not depend on it");
+    assert.equal(app.title(), "(1) " + appTitle);
+  }
+  // An answer from an earlier visit or another tab, and one that the user takes back.
+  const web = browser("granted");
+  const app = await openIn(web, sample(1));
+  assert.deepEqual(look(app.$), ["Notifications on", "Enable notifications", true, true]);
+  web.Notification.permission = "denied";
+  app.tick();
+  assert.deepEqual(look(app.$), blocked);
+  web.Notification.permission = "default";
+  app.tick();
+  assert.deepEqual(look(app.$), open);
+  assert.equal(web.asked, 0);
+  // A button that still says Enable although another tab got the permission meanwhile: nothing to ask.
+  web.Notification.permission = "granted";
+  app.$("notifyEnable").click();
+  assert.equal(web.asked, 0);
+});
+
+test("without notifications in the browser, or on an address that is not secure, the button says so and does nothing", async () => {
+  const web = browser();
+  for (const [Notification, secure, reason] of [[undefined, true, /this browser offers no notifications\.$/],
+    [web.Notification, false, /the page's address is not a secure one\.$/], [undefined, false, /not a secure one\.$/]]) {
+    const app = await dashboard(sessionsFrame(1, [claudeRow()], {}, alertsBlock([anAlert(1)])), undefined, undefined,
+      { Notification, secure });
+    const { $ } = app;
+    assert.match($("notifyState").textContent, /^Not supported here: /);
+    assert.match($("notifyState").textContent, reason);
+    assert.equal($("notifyEnable").textContent, "Notifications not supported");
+    assert.equal($("notifyEnable").disabled, true);
+    $("notifyEnable").click();
+    $("notifyEnable").listeners.click();
+    assert.equal(web.asked, 0);
+    assert.equal($("activeAlerts").children.length, 1);
+    assert.equal(app.title(), "(1) " + appTitle);
+    connected(app);
+  }
+});
+
+// A page beside a server whose clock runs on with the page's: `send` delivers a frame at the page's present moment.
+async function watched(web, { block = alertsBlock(), hidden = true, storage = new Map(), at = 0, ...more } = {}) {
+  let sequence = 0;
+  const sample = (now, block, extra = {}) => sessionsFrame(++sequence, [claudeRow()], {},
+    { timestamp_utc: alertTime(at + now / 1000), jobs: [job], ...block, ...extra });
+  const app = await openIn(web, sample(0, block), { storage: { getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) }, ...more });
+  if (hidden) app.visibility(true);
+  return { ...app, storage, send: (block, extra) => app.next(sample(app.now(), block, extra)) };
+}
+const raised = web => web.raised.map(({ options }) => options.tag);
+const kept = app => JSON.parse(app.storage.get("wsl-resource.dashboard.alerts"));
+
+test("each new alert raises one notification with the server's sentence; only a waiting agent's stays on the screen", async () => {
+  const web = browser("granted");
+  const app = await watched(web);
+  app.advance(5000);
+  const failed = anAlert(3, 4, { rule: "job", scope: "job", scope_id: "j1", ended_utc: alertTime(4), message: "Job j1 failed." });
+  const block = alertsBlock([anAlert(1, 1), memoryAlert(2, 3)], [failed]);
+  await app.send(block);
+  assert.deepEqual(web.raised.map(({ title, options }) => [title, { ...options }]), [
+    [appTitle, { body: waitingText, tag: "run-A:1", requireInteraction: true }],
+    [appTitle, { body: memoryAlert(2).message, tag: "run-A:2", requireInteraction: false }],
+    [appTitle, { body: "Job j1 failed.", tag: "run-A:3", requireInteraction: false }]
+  ]);
+  // The same frame again, the same alerts in later frames, and their end raise nothing.
+  await app.next(sessionsFrame(2, [claudeRow()], {}, block));
+  for (let i = 0; i < 3; i++) {
+    app.advance(5000);
+    await app.send(block);
+  }
+  await app.send(alertsBlock([], [anAlert(1, 1, { ended_utc: alertTime(20) }), memoryAlert(2, 3, { ended_utc: alertTime(20) }), failed]));
+  assert.equal(web.raised.length, 3);
+  // An alert that began and ended between two frames is new all the same. Every other rule goes like memory.
+  for (const [i, rule] of ["finished", "swap", "session-memory", "gpu-memory", "a rule of a later version"].entries()) {
+    app.advance(5000);
+    await app.send(alertsBlock([], [anAlert(4 + i, 21, { rule, ended_utc: alertTime(21) })]));
+    assert.equal(web.raised.length, 4 + i);
+    assert.equal(web.raised.at(-1).options.requireInteraction, false);
+    assert.equal(web.raised.at(-1).options.tag, "run-A:" + (4 + i));
+  }
+});
+
+test("nothing is raised for a repeat, or while the tab is visible and focused; what was seen there is not raised later", async () => {
+  const web = browser("granted");
+  const app = await watched(web, { hidden: false });
+  await app.send(alertsBlock([anAlert(1)]));
+  assert.deepEqual(raised(web), []);
+  app.visibility(true);
+  await app.send(alertsBlock([anAlert(1)]));
+  assert.deepEqual(raised(web), [], "seen while somebody looked");
+  await app.send(alertsBlock([anAlert(1), memoryAlert(2, 0, { repeat: true })]));
+  assert.deepEqual(raised(web), []);
+  assert.equal(app.title(), "(2) " + appTitle);
+  await app.send(alertsBlock([anAlert(1), anAlert(3)]));
+  assert.deepEqual(raised(web), ["run-A:3"]);
+  // Visible beside another window that has the focus.
+  app.focused(false);
+  app.visibility(false);
+  await app.send(alertsBlock([anAlert(4)]));
+  assert.deepEqual(raised(web), ["run-A:3", "run-A:4"]);
+  app.focused(true);
+  await app.send(alertsBlock([anAlert(4), anAlert(5)]));
+  assert.equal(web.raised.length, 2);
+  // Hidden, although the browser says the window has the focus.
+  app.visibility(true);
+  await app.send(alertsBlock([anAlert(4), anAlert(6)]));
+  assert.deepEqual(raised(web), ["run-A:3", "run-A:4", "run-A:6"]);
+});
+
+test("an alert that began more than 60 s before the page was loaded is listed only, by the server's own clock", async () => {
+  // The first frame arrives in a tab without the focus. The alerts began 61, 60 and 5 s before the page was loaded.
+  const load = 1000;
+  const block = alertsBlock([anAlert(1, load - 61), anAlert(2, load - 60), memoryAlert(3, load - 5)]);
+  for (const age of [0, 38]) { // An idle server's newest sample can be 38 s old; the page is no older for that.
+    const web = browser("granted");
+    const storage = new Map();
+    const app = await watched(web, { at: load, storage });
+    const first = { sampling: { status: "ok", age_seconds: age }, timestamp_utc: alertTime(load - age) };
+    await app.send(block, first);
+    assert.deepEqual(raised(web), ["run-A:2", "run-A:3"]);
+    assert.equal(app.$("activeAlerts").children.length + Number(app.title().slice(1, 2)), 3, "counted; drawn when shown");
+    app.visibility(false);
+    assert.equal(app.$("activeAlerts").children.length, 3);
+    app.visibility(true);
+    // Ten minutes later the page has been open for ten minutes: the limit stays where it was.
+    app.advance(600000);
+    await app.send(alertsBlock([anAlert(4, load - 59), anAlert(5, load + 1), anAlert(6, load - 62)]));
+    assert.deepEqual(raised(web), ["run-A:2", "run-A:3", "run-A:4", "run-A:5"]);
+  }
+  // Without a time that can be read there is no telling: listed only.
+  for (const started_utc of [null, undefined, 5e12, "soon", {}]) {
+    const web = browser("granted");
+    const app = await watched(web, { at: load });
+    await app.send(alertsBlock([anAlert(1, 0, { started_utc })]));
+    await app.send(alertsBlock([anAlert(2, load)]), { timestamp_utc: "now", sequence: 9 });
+    assert.equal(web.raised.length, 0);
+    await app.send(alertsBlock([anAlert(3, load)]), { sequence: 10 });
+    assert.equal(web.raised.length, 1);
+  }
+});
+
+test("more than three new alerts in one frame become one notification with their number", async () => {
+  const web = browser("granted");
+  const app = await watched(web);
+  const memory = ids => ids.map(id => memoryAlert(id));
+  await app.send(alertsBlock(memory([1, 2, 3])));
+  assert.equal(web.raised.length, 3);
+  await app.send(alertsBlock(memory([1, 2, 3, 4, 5, 6, 7])));
+  assert.equal(web.raised.length, 4);
+  assert.deepEqual({ ...web.raised[3].options }, { body: "4 new alerts. The dashboard lists them.", tag: "run-A:7", requireInteraction: false });
+  // Repeats and old alerts do not count. With a waiting agent among them the notification stays.
+  const old = memoryAlert(12, -100);
+  await app.send(alertsBlock([...memory([8, 9]), anAlert(10), memoryAlert(11, 0, { repeat: true }), old]));
+  assert.deepEqual(raised(web).slice(4), ["run-A:8", "run-A:9", "run-A:10"]);
+  await app.send(alertsBlock([...memory([13, 14, 15, 16]), anAlert(17), memoryAlert(18, 0, { repeat: true })]));
+  assert.equal(web.raised.length, 8);
+  assert.deepEqual({ ...web.raised[7].options }, { body: "5 new alerts. The dashboard lists them.", tag: "run-A:17", requireInteraction: true });
+  web.raised[7].onclick();
+  assert.equal(app.focusCalls(), 1);
+  assert.equal(web.raised[7].open, false);
+});
+
+test("a click on a notification brings the tab forward and selects the row, also from the simulation", async () => {
+  const web = browser("granted");
+  const app = await watched(web, { hidden: false });
+  const { $ } = app;
+  const other = claudeRow({ id: "claude:other", name: "claude other", root_pid: 7, instance_key: "k-other" });
+  const rows = { sessions: [other, claudeRow()], processes: [ordinary],
+    process_discovery: processFrame(1, [ordinary]).process_discovery };
+  await app.send(alertsBlock(), rows);
+  $("sessions").click();
+  let scrolled = 0;
+  $("rows").children[1].scrollIntoView = () => scrolled++;
+  assert.equal($("name").textContent, "claude other");
+  $("simulation").click();
+  app.visibility(true);
+  await app.send(alertsBlock([anAlert(1)]), rows);
+  const [note] = web.raised;
+  note.onclick();
+  assert.deepEqual([app.focusCalls(), note.open, scrolled], [1, false, 0]);
+  // The browser shows the tab after the click.
+  app.visibility(false);
+  assert.equal($("live").attrs["aria-pressed"], "true");
+  assert.equal($("sessions").attrs["aria-pressed"], "true");
+  assert.equal($("name").textContent, claudeRow().name);
+  assert.equal(scrolled, 1);
+  await app.send(alertsBlock([anAlert(1)]), rows);
+  assert.equal($("name").textContent, claudeRow().name);
+  app.visibility(true);
+  app.visibility(false);
+  assert.equal(scrolled, 1, "scrolled to once");
+  // Visible without the focus; a job; the machine; a session that has gone.
+  app.focused(false);
+  const jobAlert = memoryAlert(2, 0, { rule: "job", scope: "job", scope_id: "j1" });
+  await app.send(alertsBlock([jobAlert, memoryAlert(3), anAlert(4, 0, { scope_id: "claude:gone" })]), rows);
+  web.raised[1].onclick();
+  assert.equal($("jobs").attrs["aria-pressed"], "true");
+  assert.equal($("name").textContent, job.name);
+  for (const late of web.raised.slice(2)) late.onclick();
+  assert.equal($("jobs").attrs["aria-pressed"], "true");
+  assert.equal($("name").textContent, job.name);
+  assert.equal(app.focusCalls(), 4);
+  assert.ok(web.raised.every(note => !note.open));
+  // A tab that was opened in the background has drawn nothing yet; the default list there is Processes.
+  const late = browser("granted");
+  const unseen = await watched(late, { block: alertsBlock([anAlert(1)]) });
+  await unseen.send(alertsBlock([anAlert(2)]), rows);
+  late.raised.at(-1).onclick();
+  unseen.visibility(false);
+  assert.equal(unseen.$("sessions").attrs["aria-pressed"], "true");
+  assert.equal(unseen.$("name").textContent, claudeRow().name);
+});
+
+test("Pause notifications holds for this tab, over a reload, until it is switched back; nothing is made up for", async () => {
+  const web = browser("granted");
+  const storage = new Map();
+  let app = await watched(web, { storage, hidden: false });
+  const look = ({ $ }) => [$("notifyState").textContent, $("notifyPause").textContent, $("notifyPause").hidden, $("notifyEnable").hidden];
+  assert.deepEqual(look(app), ["Notifications on", "Pause notifications", false, true]);
+  app.$("notifyPause").click();
+  assert.deepEqual(look(app), ["Paused in this tab", "Resume notifications", false, true]);
+  app.visibility(true);
+  await app.send(alertsBlock([anAlert(1)]));
+  assert.equal(web.raised.length, 0);
+  assert.equal(app.title(), "(1) " + appTitle);
+  // The same tab, loaded again. Another tab has its own storage.
+  app = await watched(web, { storage, hidden: false });
+  assert.deepEqual(look(app), ["Paused in this tab", "Resume notifications", false, true]);
+  app.visibility(true);
+  await app.send(alertsBlock([anAlert(2)], [], { run: "run-B" }));
+  assert.equal(web.raised.length, 0, "also in a new run of the server");
+  const other = await watched(web, {});
+  await other.send(alertsBlock([anAlert(2)], [], { run: "run-B" }));
+  assert.deepEqual(raised(web), ["run-B:2"]);
+  app.visibility(false);
+  app.$("notifyPause").click();
+  assert.deepEqual(look(app), ["Notifications on", "Pause notifications", false, true]);
+  app.visibility(true);
+  await app.send(alertsBlock([anAlert(2)], [], { run: "run-B" }));
+  assert.equal(web.raised.length, 1, "nothing is made up for");
+  await app.send(alertsBlock([anAlert(2), anAlert(3)], [], { run: "run-B" }));
+  assert.deepEqual(raised(web), ["run-B:2", "run-B:3"]);
+});
+
+test("the pause and its end are kept at the click, also when no alert arrives before the tab is loaded again", async () => {
+  const web = browser("granted");
+  const storage = new Map();
+  for (const word of ["Paused in this tab", "Notifications on"]) {
+    (await watched(web, { storage, hidden: false })).$("notifyPause").click();
+    const app = await watched(web, { storage, hidden: false });
+    assert.equal(app.$("notifyState").textContent, word);
+  }
+});
+
+test("a tab keeps the run and the last alert it has seen in its own storage; a new run starts the count again", async () => {
+  const web = browser("granted");
+  const storage = new Map();
+  const app = await watched(web, { storage });
+  assert.deepEqual([...storage.values()], [token], "nothing to keep before the first alert");
+  await app.send(alertsBlock([anAlert(41)], [memoryAlert(40, 0, { ended_utc: alertTime(0) })]));
+  assert.deepEqual(raised(web), ["run-A:40", "run-A:41"]);
+  assert.deepEqual(kept(app), { run: "run-A", seen: 41, paused: false });
+  // Loaded again: the same alerts are not new, the next one is.
+  const again = await watched(web, { storage });
+  await again.send(alertsBlock([anAlert(41)], [memoryAlert(40, 0, { ended_utc: alertTime(0) })]));
+  assert.equal(web.raised.length, 2);
+  await again.send(alertsBlock([anAlert(41), anAlert(42)]));
+  assert.deepEqual(raised(web).slice(2), ["run-A:42"]);
+  // The server has started anew: its IDs begin at 1 again.
+  await again.send(alertsBlock([anAlert(1)], [], { run: "run-B" }));
+  await again.send(alertsBlock([anAlert(1), anAlert(2)], [], { run: "run-B" }));
+  assert.deepEqual(raised(web).slice(3), ["run-B:1", "run-B:2"]);
+  assert.deepEqual(kept(again), { run: "run-B", seen: 2, paused: false });
+  assert.deepEqual([...storage.keys()].sort(), ["delta-resource.dashboard.token", "wsl-resource.dashboard.alerts"]);
+  assert.doesNotMatch(asset("app.js"), /localStorage/);
+  // Whatever the storage holds, or if it holds nothing: the page works and starts afresh.
+  for (const text of ["", "{", "null", "7", "[]", '{"run":5,"seen":9}', '{"run":"run-A","seen":"9"}', '{"run":"run-A","seen":-1,"paused":1}']) {
+    const odd = browser("granted");
+    const page = await watched(odd, { storage: new Map([["wsl-resource.dashboard.alerts", text]]) });
+    await page.send(alertsBlock([anAlert(1)]));
+    assert.deepEqual(raised(odd), ["run-A:1"], text);
+    connected(page);
+  }
+  const full = browser("granted");
+  const store = new Map();
+  const page = await watched(full, { storage: { get: key => store.get(key), delete: key => store.delete(key), set(key, value) {
+    if (key.endsWith("alerts")) throw new Error("full");
+    store.set(key, value);
+  } } });
+  await page.send(alertsBlock([anAlert(1)]));
+  await page.send(alertsBlock([anAlert(1)]));
+  assert.deepEqual(raised(full), ["run-A:1"]);
+  connected(page);
+});
+
+test("without permission nothing is raised, and a permission given later raises only what is new from then on", async () => {
+  for (const before of ["default", "denied"]) {
+    const web = browser(before);
+    const app = await watched(web);
+    await app.send(alertsBlock([anAlert(1)]));
+    app.visibility(false);
+    assert.equal(app.$("notifyPause").hidden, true);
+    assert.equal(app.title(), "(1) " + appTitle);
+    if (before === "default") {
+      app.$("notifyEnable").focus();
+      app.$("notifyEnable").click();
+      await flush();
+      const pause = app.$("notifyPause");
+      assert.equal(pause.ownerDocument.activeElement, pause, "the focus does not vanish with the button");
+    } else web.Notification.permission = "granted";
+    app.visibility(true);
+    await app.send(alertsBlock([anAlert(1)]));
+    assert.equal(web.raised.length, 0);
+    await app.send(alertsBlock([anAlert(1), anAlert(2)]));
+    assert.deepEqual(raised(web), ["run-A:2"]);
+  }
+});
+
+test("a malformed block raises no notification, and markup in a sentence stays the sentence's text", async () => {
+  const web = browser("granted");
+  const app = await watched(web);
+  // Without a run of the expected kind an ID says nothing: the alerts are listed and counted only.
+  for (const run of [null, undefined, "", 7, {}, ["run-A"], true, "r".repeat(129)]) {
+    await app.send(alertsBlock([anAlert(1), anAlert(2)], [], { run }));
+    assert.equal(app.title(), "(2) " + appTitle);
+  }
+  const malformed = [null, 5, [], ...[0, -1, 1.5, "9", null, {}].map(id => anAlert(id)),
+    ...[null, 7, "", " ", {}, ["text"]].map((message, i) => anAlert(20 + i, 0, { message }))];
+  await app.send(alertsBlock(malformed, malformed));
+  for (const alerts of ["on", 1, null, [], { status: "on" }, { status: "off", run: "run-A", active: [anAlert(3)], recent: [] }]) {
+    await app.send({ alerts });
+  }
+  assert.equal(web.raised.length, 0);
+  assert.equal(app.storage.size, 1, "nothing kept either");
+  await app.send(alertsBlock([anAlert(1, 0, { message: odd }), anAlert(2, 0, { message: "\u202e" + waitingText.repeat(9) })]));
+  assert.deepEqual(web.raised.map(({ options }) => options.body), [odd, waitingText.repeat(9).slice(0, 199).trim()]);
+  app.visibility(false);
+  connected(app);
+});
+
+test("a browser that refuses to show a notification is not asked for another before a reload, and the page says so", async () => {
+  const web = browser("granted");
+  const app = await watched(web, { hidden: false });
+  app.focused(false);
+  web.broken = true;
+  await app.send(alertsBlock([anAlert(1), anAlert(2)]));
+  connected(app);
+  const says = () => [app.$("notifyState").textContent, app.$("notifyEnable").textContent, app.$("notifyEnable").disabled,
+    app.$("notifyEnable").hidden, app.$("notifyPause").hidden];
+  const refusal = ["The browser refused to show a notification. Reload the page to try again.", "Enable notifications", true, false, true];
+  assert.deepEqual(says(), refusal);
+  assert.equal(app.$("activeAlerts").children.length, 2);
+  // It holds although the browser would show the next one, or the user changes the permission.
+  web.broken = false;
+  await app.send(alertsBlock([anAlert(1), anAlert(2), anAlert(3)]));
+  for (const permission of ["default", "granted"]) {
+    web.Notification.permission = permission;
+    app.tick();
+    assert.deepEqual(says(), refusal);
+    app.$("notifyEnable").click();
+    app.$("notifyEnable").listeners.click();
+  }
+  assert.deepEqual([web.raised.length, web.asked], [0, 0]);
+  assert.equal(app.$("activeAlerts").children.length, 3);
+  // The page loaded again tries again.
+  const next = await watched(web, { storage: app.storage });
+  await next.send(alertsBlock([anAlert(3), anAlert(4)]));
+  assert.deepEqual(raised(web), ["run-A:4"]);
+  assert.equal(next.$("notifyState").textContent, "Notifications on");
+});
+
+// One session with a server that idles, or, with `idle` null, one that does not: visible, hidden for some minutes, a failure, a
+// sampler error and a request that hangs, quick changes, a browser that holds timers back, a refused code at the end. Returns
+// when each request went out, viewers' and peeks apart, and what the header said along the way.
+async function hiddenSession({ block = {}, idle = 40, web, secure, paused = false } = {}) {
+  const server = idleServer();
+  const read = (now, options) => {
+    const data = { ...server.reply(now, options), ...block };
+    data.sampling.idle_interval_seconds = idle;
+    return data;
+  };
+  const map = new Map(paused ? [["wsl-resource.dashboard.alerts", '{"run":null,"seen":0,"paused":true}']] : []);
+  const storage = { getItem: key => map.get(key) ?? null, setItem: (key, value) => map.set(key, value), removeItem: key => map.delete(key) };
+  const app = await dashboard(read(0), undefined, undefined, { Notification: web?.Notification, secure, storage });
+  app.latency(15);
+  const words = [];
+  const look = () => {
+    app.tick(0);
+    words.push(app.$("status").textContent.slice("Live · ".length));
+  };
+  const step = async reply => {
+    app.advance(Math.max(0, app.pollAt() - app.now()));
+    await app.next(reply);
+  };
+  await runUntil(app, read, 21000);
+  look();
+  app.visibility(true);
+  await runUntil(app, read, app.now() + 90000);
+  for (const reply of [503, new Error("refused"), read, now => ({ ...read(now), sampling: { ...read(now).sampling, status: "error" } }), read]) {
+    await step(reply);
+  }
+  app.advance(app.pollAt() - app.now());
+  const hanging = await app.begin(new Promise(() => {}));
+  app.expire();
+  await hanging.done;
+  await runUntil(app, read, app.now() + 45000);
+  app.visibility(false);
+  look();
+  await runUntil(app, read, app.now() + 7000);
+  look();
+  for (let i = 0; i < 3; i++) {
+    app.visibility(true);
+    app.advance(300);
+    app.visibility(false);
+    app.advance(100);
+  }
+  await runUntil(app, read, app.now() + 5000);
+  app.visibility(true);
+  for (let i = 0; i < 3; i++) {
+    app.advance(61000);
+    await app.next(read);
+  }
+  app.visibility(false);
+  look();
+  await runUntil(app, read, app.now() + 5000);
+  look();
+  app.visibility(true);
+  await step(read);
+  await step(401);
+  app.visibility(false);
+  look();
+  assert.equal(app.polls(), 0);
+  const times = peek => app.requests.filter(request => peeked(request) === peek).map(request => request.at);
+  return { viewers: times(false), peeks: times(true), words };
+}
+
+test("without permission, paused, unsupported, or with a server without alerts, a hidden page asks exactly as in 0.9.2", async () => {
+  // Recorded from the page of 0.9.2 (delta_resource/static of tag v0.9.2) with this function.
+  const recorded = [
+    [40, {
+      viewers: [0, 856, 2856, 4856, 6856, 8856, 10856, 12856, 14856, 16856, 18856, 20856, 391856, 392961, 394961, 396961,
+        400056, 400961, 402961, 404961, 588336, 590401, 592441],
+      peeks: [60856, 100856, 140856, 180856, 220856, 260856, 300856, 340856, 380856, 466056, 527071, 588086, 632441,
+        672441],
+      words: ["Connected", "Connected", "Connected", "Connected", "Connected", "Access required"]
+    }],
+    [10, {
+      viewers: [0, 856, 2856, 4856, 6856, 8856, 10856, 12856, 14856, 16856, 18856, 20856, 221856, 223921, 225961, 227961,
+        230056, 231961, 233961, 418336, 420401, 422441],
+      peeks: [30856, 40856, 50856, 60856, 70856, 80856, 90856, 100856, 110856, 120856, 130856, 140856, 150856, 160856,
+        170856, 180856, 190856, 200856, 210856, 220856, 296056, 357071, 418086, 432441, 442441],
+      words: ["Connected", "Connected", "Connected", "Connected", "Connected", "Access required"]
+    }],
+    [5, {
+      viewers: [0, 856, 2856, 4856, 6856, 8856, 10856, 12856, 14856, 16856, 18856, 20856, 191856, 193921, 195961, 197961,
+        200056, 201961, 203961, 388336, 390401, 392441],
+      peeks: [25856, 30856, 35856, 40856, 45856, 50856, 55856, 60856, 65856, 70856, 75856, 80856, 85856, 90856, 95856,
+        100856, 105856, 110856, 115856, 120856, 125856, 130856, 135856, 140856, 147106, 152106, 157106, 162106, 167106,
+        172106, 177106, 182106, 187106, 266056, 327071, 388086, 397441, 402441],
+      words: ["Connected", "Connected", "Connected", "Connected", "Connected", "Access required"]
+    }],
+    [3, {
+      viewers: [0, 856, 2856, 4856, 6856, 8856, 10856, 12856, 14856, 16856, 18856, 20856, 179856, 181921, 183961, 185961,
+        188056, 189961, 191961, 376336, 378401, 380441],
+      peeks: [23856, 26856, 29856, 32856, 35856, 38856, 41856, 44856, 47856, 50856, 53856, 56856, 59856, 62856, 65856,
+        68856, 71856, 74856, 77856, 80856, 83856, 86856, 89856, 92856, 95856, 98856, 101856, 104856, 107856, 110856, 113856,
+        116856, 119856, 122856, 125856, 128856, 135106, 138106, 141106, 144106, 147106, 150106, 153106, 156106, 159106,
+        162106, 165106, 168106, 171106, 174106, 177106, 254056, 315071, 376086, 383441, 386441],
+      words: ["Connected", "Connected", "Connected", "Connected", "Connected", "Access required"]
+    }],
+    [null, {
+      viewers: [0, 856, 2856, 4856, 6856, 8856, 10856, 12856, 14856, 16856, 18856, 20856, 22856, 24856, 26856, 28856, 30856,
+        32856, 34856, 36856, 38856, 40856, 42856, 44856, 46856, 48856, 50856, 52856, 54856, 56856, 58856, 60856, 62856, 64856,
+        66856, 68856, 70856, 72856, 74856, 76856, 78856, 80856, 82856, 84856, 86856, 88856, 90856, 92856, 94856, 96856, 98856,
+        100856, 102856, 104856, 106856, 108856, 110856, 112856, 114871, 116886, 118856, 120871, 122856, 130856, 132856,
+        134856, 136856, 138856, 140856, 142856, 144856, 146856, 148856, 150856, 152856, 154856, 156856, 158856, 160856,
+        162856, 164856, 166856, 168856, 170856, 172856, 173856, 174856, 176856, 178856, 180856, 182056, 182856, 184856,
+        186856, 248056, 309071, 370086, 370336, 372151, 374191, 376191, 378191],
+      peeks: [],
+      words: ["Connected", "Connected", "Connected", "Connected", "Connected", "Access required"]
+    }]
+  ];
+  const on = alertsBlock([anAlert(1), memoryAlert(2)]);
+  const off = { alerts: { status: "off", run: "run-A", rules: [], active: [], recent: [] } };
+  const cases = [{}, { web: browser("granted") }, { web: browser("granted"), block: off }, { block: on },
+    { web: browser("default"), block: on }, { web: browser("denied"), block: on }, { web: browser("granted"), block: on, secure: false },
+    { web: browser("granted"), block: on, paused: true }, { web: browser("granted"), block: { alerts: [on.alerts] } }];
+  const faster = [];
+  for (const [idle, expected] of recorded) {
+    for (const options of cases) assert.deepEqual(await hiddenSession({ ...options, idle }), expected);
+    // With notifications on: never less often. An idle interval of 5 s or less, or none, leaves everything as it was.
+    const notified = await hiddenSession({ web: browser("granted"), block: on, idle });
+    if (idle > 5) faster.push([notified, expected]);
+    else assert.deepEqual(notified, expected);
+  }
+  assert.equal(faster.length, 2);
+  for (const [notified, expected] of faster) {
+    assert.deepEqual(notified.peeks.slice(0, 18), Array.from({ length: 18 }, (_, i) => 25856 + i * 5000));
+    assert.ok(notified.peeks.length > expected.peeks.length + 10);
+    assert.deepEqual(notified.words, expected.words, "it says the same on return");
+    assert.deepEqual(notified, faster[0][0], "one pace whatever the idle interval");
+  }
+});
+
+test("a hidden page with notifications on peeks every 5 s, wakes nothing, and asks as a viewer at once on return", async () => {
+  // Default intervals; a sampling interval above 5 s; shorter idle intervals.
+  for (const [interval, idle] of [[2000, 40000], [10000, 40000], [2000, 10000], [2000, 6000]]) {
+    const web = browser("granted");
+    const samples = [];
+    for (const permission of ["denied", "granted"]) {
+      web.Notification.permission = permission;
+      const server = idleServer({ interval, idle, after: Math.max(10000, 5 * interval) });
+      const reply = (now, options) => {
+        return { ...server.reply(now, options), ...alertsBlock() };
+      };
+      const app = await openIn(web, reply(0));
+      app.latency(5);
+      await runUntil(app, reply, 20000);
+      app.visibility(true);
+      const seen = app.requests.length;
+      const hour = 20000 + 3600 * 1000;
+      const last = app.requests.at(-1).at;
+      await runUntil(app, reply, hour);
+      const hidden = app.requests.slice(seen);
+      assert.ok(hidden.every(peeked), "every one carries the header of a peek");
+      if (permission === "granted") {
+        hidden.forEach((request, i) => assert.equal(request.at, last + (i + 1) * 5000));
+        assert.ok(hidden.length >= 719);
+      }
+      server.run(hour);
+      samples.push(server.starts.length);
+      app.visibility(false);
+      connected(app);
+      assert.ok(app.pollDelay() <= 250, "no debt after an hour of peeks");
+      await runUntil(app, reply, hour + 10 * interval);
+      const back = app.requests.filter(request => request.at >= hour);
+      assert.ok(back.length >= 9 && !back.some(peeked));
+      connected(app);
+    }
+    assert.equal(samples[0], samples[1], "the server sampled as often as with a page that peeks every idle interval");
+  }
+});
+
+test("the pace of a hidden page follows the permission, the pause and the server's alerts from one reply to the next", async () => {
+  const web = browser("default");
+  const storage = new Map();
+  const app = await watched(web, { storage, hidden: false });
+  const on = alertsBlock();
+  const send = (block, extra) => app.send(block, { sampling: { status: "ok", age_seconds: 0, idle_interval_seconds: 40 }, ...extra });
+  await send(on);
+  app.visibility(true);
+  assert.equal(app.pollDelay(), 40000);
+  const steps = [
+    ["granted", on, 5000], ["granted", alertsBlock([anAlert(1)]), 5000],
+    ["granted", { alerts: { status: "off", run: "run-A", rules: [], active: [], recent: [] } }, 40000], ["granted", on, 5000],
+    ["granted", {}, 40000], ["granted", on, 5000], ["denied", on, 40000], ["default", on, 40000], ["granted", on, 5000]
+  ];
+  for (const [permission, block, delay] of steps) {
+    web.Notification.permission = permission;
+    app.advance(app.pollAt() - app.now());
+    await send(block);
+    assert.equal(peeked(app.requests.at(-1)), true);
+    assert.equal(app.pollDelay(), delay, permission);
+  }
+  // A failure, an answer that is no frame, and a request that hangs keep the pace and stay a single chain.
+  for (const reply of [503, new Error("refused"), { schema: "other" }]) {
+    app.advance(5000);
+    await app.next(reply);
+    assert.equal(app.pollDelay(), 5000);
+  }
+  app.advance(5000);
+  const hanging = await app.begin(new Promise(() => {}));
+  assert.equal(app.expire(), 6000);
+  await hanging.done;
+  assert.equal(app.pollDelay(), 250);
+  app.advance(250);
+  await send(on);
+  assert.equal(app.pollDelay(), 5000);
+  // Paused on a visit: the next hidden time has the pace of 0.9.2, and the fast one again once it is resumed.
+  app.visibility(false);
+  await send(on);
+  app.$("notifyPause").click();
+  app.visibility(true);
+  assert.equal(app.pollDelay(), 40000);
+  app.visibility(false);
+  app.$("notifyPause").click();
+  app.visibility(true);
+  assert.equal(app.pollDelay(), 5000);
+  // Visible without the focus it is a viewer as ever.
+  app.focused(false);
+  app.visibility(false);
+  await send(on);
+  assert.equal(peeked(app.requests.at(-1)), false);
+  assert.ok(app.pollDelay() < 2500);
+  // A browser that refuses to show a notification ends the fast pace as well.
+  app.visibility(true);
+  web.broken = true;
+  app.advance(5000);
+  await send(alertsBlock([anAlert(9)]));
+  assert.equal(app.pollDelay(), 40000);
+  // The first frame of a tab opened in the background is asked for as in 0.9.2.
+  const late = await dashboard(new Error("not yet"), undefined, undefined, { Notification: browser("granted").Notification });
+  late.visibility(true);
+  assert.equal(late.pollDelay(), 2000);
+  late.advance(2000);
+  await late.next({ ...idlePaced(1), ...on });
+  assert.deepEqual(late.requests.map(peeked), [false, false]);
+  assert.equal(late.pollDelay(), 5000);
+});
+
+test("in a hidden tab an alert is a notification at most 5 s after the sample that has it", async () => {
+  const web = browser("granted");
+  const server = idleServer();
+  let began = Infinity;
+  const block = () => server.starts.at(-1) >= began ? alertsBlock([anAlert(1)]) : alertsBlock();
+  const base = Date.UTC(2001, 0, 1);
+  const reply = (now, options) => {
+    const data = { ...server.reply(now, options) };
+    const { alerts } = block();
+    alerts.active.forEach(alert => { alert.started_utc = new Date(base + began).toISOString(); });
+    return { ...data, alerts };
+  };
+  const app = await openIn(web, reply(0));
+  await runUntil(app, reply, 20000);
+  app.visibility(true);
+  await runUntil(app, reply, 100000);
+  // The server's own watch takes a sample between two idle ones.
+  began = 103000;
+  server.run(began);
+  server.starts.push(began);
+  while (!web.raised.length) {
+    assert.ok(app.pollAt() <= began + 40 + 5000);
+    await runUntil(app, reply, app.pollAt());
+  }
+  assert.deepEqual(raised(web), ["run-A:1"]);
+  assert.equal(app.title(), "(1) " + appTitle);
+});
+
+test("the document names every word beside the button, and says what the page asks for and what cannot be promised", async () => {
+  const guide = readFileSync(join(__dirname, "../docs/DASHBOARD.md"), "utf8");
+  const section = guide.split("\n## Alerts and notifications\n")[1].split("\n## ")[0];
+  const block = alertsBlock([anAlert(1), memoryAlert(2)]);
+  const words = async (permission, pause, broken = false) => {
+    const web = Object.assign(browser(permission), { broken });
+    const { $, title, next, visibility } = await openIn(web, sessionsFrame(1, [claudeRow()], {}, block));
+    if (broken) {
+      visibility(true);
+      await next(sessionsFrame(2, [claudeRow()], {}, alertsBlock([anAlert(1), memoryAlert(3)])));
+      visibility(false);
+    }
+    assert.ok(section.includes("**" + title() + "**"));
+    if (pause) $("notifyPause").click();
+    const button = $("notifyEnable").hidden ? $("notifyPause") : $("notifyEnable");
+    assert.ok(section.includes("**" + button.textContent + "**"), button.textContent);
+    return $("notifyState").textContent;
+  };
+  for (const state of [["default"], ["granted"], ["granted", true], ["denied"], ["granted", false, true]]) {
+    const text = (await words(...state)).split(". ")[0];
+    assert.ok(section.includes("\n| **" + text + "** | "), text);
+  }
+  const { $ } = await dashboard(sessionsFrame(1, [claudeRow()], {}, block));
+  assert.ok(section.includes("\n| **" + $("notifyState").textContent.split(": ")[0] + "** | "));
+  assert.match(asset("app.js"), /const notifyPeek = 5000;/);
+  assert.match(section, /asks every 5 seconds only while notifications are on, not paused, the server's alerts are on and the idle interval is longer than 5 seconds\./);
+  assert.match(section, /The permission belongs to the address with its port/);
+  assert.match(section, /Nothing arrives without an open dashboard tab in a running browser/);
+  assert.match(section, /can delay it to about a minute/);
+  // What stays on the screen, and which repeats notify. The tests on closing and on repeats show that the page does this.
+  assert.match(section, /and so does one for several alerts if an agent waits among them\./);
+  assert.match(section, /does not close one for several alerts, nor one from before you reloaded the page or the dashboard was restarted, nor any once the access code is refused/);
+  assert.match(section, /one that comes back within a minute of its end, except an agent's wait,/);
+  assert.match(section, /An agent's new wait raises a notification however soon it follows the last one/);
+});
+
+test("a notification that an agent waits is closed once its alert has ended, and by nothing else", async () => {
+  const web = browser("granted");
+  const app = await watched(web);
+  const closed = () => web.raised.map(note => note.closed ?? 0);
+  const ended = (id, changes) => anAlert(id, 0, { ended_utc: alertTime(30), ...changes });
+  const memory = memoryAlert(3), finished = ended(4, { rule: "finished", message: "claude has finished." });
+  await app.send(alertsBlock([anAlert(1), anAlert(2), memory]));
+  await app.send(alertsBlock([anAlert(1), anAlert(2), memory], [finished]));
+  assert.equal(web.raised.length, 4);
+  // Whatever is no word of the server on its alerts closes nothing.
+  const off = { alerts: { status: "off", run: "run-A", rules: [], active: [], recent: [] } };
+  for (const reply of [503, new Error("refused"), { schema: "other" }]) await app.next(reply);
+  for (const block of [{}, { alerts: null }, { alerts: [] }, off, alertsBlock([], [], { run: 7 }), alertsBlock([anAlert(1), anAlert(2), memory])]) {
+    await app.send(block);
+  }
+  assert.deepEqual(closed(), [0, 0, 0, 0]);
+  // One alert moves to the ended ones, the other vanishes. The others' notifications are left to the browser.
+  await app.send(alertsBlock([anAlert(2), memory], [ended(1)]));
+  assert.deepEqual(closed(), [1, 0, 0, 0]);
+  await app.send(alertsBlock([], [ended(1)]));
+  await app.send(alertsBlock([], [ended(1), ended(2)]));
+  assert.deepEqual(closed(), [1, 1, 0, 0]);
+  // Also while the tab is in use, paused, or no longer allowed to notify.
+  const before = [[() => app.visibility(false), () => app.visibility(true)],
+    [() => app.$("notifyPause").click(), () => app.$("notifyPause").click()],
+    [() => { web.Notification.permission = "denied"; }, () => { web.Notification.permission = "granted"; }]];
+  for (const [i, [change, back]] of before.entries()) {
+    await app.send(alertsBlock([anAlert(5 + i)]));
+    assert.equal(web.raised.length, 5 + i);
+    change();
+    await app.send(alertsBlock([anAlert(5 + i)]));
+    assert.equal(web.raised.at(-1).closed, undefined);
+    await app.send(alertsBlock());
+    assert.equal(web.raised.at(-1).closed, 1);
+    back();
+  }
+  // A click closes it; the end of its alert finds it closed.
+  await app.send(alertsBlock([anAlert(8)]));
+  web.raised.at(-1).onclick();
+  assert.equal(web.raised.at(-1).open, false);
+  const clicked = web.raised.at(-1);
+  await app.send(alertsBlock([], [ended(8)]));
+  assert.equal(clicked.closed, 1);
+  // A summary stays.
+  await app.send(alertsBlock([10, 11, 12, 13].map(id => anAlert(id))));
+  assert.match(web.raised.at(-1).options.body, /^4 new alerts/);
+  await app.send(alertsBlock());
+  assert.equal(web.raised.at(-1).open, true);
+});
+
+test("a new run of the server closes no notification, a refused code none, and a close that fails breaks nothing", async () => {
+  const web = browser("granted");
+  const app = await watched(web);
+  await app.send(alertsBlock([anAlert(1), anAlert(2)]));
+  await app.send(alertsBlock([], [], { run: "run-B" }));
+  await app.send(alertsBlock([anAlert(2)], [], { run: "run-B" }));
+  await app.send(alertsBlock([], [], { run: "run-B" }));
+  assert.deepEqual(web.raised.map(note => [note.options.tag, note.closed ?? 0]), [["run-A:1", 0], ["run-A:2", 0], ["run-B:2", 1]],
+    "the same ID in another run is another alert");
+  web.stuck = true;
+  await app.send(alertsBlock([anAlert(3), anAlert(4)], [], { run: "run-B" }));
+  await app.send(alertsBlock([], [], { run: "run-B" }));
+  assert.deepEqual(web.raised.slice(3).map(note => note.closed), [1, 1]);
+  await app.send(alertsBlock([], [], { run: "run-B" }));
+  assert.deepEqual(web.raised.slice(3).map(note => note.closed), [1, 1], "tried once");
+  await app.send(alertsBlock([anAlert(5)], [], { run: "run-B" }));
+  web.raised.at(-1).onclick();
+  app.visibility(false);
+  connected(app);
+  assert.equal(app.$("sessions").attrs["aria-pressed"], "true", "the click still opens the row's list");
+  app.visibility(true);
+  await app.send(alertsBlock([anAlert(5), anAlert(6)], [], { run: "run-B" }));
+  await app.next(401);
+  assert.equal(web.raised.at(-1).closed, undefined);
+});
+
+test("the page keeps at most 64 notifications to close; the oldest beyond that is dropped, not closed", async () => {
+  const web = browser("granted");
+  const app = await watched(web);
+  const first = n => Array.from({ length: n }, (_, i) => anAlert(i + 1));
+  for (let n = 3; n < 66; n += 3) await app.send(alertsBlock(first(n)));
+  await app.send(alertsBlock(first(64)));
+  assert.equal(web.raised.length, 64);
+  // The 65th pushes the first out of the server's list, which says nothing about it, and out of the page's.
+  await app.send(alertsBlock(first(65).slice(1)));
+  assert.equal(web.raised.length, 65);
+  assert.ok(web.raised.every(note => note.open));
+  await app.send(alertsBlock());
+  assert.deepEqual(web.raised.filter(note => note.open).map(note => note.options.tag), ["run-A:1"]);
+});
+
+test("events of kind alert are left out of the event list while the panel Alerts has them, and only then", async () => {
+  const event = (id, kind, message) => ({ id: String(id), kind, message, severity: "warning", scope_id: claudeRow().id,
+    timestamp_utc: alertTime(id) });
+  const events = [event(1, "session", "Session started."), event(2, "alert", waitingText), event(3, "job", "Job j1 failed."),
+    event(4, "alert", "Ended: " + waitingText), { ...event(5, "", "An event without a kind."), kind: undefined }];
+  const listed = ({ $ }) => $("events").children.map(item => item.children[1].firstChild.textContent);
+  const all = events.map(e => e.message).reverse();
+  const others = events.filter(e => e.kind !== "alert").map(e => e.message).reverse();
+  const sample = (n, block, more = events) => sessionsFrame(n, [claudeRow()], {}, { ...block, events: more });
+  const block = alertsBlock([anAlert(1)]);
+  const off = { alerts: { ...block.alerts, status: "off" } };
+  const older = await dashboard(sample(1, {}));
+  assert.deepEqual(listed(older), all);
+  for (const without of [off, { alerts: null }, { alerts: "on" }, { alerts: [block.alerts] }, { alerts: { ...block.alerts, status: "On" } }]) {
+    assert.equal((await dashboard(sample(1, without))).page(), older.page(), "exactly as from an older server");
+  }
+  const app = await dashboard(sample(1, block));
+  assert.deepEqual(listed(app), others);
+  assert.deepEqual(alertLines(app.$, "activeAlerts").map(([, text]) => text), [waitingText]);
+  // Each sample is judged by its own block, also when an earlier one is inspected.
+  await app.next(sample(2, off));
+  assert.deepEqual(listed(app), all);
+  await app.next(sample(3, block));
+  assert.deepEqual(listed(app), others);
+  app.$("history").scrub(1);
+  assert.deepEqual(listed(app), all);
+  app.$("freeze").click();
+  // Alert events take no place among the latest 50, and alone they leave the list empty.
+  const many = Array.from({ length: 96 }, (_, i) => event(10 + i, i % 2 ? "alert" : "job", "Event " + i));
+  await app.next(sample(4, block, many));
+  assert.equal(listed(app).length, 48);
+  assert.equal(app.$("eventNote").textContent, "Sessions and jobs · Local time");
+  await app.next(sample(5, block, [event(200, "alert", waitingText)]));
+  assert.deepEqual(listed(app), []);
+  assert.equal(app.$("noEvents").hidden, false);
+});
+
+test("a waiting notification is closed by what the server says ended, not by an alert's absence from a full list", async () => {
+  const web = browser("granted");
+  const app = await watched(web);
+  const range = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => anAlert(from + i));
+  const over = id => anAlert(id, 0, { ended_utc: alertTime(1) });
+  // 65 agents wait; the server sends the 64 that began last. The first one's notification stands alone, the others share one.
+  await app.send(alertsBlock([anAlert(1)]));
+  const first = web.raised[0];
+  await app.send(alertsBlock(range(2, 65)));
+  assert.deepEqual(raised(web), ["run-A:1", "run-A:65"]);
+  assert.match(web.raised[1].options.body, /^64 new alerts/);
+  await app.send(alertsBlock(range(2, 65), [over(66)]));
+  // A full list stays full if the page cannot show one of its entries.
+  for (const entry of [{ id: 2 }, null, "x"]) await app.send(alertsBlock([entry, ...range(3, 65)]));
+  assert.equal(first.closed, undefined);
+  await app.send(alertsBlock(range(3, 65)));
+  assert.equal(first.closed, 1, "63 are all there are, and it is not among them");
+  // Listed as ended: closed whatever the number of active ones.
+  await app.send(alertsBlock([anAlert(70)]));
+  const second = web.raised.at(-1);
+  assert.equal(second.options.tag, "run-A:70");
+  await app.send(alertsBlock(range(2, 65)));
+  assert.equal(second.closed, undefined);
+  await app.send(alertsBlock(range(2, 65), [over(69), over(70)]));
+  assert.equal(second.closed, 1);
+  // Still active by its ID, although the page cannot show the entry; also if it is listed as ended too.
+  await app.send(alertsBlock([anAlert(80)]));
+  const third = web.raised.at(-1);
+  assert.equal(third.options.tag, "run-A:80");
+  for (const entry of [{ id: 80 }, anAlert(80, 0, { message: "" }), anAlert(80, 0, { message: null }), anAlert(80, 0, { message: "\u0007 " })]) {
+    await app.send(alertsBlock([entry]));
+    assert.equal(app.title(), appTitle, "not shown");
+    await app.send(alertsBlock([entry], [over(80)]));
+  }
+  // No list of active alerts says nothing about them.
+  for (const active of [null, {}, "none"]) await app.send(alertsBlock(active));
+  assert.equal(third.closed, undefined);
+  await app.send(alertsBlock([anAlert("80")]));
+  assert.equal(third.closed, 1, "an ID of the wrong type is none");
+  await app.send(alertsBlock([anAlert(81)]));
+  await app.send(alertsBlock(null, [{ id: 81 }]));
+  assert.equal(web.raised.at(-1).closed, 1);
+});
+
+test("a wait that was over before the page heard of it raises nothing and does not count towards a summary", async () => {
+  const web = browser("granted");
+  const app = await watched(web);
+  const over = (id, changes) => anAlert(id, 0, { ended_utc: alertTime(1), ...changes });
+  await app.send(alertsBlock([], [over(1)]));
+  assert.deepEqual(raised(web), []);
+  assert.equal(kept(app).seen, 1, "it counts as seen");
+  app.visibility(false);
+  assert.deepEqual(alertLines(app.$, "recentAlerts").map(([, text]) => text), [waitingText], "and is listed");
+  app.visibility(true);
+  // First seen while the agent waits: raised, and closed when the wait ends.
+  await app.send(alertsBlock([anAlert(2)], [over(1)]));
+  assert.deepEqual(raised(web), ["run-A:2"]);
+  assert.equal(web.raised[0].closed, undefined);
+  await app.send(alertsBlock([], [over(2), over(1)]));
+  assert.deepEqual([web.raised.length, web.raised[0].closed], [1, 1]);
+  // Four new alerts, two of them waits already over: two notifications and no summary.
+  await app.send(alertsBlock([anAlert(3), memoryAlert(4)], [over(6), over(5)]));
+  assert.deepEqual(raised(web).slice(1), ["run-A:3", "run-A:4"]);
+  // Seven of which four are left: the summary names four, and stays on the screen only for an agent that still waits.
+  const memory = [7, 8, 9, 10].map(id => memoryAlert(id));
+  await app.send(alertsBlock(memory, [over(13), over(12), over(11)]));
+  assert.deepEqual({ ...web.raised.at(-1).options }, { body: "4 new alerts. The dashboard lists them.", tag: "run-A:10", requireInteraction: false });
+  assert.equal(kept(app).seen, 13);
+  // The other rules notify also when they ended before the page heard of them; "finished" and "job" are born that way.
+  for (const [i, rule] of ["finished", "job", "memory"].entries()) {
+    await app.send(alertsBlock([], [over(20 + i, { rule })]));
+    assert.equal(raised(web).at(-1), "run-A:" + (20 + i));
+  }
+  assert.equal(web.raised.length, 7);
+});
+
+test("an agent's new wait notifies also as a repeat, since the notification of the wait before it is closed", async () => {
+  const again = (id, at, changes) => anAlert(id, at, { repeat: true, ...changes });
+  const over = (id, at, end, changes) => anAlert(id, at, { ended_utc: alertTime(end), ...changes });
+  // A prompt is answered and the next one comes 30 s later. Or the page hears of the end and the new begin at once.
+  for (const between of [[alertsBlock([], [over(1, 5, 60)])], []]) {
+    const web = browser("granted");
+    const app = await watched(web);
+    app.advance(5000);
+    await app.send(alertsBlock([anAlert(1, 5)]));
+    app.advance(55000);
+    for (const block of between) await app.send(block);
+    app.advance(30000);
+    // Nobody answers this one.
+    for (let i = 0; i < 100; i++) {
+      await app.send(alertsBlock([again(2, 90)], [over(1, 5, 60)]));
+      app.advance(5000);
+    }
+    assert.deepEqual(web.raised.map(note => [note.options.tag, note.open, note.closed ?? 0]), [["run-A:1", false, 1], ["run-A:2", true, 0]]);
+    assert.deepEqual({ ...web.raised[1].options }, { body: waitingText, tag: "run-A:2", requireInteraction: true });
+    await app.send(alertsBlock([], [over(2, 90, 600, { repeat: true }), over(1, 5, 60)]));
+    assert.deepEqual([web.raised.length, web.raised[1].closed], [2, 1], "and it is closed like any other");
+  }
+  const web = browser("granted");
+  const app = await watched(web);
+  // Not one that is over already, and no other rule.
+  await app.send(alertsBlock([], [over(1, 0, 1, { repeat: true })]));
+  await app.send(alertsBlock([memoryAlert(2, 0, { repeat: true })], ["finished", "job", "swap", "a rule of a later version"].map((rule, i) =>
+    over(3 + i, 0, 0, { rule, repeat: true }))));
+  assert.deepEqual(raised(web), []);
+  assert.equal(kept(app).seen, 6);
+  // It counts towards a summary.
+  await app.send(alertsBlock([memoryAlert(7), memoryAlert(8), again(9), memoryAlert(10), memoryAlert(11, 0, { repeat: true })]));
+  assert.deepEqual(web.raised.map(({ options }) => ({ ...options })),
+    [{ body: "4 new alerts. The dashboard lists them.", tag: "run-A:10", requireInteraction: true }]);
+  // Otherwise it goes like any wait: silent while somebody looks, and if it began more than 60 s before the page was loaded.
+  app.visibility(false);
+  await app.send(alertsBlock([again(12)]));
+  app.visibility(true);
+  await app.send(alertsBlock([again(12), again(13, -61)]));
+  assert.equal(web.raised.length, 1);
 });

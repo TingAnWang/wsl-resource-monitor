@@ -8,7 +8,7 @@ import sys
 import unittest
 from unittest import mock
 
-from delta_resource import cli, dashboard, process_monitor, session_cache, session_monitor
+from wsl_resource import cli, dashboard, process_monitor, session_cache, session_monitor
 
 if __package__:
     from . import test_session_monitor as session_fixture
@@ -347,7 +347,7 @@ class ProcessDashboardTests(unittest.TestCase):
         sampler = self.sampler("auto")
         sampler.sample()
         frame = sampler.read()
-        self.orca.assert_called_once_with(None, metadata=BUNDLE, roots=sampler._metadata.roots)
+        self.orca.assert_called_once_with(None, metadata=BUNDLE, roots=sampler._metadata.roots, states={})
         self.fetch.assert_called_once_with(None, optional=True, seconds=5.0, compile_cache=True,
                                            owner=sampler._metadata._owner)
         self.assertEqual(tuple(len(frame[k]) for k in ("jobs", "sessions", "processes")), (1, 1, 1))

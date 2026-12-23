@@ -10,7 +10,7 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
-from delta_resource import backend, dashboard, records
+from wsl_resource import backend, dashboard, records
 
 
 BOOT = "00000000-1111-2222-3333-444444444444"

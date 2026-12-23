@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from delta_resource import dashboard, gpu_stream, monitor, sampling
+from wsl_resource import dashboard, gpu_stream, monitor, sampling
 
 if __package__:
     from . import test_sampling_backoff as backoff

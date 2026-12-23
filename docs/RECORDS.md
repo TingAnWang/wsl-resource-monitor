@@ -72,7 +72,7 @@ Use the existing receipt to retry report publication after checking the job dire
 
 ```python
 import json
-from delta_resource.records import RunRecord, default_state_dir
+from wsl_resource.records import RunRecord, default_state_dir
 
 record = RunRecord.open(default_state_dir(), job_id)
 receipt = json.loads((record.directory / "receipt.json").read_bytes())
@@ -86,7 +86,7 @@ The lookup table supports searches for reported outcomes and children of an assi
 ```python
 from contextlib import closing
 import sqlite3
-from delta_resource.records import default_state_dir, rebuild_index
+from wsl_resource.records import default_state_dir, rebuild_index
 
 path = rebuild_index(default_state_dir()).absolute()
 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:

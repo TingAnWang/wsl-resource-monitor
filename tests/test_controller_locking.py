@@ -17,14 +17,14 @@ import time
 import unittest
 from unittest import mock
 
-from delta_resource import backend, cli, records, runner
+from wsl_resource import backend, cli, records, runner
 
 TREE = Path(__file__).resolve().parents[1]
 REAL_RELEASE = backend.release_idle_slice
 # A launcher in its own process: it creates the job's control file and keeps holding it
 # (before payload release) or lets it go and lives on (after payload release).
 LAUNCHER = ("import sys, time; sys.path.insert(0, sys.argv[3]); from pathlib import Path; "
-            "from delta_resource import backend; backend.RUNTIME = Path(sys.argv[1]); "
+            "from wsl_resource import backend; backend.RUNTIME = Path(sys.argv[1]); "
             "lock = backend.control_lock(sys.argv[2], create=True); lock.__enter__(); "
             "print('held', flush=True); "
             "sys.argv[4] == 'after' and (lock.__exit__(None, None, None), print('released', flush=True)); "
@@ -357,7 +357,7 @@ class MixedVersionAndRecoveryTests(_Fixture):
         # live process, so it stays for the closeout.
         job = self.make()
         code = ("import sys, time; sys.path.insert(0, sys.argv[3]); from pathlib import Path; "
-                "from delta_resource import backend; "
+                "from wsl_resource import backend; "
                 "backend.RUNTIME = Path(sys.argv[1]); "
                 "lock = backend.control_lock(sys.argv[2]); lock.__enter__(); "
                 "print('held', flush=True); time.sleep(30)")

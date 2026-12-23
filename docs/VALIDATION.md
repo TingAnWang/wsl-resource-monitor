@@ -1,5 +1,158 @@
 # WSL Resource Monitor validation
 
+## 0.10.0 release status
+
+**1,197 tests passed and 15 optional tests were skipped** out of 1,212 in the offline suite on 2026-12-23, on one WSL 2 laptop with 16 logical CPUs. The skips are 5 bounded systemd probes, 1 live process-census check and 9 live scenario tests. The page tests, run in Node, passed 170 of 170. The three compatibility tests among them, which show the server's frames to a page, also passed with the unchanged page of 0.9.2. With `WSL_RESOURCE_LIVE_TESTS=1`, the 17 tests in `tests.test_core` passed. They start real bounded jobs, including the 5 probes, and left no service unit behind.
+
+The table names the commit of the development repository for each run.
+
+| Commit | State of the code | Check | Result |
+| --- | --- | --- | --- |
+| `b3f430b` | The new folder name, after review | Offline suite, page tests | 952 run, 15 skipped, none failed; 124 of 124 |
+| `9e5a357` | With the state an agent reports, after review | Offline suite, page tests | 1,018 run, 15 skipped, none failed; 138 of 138 |
+| `2403627` | With the alerts on the page, after review | Offline suite, page tests | 1,018 run, 15 skipped, none failed; 170 of 170 |
+| `04b91e0` | With the installer that replaces older versions, after review | Offline suite, page tests | 1,041 run, 15 skipped, none failed; 170 of 170 |
+| `68c983e` | With the alerts of the server, after review: the whole program | Offline suite, page tests | 1,212 run, 15 skipped, none failed; 170 of 170 |
+| `7effd80` | All documents except this section; the program is that of `68c983e` | Offline suite, page tests, live job tests | 1,212 run, 15 skipped, none failed; 170 of 170; 17 of 17 |
+
+One run after two parts were put together failed. On `ad19cc9`, 1 of 1,156 tests failed: a page test used the server's frames as frames without alerts, and they now carry them. Commit `8716ebd` changed the input of that test, and the suite passed.
+
+All eleven upgrade checks are part of the last run. Each one installs the published archive of an older version and writes records with it. For the ten versions from 0.3.0 to 0.9.2, 0.10.0 then replaced the installation and, installed anew, removed it. For 0.2.0 it refused to remove it and installed itself beside it. In all eleven, the old way worked as well: that version's own uninstaller first, then the installer of 0.10.0. The records were unchanged each time.
+
+### Release archive
+
+Two trial builds of `wsl-resource-0.10.0.tar.gz` (92 files) from `7effd80` were byte-identical, together with their checksum and manifest files. Every file matched the manifest, and none of the 329 relative links in the archive's 14 Markdown files was broken, section links included. Compared with 0.9.2, the folder `delta_resource` is now `wsl_resource`, and the archive adds four files: `wsl_resource/agent_state.py`, `wsl_resource/alerts.py` and their tests. It removes none. The published checksum file identifies the archive.
+
+The archive built from the release commit was then checked.
+
+- **Build.** Two more builds were byte-identical, together with their checksum and manifest files. The archive matched its checksum file. After extraction all 91 entries of `MANIFEST.sha256` matched, and so did the 92 entries of the manifest file that is published beside the archive. None of the 334 relative links in its 14 Markdown files was broken.
+- **Installation.** Installed from the extracted archive into a temporary prefix, with a temporary home, state and cache directory, the command printed `0.10.0`. `doctor` ended with exit 0, showed the GPU with its memory, printed its Sessions line and passed its control preflight. The tests shipped in the archive passed there: 1,196 run, 41 skipped, none failed, and the page tests 167 of 167. The archive leaves out one review-time installer test file, so its suite is 16 tests smaller than the development suite. Of the skipped tests, 21 need the archives of older versions, which the next check supplies. Removal with `install.py --uninstall` left no file below the prefix, only its empty `bin` and `lib` directories.
+- **Upgrades.** In a copy of the published layout, which is the archive's files, the README with its download links and `downloads/` with the archives of 0.2.0 through 0.10.0, the suite passed with 1,196 run and 20 skipped. All eleven upgrade checks ran there and passed: from each of 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.7.0, 0.7.1, 0.8.0, 0.9.0, 0.9.1 and 0.9.2 to 0.10.0, with that version's own uninstaller and its records kept. So did the nine other tests of the new installer against installations of earlier versions, among them the two in which it replaces and removes each of them by itself.
+- **The page.** The installed command was started on spare ports and its page loaded in headless Chromium. With the default sources the header read "Live · Connected", and a running Claude Code session was one verified Orca row. With `--session-sources claude,process-tree` it was one verified agent-record row. Both rows began with **◐ Background commands** and the time: the session's turn had ended, and commands it had started still ran. Opened without an access code, and with a code the dashboard did not know, the page showed the matching text under **Access required** and kept no code in the address bar. After the complete link was put into the same tab, it connected. With its window minimized for 100 seconds, the page sent 2 requests, both with the header `Dashboard-Peek: 1` and 41 seconds apart. When the window was shown again, it sent a normal request within 0.1 seconds, and the header read "Live · Connected". With `--alert memory=1/1` the list **Alerts** showed "The machine is short of memory." and the tab's title began with "(1)". With the default rules the list said "No alerts.", and with `--alerts off` there was no list. The headless browser refuses notifications, and the page said that they are blocked. No run raised a script error.
+
+### Independent review
+
+Five parts of the change had an independent review. Four of them had a second one after the repairs; the repairs to the installer were read and tested without one. How the page shows an agent's state had tests, but no review of its own. Each review also made small deliberate changes to the code, called mutations, and counted how many of them a test caught. The histories, records and frames named here were made up by programs, not taken from real sessions.
+
+**The new folder name.** The review found that a controlled job loses its result when the source tree it was started from is replaced while it runs. The program was not changed for this. The [installation guide](INSTALL_WSL.md#controlled-jobs-during-an-upgrade) now says to let such jobs finish first. The review also found one misleading message of the installer, which was repaired, and gaps in the tests.
+
+- **Compared with 0.9.2:** help texts, refusals and simple commands were equal apart from the version. One frame of 906 lines was equal except for the time and the dashboard's own CPU time and memory.
+- **Records** of a job and of sessions, written by versions before 0.10.0, read the same in 0.9.2 and in the renamed program.
+- **Mutations.** The tests caught 10 of 14 at first. New tests catch 3 more, and the last changes only the wording of one message. Of 4 made on the repair, 3 are caught, and the other makes no difference.
+
+**The state an agent reports.** The review found no wrong row, identity or record. It found one course in which the row showed `busy` although Orca had said later that the agent waits. The newer word now wins.
+
+- **Compared with the program before it:** 1,000 random histories with 11,000 lines of output were equal except for the state itself.
+- **The rule for the newer word** was the same as a separately written one in 72,072 combinations.
+- **Hostile records:** 1,452 altered session records caused no error, and none of their text got into any output.
+- **Mutations.** The tests caught 18 of 29 at first. New tests catch 8 more, and the other 3 make no difference that can be observed. Of 21 on the later rule, 20 are caught, and the last makes no difference.
+
+**Alerts on the page.** The review found one course in which an agent waited again within a minute and no notification was on the screen. A new wait now raises its own.
+
+- **Compared with the page of 0.9.2:** without permission for notifications, or without alerts, 379,314 requests in 1,030 pairs of sessions were equal in time and content.
+- **Notifications:** in 260 random histories of half an hour, 7,486 notifications were raised and 1,462 closed as a separately written model expects. After the repair, 90 more histories with 2,511 notifications agreed too.
+- **Hostile values:** 8,865 altered lists of alerts put nothing but text on the page and into the notifications.
+- **Mutations.** The tests caught 32 of 35 at first. A new test catches one more, and the other 2 make no difference that can be observed. All 16 made after the repair were caught.
+
+**The installer.** The review ran it over real installations made by the installers of the ten versions from 0.3.0 to 0.9.2, and found nothing wrong in a normal upgrade. It found that `--uninstall` could remove a file that was changed while it asked for running jobs; it now checks the installation a second time. One gap is left, as in 0.9.2: if another program of the same user puts a link in the place of a program folder in the instant after the last check, files with the same names at the link's target can be removed.
+
+- **What is removed:** in 44 runs, exactly the files that the old version had installed.
+- **Refusals:** in 5,842 cases, nearly all of them altered installations, each installed over and uninstalled, no refusal changed anything.
+- **Failures and interruptions:** when replacing was stopped by an error, an interrupt or a sudden end at thousands of points, one complete installation was left each time. An interrupted `--uninstall` can leave a folder without a command.
+- **Mutations.** The tests caught 33 of 36 at first. New tests catch 2 more. The last only decides whether files that are already gone are passed over.
+
+**Alerts on the server.** The review found four faults: an agent inside Orca gave two alerts or none when Orca had trouble, a full terminal could stop the dashboard, an alert that began during an internal failure was never told, and a job that failed while the jobs could not be listed gave no alert. All four were repaired. For a terminal of another user the second one remains, see [Limits](../DISTRIBUTION_README.md#limits). The second review found one fault in the repairs, which was repaired as well, and a click that selects nothing, which is described under the limits.
+
+- **The rules** agreed with a separately written model in 4,000 random histories with 53,460 alerts.
+- **Compared with the program before it:** with `--alerts off`, 17,819 frames were equal except for the key `alerts`, and so were the times of all samples.
+- **Hostile values:** 8,000 altered frames caused no error, and no foreign text got into a sentence.
+- **Mutations.** The tests caught 19 of 24 at first. New tests catch 3 more, and no difference was found for the other 2. All 23 made on the repairs were caught.
+
+### Live checks
+
+These checks ran on the development laptop, from the source tree, with the page in headless Chromium.
+
+- **The state of a real agent.** Before the alerts were added, the page and `sessions status` were run while a Claude Code session worked inside Orca. The session's row began with **● Busy** and the time, once as an Orca row and once, with `--session-sources claude,process-tree`, as an agent-record row. The column `STATE` said `busy`. The header read "Live · Connected", and the page raised no script error.
+- **An alert.** On `68c983e` the dashboard was started with `--alert memory=1/1`, a limit that every machine exceeds. Its terminal printed the four start-up lines and then one line for the alert. The page showed the alert in its list and "(1)" in the tab's title. With the default rules the list said "No alerts.", and with `--alerts off` there was no list.
+- **An agent that finished its turn, while nobody looked.** The dashboard of `3ab2525`, whose program is that of the release, ran on a spare port with the default rules and an empty state directory. It was read only with marked requests, which do not wake it. A Claude Code session inside Orca worked for two minutes and then ended its turn while a command it had started still ran. Three seconds later the dashboard's terminal printed one line that named the agent and said that it has finished its turn. The frame of that moment was taken early, because the agent's record had changed. It showed the row as `background` and the alert among the recent ones.
+- **An agent that waited, while nobody looked.** In the same way, the session asked its user a question in a dialog. Its record said `waiting` at once. Fifteen seconds after the dialog opened, the terminal printed one line that named the agent and said that it is waiting, and the frame of that moment showed the alert as active. The dialog stayed open for 20 minutes. The dashboard was stopped after five, with the alert still active.
+- **Notifications in a real browser.** By hand, once, in Chrome on Windows. The dashboard of `8697da7`, whose program is that of the release, was started from the source tree with `--alert memory=1/60` and an empty state directory. Its page was opened in Chrome and notifications were allowed with the button. The page then read **Notifications on**. One minute after the start, a notification said that the machine is short of memory, and the page listed the alert. Four minutes later, with another window in front, a Claude Code session inside Orca asked its user a question in a dialog that stayed open for 50 seconds. A notification said that the agent is waiting, and it stayed on the screen. The two notifications are the report of the person at the screen. No time was measured.
+- **The words Claude Code writes.** The session record of one running Claude Code 2.1.354 was watched for eleven and a half hours. It changed 35 times between `busy` and `shell`, and said nothing else. `shell` came a few seconds after a turn had ended while commands started by the session still ran. While background agents of the session still worked after a turn, the record stayed `busy`, once for almost six hours. The alert `finished` therefore does not come while they work. In the watch that followed, the record said `waiting` for as long as the question dialog above was open.
+
+### Measurements
+
+The cost was measured on 2026-12-23 between 05:42 and 07:37 on the development laptop, which was otherwise idle. Version 0.10.0 at `68c983e`, whose program is that of the release, was compared with the published 0.9.2. Each run started a dashboard of its own with the default options and an empty state directory. 40 to 46 processes and one agent session were listed. The client was a script that asks as the page does. CPU is in milliseconds per second of wall time: 10 ms/s is 1% of one logical CPU.
+
+**One dashboard at a time.** The versions took turns, with three runs each. A run lasted 120 seconds with a visible page and 240 seconds otherwise, after 12 and 70 seconds of warm-up. The figures are means, with the single runs in brackets.
+
+| Who looks | Figure | 0.9.2 | 0.10.0 |
+| --- | --- | ---: | ---: |
+| No page | Total | 3.78 (3.83, 3.79, 3.71) | 3.79 (3.88, 3.71, 3.79) |
+| | Dashboard process | 0.62 (0.62, 0.62, 0.62) | 0.71 (0.71, 0.71, 0.71) |
+| | GPU reader | 0.58 (0.54, 0.62, 0.58) | 0.60 (0.58, 0.58, 0.62) |
+| | Queries to Orca | 2.57 (2.67, 2.54, 2.50) | 2.49 (2.58, 2.42, 2.46) |
+| | Samples a minute | 1.50 (1.50, 1.50, 1.50) | 1.75 (1.50, 2.25, 1.50) |
+| | Memory in MiB | 26.6 (26.6, 26.5, 26.6) | 26.7 (26.7, 26.6, 26.8) |
+| A hidden tab, a request every 40 seconds | Total | 3.69 (3.54, 3.71, 3.83) | 3.81 (3.75, 3.83, 3.83) |
+| | Dashboard process | 0.64 (0.62, 0.62, 0.67) | 0.75 (0.71, 0.75, 0.79) |
+| | GPU reader | 0.60 (0.58, 0.58, 0.62) | 0.56 (0.58, 0.54, 0.54) |
+| | Queries to Orca | 2.46 (2.33, 2.50, 2.54) | 2.50 (2.46, 2.54, 2.50) |
+| | Memory in MiB | 26.5 (26.5, 26.5, 26.5) | 26.8 (26.9, 26.7, 26.7) |
+| A visible page, a request every 2 seconds | Total | 9.50 (8.88, 9.05, 10.56) | 10.78 (10.73, 10.89, 10.71) |
+| | Dashboard process | 2.88 (2.74, 2.57, 3.33) | 3.30 (3.41, 3.33, 3.16) |
+| | GPU reader | 0.53 (0.50, 0.50, 0.58) | 0.50 (0.50, 0.50, 0.50) |
+| | Queries to Orca | 6.09 (5.65, 5.98, 6.65) | 6.98 (6.82, 7.07, 7.06) |
+| | Memory in MiB | 26.6 (26.6, 26.5, 26.8) | 26.8 (26.7, 26.9, 26.8) |
+
+Three more runs of 0.10.0 alone, 240 seconds each, asked every 5 seconds, as a hidden page does with notifications on. The total was 3.79 (3.71, 3.79, 3.88) and the dashboard process 0.82 (0.83, 0.75, 0.88). The 48 requests of a run brought 7, 7 and 8 new frames, at 1.50, 1.50 and 1.65 samples a minute.
+
+**Both dashboards at the same moments.** With a visible page, the runs above showed a higher total for 0.10.0, 10.78 against 9.50, mostly in the queries to Orca, which are other programs. To see whether the version was the cause, both dashboards were run side by side, each with a client of its own, so that both met the same conditions.
+
+| Rounds | Total, 0.9.2 | Total, 0.10.0 | Mean difference | 0.10.0 higher in |
+| --- | ---: | ---: | ---: | ---: |
+| 3 of 120 seconds | 10.07 (9.72 to 10.36) | 10.06 (9.89 to 10.33) | -0.01 | 1 of 3 |
+| 10 of 60 seconds | 9.79 (9.12 to 10.47) | 10.15 (8.61 to 11.13) | +0.36 | 8 of 10 |
+| All 13, weighted by length | 9.90 | 10.12 | +0.22 | 9 of 13 |
+
+These rounds did not confirm the difference of the first runs. They do not show that there is none either. From the spread of the 13 rounds, a difference of up to about 0.6 ms/s cannot be excluded.
+
+**Where the new code takes its time.** In a profile of 36 samples of each version with a visible page, one sample took 8.31 ms in 0.9.2 and 9.10 ms in 0.10.0. The profiler slows both. The new code took about 0.09 ms of that: 0.074 ms to judge the alerts, 0.009 ms to look up the agent's record and 0.008 ms to choose between Orca's word and the record. Both versions asked Orca equally often. The largest single difference, 0.34 ms, was in code that both versions share.
+
+**Statuses.** No run failed, and every request was answered with a frame.
+
+- **With a visible page,** every frame read `ok` in both versions, except two of 0.10.0 whose GPU reading was `partial`.
+- **With a hidden tab that asked every 40 seconds,** `session_sampling` read `partial` in 6 of 18 replies, in both versions alike. While nobody looks, the Orca data is refreshed every 80 seconds and reported as out of date after 60.
+- **With a request every 5 seconds,** it read `partial` in 56 of 144 replies. Most of these replies repeat a frame.
+
+### Not checked for 0.10.0
+
+- An agent that was idle, and a wait of another kind than a question dialog of Claude Code, such as a request for a permission. The alert `finished` of a real agent was seen in the dashboard's terminal and frames, not on the page. The alert `waiting` of a real agent was seen there and as one notification, not in the page's list.
+- Of a real notification: the click on it, how long it stays, that the page closes it when the wait is over, two tabs with the same alert, **Do not disturb**, and any browser other than Chrome on Windows. The automated checks use a headless browser, which refuses notifications, so there the page was tested against a stand-in.
+- Whether Chrome on Windows slows the requests of a page that has been hidden for more than five minutes. Headless Chromium did not, in eleven minutes with the page of 0.9.2 and a request every 10 or 40 seconds.
+- Sleep and resume of the laptop. Jumps of the clock were checked on simulated clocks only.
+- A terminal that belongs to another user, and a terminal window that really stops reading.
+- The cost with many processes, with more than one agent session, with a busy GPU and with a real browser. 0.9.2 was measured with 3,500 extra processes.
+- The alerts `swap`, `gpu-memory` and `session-memory`, and an alert about a real failed job, on a running dashboard.
+- A machine without Orca installed, a running Codex, processes of Gemini CLI, opencode and Antigravity CLI, and containers. The limits stated for [0.9.0](#not-checked-for-090) still apply.
+- A real screen reader, and browsers other than headless Chromium.
+- The live process-census check, the opt-in live scenario suite (`WSL_RESOURCE_SCENARIO_TESTS=1`, which includes a deliberate out-of-memory job), the installed real limit tests and a GPU workload.
+
+Other machines, other WSL kernels and other NVIDIA drivers remain unverified.
+
+### Check the dashboard without starting a job
+
+1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.10.0`. Read the preflight and open the private dashboard link. The process-only example keeps Orca disabled.
+2. In **Live**, compare [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) with the host cards at the same frame. Missing measurements should appear as gaps or dashes. Zero readings should remain visible. Filter the process list down to no matches. Overall history should continue updating.
+3. If GPU readings are available, check that the GPU status says **stream mode** and compare the reading time (**Query started**) with the host frame. In stream mode that time is when the reading arrived. A [GPU reading](DASHBOARD.md#gpu-history) can first appear in a later frame. A cached card should retain the earlier time without adding another chart point. An unsupported sensor can show a dash while another sensor reports zero.
+4. Clear the filter, select a process and use **Inspect** to pause at an earlier frame. Sort the rows, change pages if available and select another process. The overall and GPU samples should stay pinned. Collapse both panels, switch browser tabs and return. Expand the panels. The paused frame should still be selected. Choose **Resume** to see current readings. If GPU telemetry is unavailable, the other charts should still work.
+5. Under **Workloads**, choose **Sessions**, as in the [runbook](RUNBOOK.md#see-agent-sessions-without-orca). With an agent such as Claude Code running, its row should appear once it has run for 3 seconds, and its second line should begin with the [state it reports](DASHBOARD.md#read-the-session-list), such as **● Busy**, and name its source and terminal. The summary below the status line should list Orca as off. Grey notes need no action; amber should appear only for a failure.
+6. With Orca available, try the [two-second base and six-second Orca example](DASHBOARD.md#orca-sampling-and-freshness) with `--port 0` for a separate dashboard on a free port. Watch the Orca observation time and age over several frames. The same cached observation should contribute only one history point. If the GPU or Orca is unavailable, check its [age and retry status](DASHBOARD.md#when-gpu-or-orca-readings-fail) while other readings update. Pause and resume to compare the frozen and live countdowns. Check for a gap across the outage. Do not interrupt a working driver or agent to force a failure.
+7. Resume the live view, leave the dashboard's tab in the background for two minutes and come back. The header should read **Live** within a few seconds. With Orca, the first sample can read **Live · Partial**. The charts should show the time in the background as two or three single points. A browser that slows its background tabs can leave fewer. See [hidden tabs](DASHBOARD.md#hidden-tabs-and-collapsed-charts).
+8. Start another dashboard with `--port 0 --alert memory=1/60`. Practically every machine uses more than 1% of its memory, so this gives an alert one minute after the start. Within that minute open the link, click **Enable notifications**, allow them and switch to another window. After the minute the terminal should print one line for the alert, and a notification should say that the machine is short of memory. On the page, the list **Alerts** should show the alert, and the tab's title should begin with **(1)**. See [alerts and notifications](DASHBOARD.md#alerts-and-notifications).
+9. On a fresh server, open **Simulation** and inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and check that simulated points stay separate. Stop only your test dashboards with Ctrl-C when finished. Ctrl-C can take up to about two and a half seconds, mostly while the GPU query ends.
+
+These checks require no controlled jobs, GPU workload or system changes.
+
 ## 0.9.2 release status
 
 **914 tests passed and 23 optional tests were skipped** out of 937 in the offline suite on 2026-12-22, on one WSL 2 laptop with 16 logical CPUs. The skips are 8 upgrade checks that need the published archives of 0.2.0 through 0.8.0, 5 bounded systemd probes, 1 live process-census check and 9 live scenario tests. The page tests, run in Node, passed 124 of 124. With `DELTA_RESOURCE_LIVE_TESTS=1`, the 15 tests in `tests.test_core` passed. They start real bounded jobs, including the 5 probes, and left no service unit behind.
@@ -40,7 +193,7 @@ Both parts of the change had an independent review. Each review also made small 
 - **`Sampler overdue`** was the same as in a separately written model of the rule in 225,000 reads.
 - **The header `Dashboard-Peek`** was sent in 19 forms: 4 were accepted, 15 were refused with status 400, and none woke the dashboard.
 - **Stopping** took between 0.52 and 2.13 seconds in four runs, with SIGINT and SIGTERM, idle and not idle. No child process was left.
-- **Mutations.** The tests caught 30 of 38 at first. Four tests were added, and they catch four more. Of the other four, two make no difference that can be observed. The other two are known behaviour that no test checks: the reply after an idle sample in which every source failed, described under [Limits](../DISTRIBUTION_README.md#limits), and status 400 for a header value followed by a space. The 32 mutations made together with the change itself were all caught.
+- **Mutations.** The tests caught 30 of 38 at first. Four tests were added, and they catch four more. Of the other four, two make no difference that can be observed. The other two are known behaviour that no test checks: the reply after an idle sample in which every source failed, described under [Limits](../DISTRIBUTION_README.md#limits-1), and status 400 for a header value followed by a space. The 32 mutations made together with the change itself were all caught.
 
 **The page in a hidden tab.** The review found one minor fault, which was repaired: after the dashboard had refused the access code, the lines for sessions and the GPU could show old readings without calling them stale. It also closed a gap in the tests, which had not covered the page's limit of six seconds for one request.
 
@@ -58,7 +211,7 @@ These checks ran on the development laptop, from the source tree.
 
 ### Measurements
 
-[What is new in 0.9.2](../DISTRIBUTION_README.md#cost) lists the two matched measurements against 0.9.1, with every single run, and what they do not show. They measured the code of commit `4af4e98`, before the version number and the documents were set. The first had 44 runs. The second had 9, of which 3 ran 0.9.1 without its compiled bytecode as a control. No run failed, and every request was answered with a frame.
+[What was new in 0.9.2](../DISTRIBUTION_README.md#cost-1) lists the two matched measurements against 0.9.1, with every single run, and what they do not show. They measured the code of commit `4af4e98`, before the version number and the documents were set. The first had 44 runs. The second had 9, of which 3 ran 0.9.1 without its compiled bytecode as a control. No run failed, and every request was answered with a frame.
 
 The statuses differed where 0.9.2 was idle.
 
@@ -78,19 +231,6 @@ The statuses differed where 0.9.2 was idle.
 - The live process-census check, the opt-in live scenario suite (`DELTA_RESOURCE_SCENARIO_TESTS=1`, which includes a deliberate out-of-memory job), the installed real limit tests and a GPU workload. The code of controlled jobs is unchanged from 0.9.1.
 
 Other machines, other WSL kernels and other NVIDIA drivers remain unverified.
-
-### Check the dashboard without starting a job
-
-1. Follow the [runbook](RUNBOOK.md) through step 4. Confirm `"$HOME/.local/bin/wsl-resource" --version` prints `0.9.2`. Read the preflight and open the private dashboard link. The process-only example keeps Orca disabled.
-2. In **Live**, compare [Overall WSL usage](DASHBOARD.md#overall-wsl-usage) with the host cards at the same frame. Missing measurements should appear as gaps or dashes. Zero readings should remain visible. Filter the process list down to no matches. Overall history should continue updating.
-3. If GPU readings are available, check that the GPU status says **stream mode** and compare the reading time (**Query started**) with the host frame. In stream mode that time is when the reading arrived. A [GPU reading](DASHBOARD.md#gpu-history) can first appear in a later frame. A cached card should retain the earlier time without adding another chart point. An unsupported sensor can show a dash while another sensor reports zero.
-4. Clear the filter, select a process and use **Inspect** to pause at an earlier frame. Sort the rows, change pages if available and select another process. The overall and GPU samples should stay pinned. Collapse both panels, switch browser tabs and return. Expand the panels. The paused frame should still be selected. Choose **Resume** to see current readings. If GPU telemetry is unavailable, the other charts should still work.
-5. Under **Workloads**, choose **Sessions**, as in the [runbook](RUNBOOK.md#see-agent-sessions-without-orca). With an agent such as Claude Code running, its row should appear once it has run for 3 seconds, and its second line should name its source and terminal. The summary below the status line should list Orca as off. Grey notes need no action; amber should appear only for a failure.
-6. With Orca available, try the [two-second base and six-second Orca example](DASHBOARD.md#orca-sampling-and-freshness) with `--port 0` for a separate dashboard on a free port. Watch the Orca observation time and age over several frames. The same cached observation should contribute only one history point. If the GPU or Orca is unavailable, check its [age and retry status](DASHBOARD.md#when-gpu-or-orca-readings-fail) while other readings update. Pause and resume to compare the frozen and live countdowns. Check for a gap across the outage. Do not interrupt a working driver or agent to force a failure.
-7. Resume the live view, leave the dashboard's tab in the background for two minutes and come back. The header should read **Live** within a few seconds. With Orca, the first sample can read **Live · Partial**. The charts should show the time in the background as two or three single points. A browser that slows its background tabs can leave fewer. See [hidden tabs](DASHBOARD.md#hidden-tabs-and-collapsed-charts).
-8. On a fresh server, open **Simulation** and inspect the idle **Real limit tests** panel. Change the selection and use illustrative playback without choosing **Run selected** or **Run all**. No test should start. Return to **Live** and check that simulated points stay separate. Stop only your test dashboards with Ctrl-C when finished. Ctrl-C can take up to about two and a half seconds, mostly while the GPU query ends.
-
-These checks require no controlled jobs, GPU workload or system changes.
 
 ## 0.9.1 release status
 
@@ -138,7 +278,7 @@ These checks ran on the development laptop, from the source tree. The first thre
 
 ### Measurements
 
-[What was new in 0.9.1](../DISTRIBUTION_README.md#cost-1) lists the two matched measurements against 0.9.0, with every single run, and what they do not show. They measured the code of commit `348df49`, before the version number and the documents were set. In the first measurement every run received 30 frames in 60 seconds, except one run of 0.9.1 with 29. In the second every run received 45 frames in 90 seconds.
+[What was new in 0.9.1](../DISTRIBUTION_README.md#cost-2) lists the two matched measurements against 0.9.0, with every single run, and what they do not show. They measured the code of commit `348df49`, before the version number and the documents were set. In the first measurement every run received 30 frames in 60 seconds, except one run of 0.9.1 with 29. In the second every run received 45 frames in 90 seconds.
 
 The statuses were alike in both versions. Idle, `sampling`, `session_sampling` and `gpu_sampling` read `ok` in every frame. With extra processes, `sampling` and `session_sampling` read `partial` in every frame, in both versions. `gpu_sampling` read `partial` in three single frames, all with 3,500 extra processes: two with 0.9.1 and one with 0.9.0.
 
@@ -191,7 +331,7 @@ These checks ran on the development laptop: Ubuntu 24.04 on WSL 2, with Orca ins
 
 ### Measurements
 
-[What was new in 0.9.0](../DISTRIBUTION_README.md#cost-2) lists the dashboard's cost against 0.8.0 and the conditions: five scenarios, three runs of 120 seconds for each version, the versions alternating. The runs measured the code of this release before its version number and documents were set. The [session guide](SESSIONS.md#observe-agents-without-orca) gives the cost of the `sessions` commands, measured on a development build.
+[What was new in 0.9.0](../DISTRIBUTION_README.md#cost-3) lists the dashboard's cost against 0.8.0 and the conditions: five scenarios, three runs of 120 seconds for each version, the versions alternating. The runs measured the code of this release before its version number and documents were set. The [session guide](SESSIONS.md#observe-agents-without-orca) gives the cost of the `sessions` commands, measured on a development build.
 
 ### Not checked for 0.9.0
 

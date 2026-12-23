@@ -13,8 +13,8 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from delta_resource import backend, config, limit_tests as limits, monitor, records, runner
-from delta_resource import _limit_payload as payload
+from wsl_resource import backend, config, limit_tests as limits, monitor, records, runner
+from wsl_resource import _limit_payload as payload
 
 
 REQUEST = "a" * 32
@@ -507,13 +507,25 @@ class PayloadTests(unittest.TestCase):
     def test_second_kernel_readback_required_before_task_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
-            with (patch.dict(os.environ, DELTA_RESOURCE_JOB_ID=REQUEST),
+            with (patch.dict(os.environ, WSL_RESOURCE_JOB_ID=REQUEST),
                   patch.object(payload, "_inside", side_effect=[{"inode": 4}, {"inode": 5}]),
                   patch.object(payload, "_wait", return_value={"tasks": REQUEST}),
                   patch.object(payload, "_tasks") as work):
                 self.assertEqual(payload._payload(state, "tasks"), 125)
                 self.assertFalse((state / "running").exists())
                 work.assert_not_called()
+
+    def test_job_id_comes_from_the_new_name_and_then_the_old_one(self):
+        new, old = "a" * 32, "b" * 32
+        for env, expected in (({"WSL_RESOURCE_JOB_ID": new, "DELTA_RESOURCE_JOB_ID": old}, new),
+                              ({"WSL_RESOURCE_JOB_ID": new}, new), ({"DELTA_RESOURCE_JOB_ID": old}, old)):
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(payload, "_inside", side_effect=backend.ControlError) as inside:
+                with self.assertRaises(backend.ControlError):
+                    payload._payload(Path("/nonexistent"), "cpu")
+                inside.assert_called_once_with("cpu", expected)
+        with patch.dict(os.environ, clear=True), self.assertRaises(KeyError):
+            payload._payload(Path("/nonexistent"), "cpu")
 
     def test_memory_margin_boundaries(self):
         for value in ("MemAvailable: 524287 kB", "MemAvailable: 999999 B", "bad", "MemAvailable: 1 kB"):

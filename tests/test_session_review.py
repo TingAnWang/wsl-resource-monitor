@@ -4,7 +4,7 @@ import json
 import sys
 from unittest.mock import patch
 
-from delta_resource import session_monitor
+from wsl_resource import session_monitor
 
 if __package__:
     from .test_session_cli import SessionFixture

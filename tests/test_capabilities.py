@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from delta_resource import backend, capabilities, cli, dashboard, monitor, records, session_monitor
+from wsl_resource import backend, capabilities, cli, dashboard, monitor, records, session_monitor
 
 # This machine's agent directories, under the account's home whatever HOME says.
 AGENT_DIRECTORIES = tuple(os.path.join(pwd.getpwuid(os.getuid()).pw_dir, name) for name in (".claude", ".codex", ".orca"))
@@ -332,7 +332,7 @@ class DoctorTests(unittest.TestCase):
         (proc / "self/ns").mkdir()
         (proc / "self/ns/pid").symlink_to("pid:[4026531836]")
         (proc / "self/fd").mkdir()
-        with mock.patch("delta_resource.agent_evidence.machine_id", return_value="0" * 32):
+        with mock.patch("wsl_resource.agent_evidence.machine_id", return_value="0" * 32):
             data = self.command(0)
             text = self.command(0, human=True)
         sessions = data["capabilities"]["sessions"]
@@ -349,7 +349,7 @@ class DoctorTests(unittest.TestCase):
         # Found and safe; then unsafe: partial with a next step, the exit code unchanged.
         (self.claude / "sessions").mkdir(parents=True, mode=0o700)
         self.claude.chmod(0o700)
-        with mock.patch("delta_resource.agent_evidence.machine_id", return_value="0" * 32):
+        with mock.patch("wsl_resource.agent_evidence.machine_id", return_value="0" * 32):
             claude = self.command(0)["capabilities"]["sessions"]["claude"]
             self.assertEqual((claude["state"], claude["found"], claude["safe"], claude["readable"]),
                              ("ok", True, True, True))
@@ -399,7 +399,7 @@ class DoctorTests(unittest.TestCase):
         (proc / "self/fd").mkdir()
         (self.claude / "sessions").mkdir(parents=True, mode=0o700)
         self.claude.chmod(0o700)
-        with mock.patch("delta_resource.agent_evidence.machine_id", return_value="0" * 32):
+        with mock.patch("wsl_resource.agent_evidence.machine_id", return_value="0" * 32):
             data = self.command(0)
         sessions = data["capabilities"]["sessions"]
         # Process discovery is ready, but without /proc/self/ns/pid the census cannot place agents.
@@ -407,7 +407,7 @@ class DoctorTests(unittest.TestCase):
                           sessions["status"]), ("ready", "unavailable", "unavailable"))
         (proc / "self/ns").mkdir()
         (proc / "self/ns/pid").symlink_to("pid:[4026531836]")
-        with mock.patch("delta_resource.agent_evidence.machine_id", return_value=None):
+        with mock.patch("wsl_resource.agent_evidence.machine_id", return_value=None):
             sessions = self.command(0)["capabilities"]["sessions"]
         self.assertEqual((sessions["census"]["status"], sessions["claude"]["state"], sessions["status"]),
                          ("ready", "ok", "partial"))
@@ -416,7 +416,7 @@ class DoctorTests(unittest.TestCase):
     def test_directory_that_could_not_be_checked_is_not_called_found(self):
         # When an adapter cannot even resolve its directory (HOME without a password entry, a
         # relative variable with a removed working directory), nothing was found or checked.
-        from delta_resource import agent_evidence
+        from wsl_resource import agent_evidence
         with mock.patch.object(agent_evidence.ClaudeRecords, "describe", side_effect=OSError), \
                 mock.patch.object(agent_evidence.CodexDescriptors, "describe", side_effect=RuntimeError):
             sessions = self.command(0)["capabilities"]["sessions"]

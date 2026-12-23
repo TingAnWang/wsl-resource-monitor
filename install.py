@@ -21,11 +21,146 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from typing import NamedTuple
 
 
-VERSION = "0.9.2"
+VERSION = "0.10.0"
 SOURCE = Path(__file__).absolute().parent
 RUNTIME = (
+    "bin/wsl-resource",
+    "wsl_resource/__init__.py",
+    "wsl_resource/__main__.py",
+    "wsl_resource/_gate.py",
+    "wsl_resource/_limit_payload.py",
+    "wsl_resource/agent_evidence.py",
+    "wsl_resource/agent_state.py",
+    "wsl_resource/alerts.py",
+    "wsl_resource/backend.py",
+    "wsl_resource/capabilities.py",
+    "wsl_resource/cli.py",
+    "wsl_resource/config.py",
+    "wsl_resource/dashboard.py",
+    "wsl_resource/gpu_stream.py",
+    "wsl_resource/limit_tests.py",
+    "wsl_resource/local_sessions.py",
+    "wsl_resource/monitor.py",
+    "wsl_resource/process_monitor.py",
+    "wsl_resource/records.py",
+    "wsl_resource/runner.py",
+    "wsl_resource/sampling.py",
+    "wsl_resource/session_cache.py",
+    "wsl_resource/session_identity.py",
+    "wsl_resource/session_monitor.py",
+    "wsl_resource/session_records.py",
+    "wsl_resource/session_sources.py",
+    "wsl_resource/static/app.js",
+    "wsl_resource/static/index.html",
+    "wsl_resource/static/style.css",
+)
+DIRECTORIES = ("bin", "wsl_resource", "wsl_resource/static")
+MARKER = ".wsl-resource-install.json"
+# What each earlier release installed: the RUNTIME of that release's own install.py, copied line by
+# line. Releases with the same list share it. An installation is compared with the list of the release
+# that its folder's name gives, and nothing but the names on that list is deleted. The marker proves
+# those names: with one more or one less, the installation is refused. It proves neither the folders of
+# an entry nor that a name stands only once. Such a mistake is not refused: a folder left out is never
+# checked, one too many can be removed, and a name given twice stops the removal halfway. The test
+# test_an_entry_names_each_file_once_and_exactly_the_folders_of_its_files guards against all three.
+FILES_030 = (
+    "bin/wsl-resource",
+    "delta_resource/__init__.py",
+    "delta_resource/__main__.py",
+    "delta_resource/_gate.py",
+    "delta_resource/backend.py",
+    "delta_resource/capabilities.py",
+    "delta_resource/cli.py",
+    "delta_resource/config.py",
+    "delta_resource/dashboard.py",
+    "delta_resource/monitor.py",
+    "delta_resource/process_monitor.py",
+    "delta_resource/records.py",
+    "delta_resource/runner.py",
+    "delta_resource/session_identity.py",
+    "delta_resource/session_monitor.py",
+    "delta_resource/session_records.py",
+    "delta_resource/static/app.js",
+    "delta_resource/static/index.html",
+    "delta_resource/static/style.css",
+)
+FILES_050 = (
+    "bin/wsl-resource",
+    "delta_resource/__init__.py",
+    "delta_resource/__main__.py",
+    "delta_resource/_gate.py",
+    "delta_resource/_limit_payload.py",
+    "delta_resource/backend.py",
+    "delta_resource/capabilities.py",
+    "delta_resource/cli.py",
+    "delta_resource/config.py",
+    "delta_resource/dashboard.py",
+    "delta_resource/limit_tests.py",
+    "delta_resource/monitor.py",
+    "delta_resource/process_monitor.py",
+    "delta_resource/records.py",
+    "delta_resource/runner.py",
+    "delta_resource/session_identity.py",
+    "delta_resource/session_monitor.py",
+    "delta_resource/session_records.py",
+    "delta_resource/static/app.js",
+    "delta_resource/static/index.html",
+    "delta_resource/static/style.css",
+)
+FILES_070 = (
+    "bin/wsl-resource",
+    "delta_resource/__init__.py",
+    "delta_resource/__main__.py",
+    "delta_resource/_gate.py",
+    "delta_resource/_limit_payload.py",
+    "delta_resource/backend.py",
+    "delta_resource/capabilities.py",
+    "delta_resource/cli.py",
+    "delta_resource/config.py",
+    "delta_resource/dashboard.py",
+    "delta_resource/limit_tests.py",
+    "delta_resource/monitor.py",
+    "delta_resource/process_monitor.py",
+    "delta_resource/records.py",
+    "delta_resource/runner.py",
+    "delta_resource/sampling.py",
+    "delta_resource/session_identity.py",
+    "delta_resource/session_monitor.py",
+    "delta_resource/session_records.py",
+    "delta_resource/static/app.js",
+    "delta_resource/static/index.html",
+    "delta_resource/static/style.css",
+)
+FILES_080 = (
+    "bin/wsl-resource",
+    "delta_resource/__init__.py",
+    "delta_resource/__main__.py",
+    "delta_resource/_gate.py",
+    "delta_resource/_limit_payload.py",
+    "delta_resource/backend.py",
+    "delta_resource/capabilities.py",
+    "delta_resource/cli.py",
+    "delta_resource/config.py",
+    "delta_resource/dashboard.py",
+    "delta_resource/gpu_stream.py",
+    "delta_resource/limit_tests.py",
+    "delta_resource/monitor.py",
+    "delta_resource/process_monitor.py",
+    "delta_resource/records.py",
+    "delta_resource/runner.py",
+    "delta_resource/sampling.py",
+    "delta_resource/session_cache.py",
+    "delta_resource/session_identity.py",
+    "delta_resource/session_monitor.py",
+    "delta_resource/session_records.py",
+    "delta_resource/static/app.js",
+    "delta_resource/static/index.html",
+    "delta_resource/static/style.css",
+)
+FILES_090 = (
     "bin/wsl-resource",
     "delta_resource/__init__.py",
     "delta_resource/__main__.py",
@@ -54,14 +189,39 @@ RUNTIME = (
     "delta_resource/static/index.html",
     "delta_resource/static/style.css",
 )
-DIRECTORIES = ("bin", "delta_resource", "delta_resource/static")
-MARKER = ".wsl-resource-install.json"
+EARLIER_DIRECTORIES = ("bin", "delta_resource", "delta_resource/static")
 SYSTEMCTL = "/usr/bin/systemctl"
-# Controlled-job units as delta_resource.backend names them. Until a unit has
+# Controlled-job units as wsl_resource.backend names them. Until a unit has
 # run its post-stop step, it needs the gate helper of the installation that
 # launched it, and its launcher keeps running from the same files.
 JOB_UNIT = re.compile(r"delta-resource-[0-9a-f]{32}\.service")
 IGNORE_JOBS = "--ignore-running-jobs"
+DISAGREE = "Package and installer versions disagree. Use the matching installer for each version."
+
+
+class Release(NamedTuple):
+    """What one release installs under lib/. The second of its directories is its package."""
+
+    version: str
+    directories: tuple
+    files: tuple
+
+
+THIS = Release(VERSION, DIRECTORIES, RUNTIME)
+# A new release adds the one before it, with that release's own DIRECTORIES and RUNTIME.
+EARLIER = (
+    Release("0.3.0", EARLIER_DIRECTORIES, FILES_030),
+    Release("0.4.0", EARLIER_DIRECTORIES, FILES_030),
+    Release("0.5.0", EARLIER_DIRECTORIES, FILES_050),
+    Release("0.6.0", EARLIER_DIRECTORIES, FILES_050),
+    Release("0.7.0", EARLIER_DIRECTORIES, FILES_070),
+    Release("0.7.1", EARLIER_DIRECTORIES, FILES_070),
+    Release("0.8.0", EARLIER_DIRECTORIES, FILES_080),
+    Release("0.9.0", EARLIER_DIRECTORIES, FILES_090),
+    Release("0.9.1", EARLIER_DIRECTORIES, FILES_090),
+    Release("0.9.2", EARLIER_DIRECTORIES, FILES_090),
+)
+RELEASES = {release.version: release for release in (*EARLIER, THIS)}
 
 
 class RunningJobs(ValueError):
@@ -104,30 +264,51 @@ def read_file(path, *, owned=False):
         return stream.read()
 
 
-def runtime(root, *, owned=False):
-    for directory in DIRECTORIES:
+def runtime(root, release=THIS, *, owned=False):
+    for directory in release.directories:
         check_directory(root / directory, owned=owned, source=not owned)
-    # Older versions lack some files in this release. Reject them before
-    # looking for those files so users know which uninstaller to use.
     files = {}
-    for name in RUNTIME:
+    for name in release.files:
         files[name] = read_file(root / name, owned=owned)
-        if name == "delta_resource/__init__.py" and (
-                f'__version__ = "{VERSION}"'.encode() not in files[name].splitlines()):
-            raise ValueError("Package and installer versions disagree. "
-                             "Use the matching installer for each version.")
+        if name == f"{release.directories[1]}/__init__.py" and (
+                f'__version__ = "{release.version}"'.encode() not in files[name].splitlines()):
+            raise ValueError(DISAGREE)
     return files
 
 
-def manifest(root, files, launcher):
+def manifest(root, files, launcher, release=THIS):
     data = {
         "format": "wsl-resource-install-v1",
         "directory": root.name,
-        "version": VERSION,
+        "version": release.version,
         "launcher_sha256": hashlib.sha256(launcher).hexdigest(),
         "files": {name: hashlib.sha256(body).hexdigest() for name, body in files.items()},
     }
     return (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
+
+
+def installed_release(root):
+    """The release whose installer made the folder ROOT: what is checked there, and what is removed.
+
+    The folder's name alone decides, so the same folder always means the same release. Nothing in
+    the folder has a say in it.
+    """
+    match = re.fullmatch(r"wsl-resource-([0-9.]+)-[a-z0-9_]+", root.name)
+    release = RELEASES.get(match[1]) if match else None
+    if release is None:
+        raise ValueError(DISAGREE)
+    return release
+
+
+def check_package(root, release):
+    """Refuse a folder with the package folder of another release than its name says."""
+    old, new = EARLIER_DIRECTORIES[1], DIRECTORIES[1]
+    if release.directories[1] == old:
+        mixed = os.path.lexists(root / new)
+    else:  # A stray folder under the old name, beside the package, is nobody's. It stays.
+        mixed = os.path.lexists(root / old) and not os.path.lexists(root / new)
+    if mixed:
+        raise ValueError(DISAGREE)
 
 
 def existing_install(prefix, command):
@@ -139,9 +320,11 @@ def existing_install(prefix, command):
     if not match:
         raise ValueError(f"Unrecognized command at {command}")
     root = prefix / "lib" / match[1].decode("ascii")
+    release = installed_release(root)
     check_directory(root, owned=True)
+    check_package(root, release)
     # Recompute from fixed paths. Never take deletion targets from a manifest.
-    expected = manifest(root, runtime(root, owned=True), launcher)
+    expected = manifest(root, runtime(root, release, owned=True), launcher, release)
     if read_file(root / MARKER, owned=True) != expected:
         raise ValueError(f"Installation was modified or is unowned at {root}")
     return root
@@ -158,9 +341,11 @@ def remove_empty(path):
 
 
 def retire(root):
-    for name in (*RUNTIME, MARKER):
+    """Remove what the release of the verified folder ROOT put there, and its folders if they are empty."""
+    release = installed_release(root)
+    for name in (*release.files, MARKER):
         (root / name).unlink()
-    for name in reversed(DIRECTORIES):
+    for name in reversed(release.directories):
         remove_empty(root / name)
     remove_empty(root)
 
@@ -220,6 +405,7 @@ def publish(prefix, command, files, old):
                 # Hold a read-only reference so the writer closes before exec.
                 ready = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY)
                 handles.callback(os.close, ready)
+        # The same folder is also the same release: see installed_release().
         if old and existing_install(prefix, command) != old:
             raise ValueError(f"Installation changed during staging at {command}")
         try:
@@ -358,6 +544,19 @@ def check_jobs(uninstall, ignore):
         f"installer again. To accept the loss and continue, add {IGNORE_JOBS}.")
 
 
+def report_earlier(root, uninstall):
+    """Say which earlier release is gone, and what a program that still runs from its files does."""
+    version = installed_release(root).version
+    print(f"{'Removed' if uninstall else 'Replaced'} WSL Resource Monitor {version}.")
+    if os.path.lexists(root):
+        print(f"Left the folder {root}: it holds files that {version} did not install.")
+    if not uninstall:
+        # The dashboard reads its page once, when it starts. A job needs its gate helper once more, at its end.
+        print(f"A dashboard of {version} that is still running keeps showing {version}: stop it with Ctrl-C and start "
+              f"it again. If a controlled job of {version} is still running, it runs to its end, but its record "
+              "will say outcome unknown and exit 125.")
+
+
 def change(prefix, uninstall, *, ignore_jobs=False):
     if prefix.anchor != "/" or prefix == Path("/") or ".." in prefix.parts:
         raise ValueError("Use an absolute per-user prefix without '..' components")
@@ -395,12 +594,17 @@ def change(prefix, uninstall, *, ignore_jobs=False):
             # Only a replacement or removal deletes files a running job may use.
             check_jobs(uninstall, ignore_jobs)
         if uninstall:
+            # The user manager may have taken seconds to answer. Check again, as publish() does.
+            if existing_install(prefix, command) != old:
+                raise ValueError(f"Installation changed during the check for running jobs at {command}")
             command.unlink()
         else:
             publish(prefix, command, files, old)
         rollback.pop_all()
         if old:
             retire(old)
+    if old and installed_release(old) is not THIS:
+        report_earlier(old, uninstall)
     return command
 
 
@@ -434,6 +638,9 @@ def main():
         print(f"Installed WSL Resource Monitor {VERSION} at {command}")
         print(f"{quoted} doctor")
         print(f"{quoted} dashboard")
+        legacy = command.with_name("delta-resource")
+        if os.path.lexists(legacy):
+            print(f"Left {legacy} alone. If it is Delta Resource 0.2.0, that release's own uninstaller removes it.")
 
 
 if __name__ == "__main__":

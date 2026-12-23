@@ -2,7 +2,7 @@
 copy of the implementation it replaced (commit 924f088), on generated inputs, on
 fake procfs trees and on this machine's /proc.
 
-The suite runs DELTA_RESOURCE_DIFF_INPUTS generated inputs per parser (default
+The suite runs WSL_RESOURCE_DIFF_INPUTS generated inputs per parser (default
 20,000). The equivalence runs of the hot-path report use 200,000 or more.
 """
 
@@ -21,11 +21,17 @@ from collections import defaultdict
 from pathlib import Path
 from unittest import mock
 
-from delta_resource import process_monitor as pm
-from delta_resource import session_monitor as sm
+from wsl_resource import process_monitor as pm
+from wsl_resource import session_monitor as sm
+
+try:
+    from .test_scenarios import switch
+except ImportError:
+    from test_scenarios import switch
 
 
-INPUTS = int(os.environ.get("DELTA_RESOURCE_DIFF_INPUTS", "20000"))
+INPUTS = int(switch("DIFF_INPUTS", "20000"))
+REPORT = switch("DIFF_REPORT")
 TREES = max(50, INPUTS // 100)
 UID = os.getuid()
 
@@ -506,7 +512,7 @@ class SessionCensus(unittest.TestCase):
             self.assertEqual(new, old, seed)
             kinds[old[0] if isinstance(old[0], str) else "ok"] += 1
         self.assertGreater(kinds["ok"], TREES // 3, dict(kinds))  # most trees scan; the rest fail alike
-        if os.environ.get("DELTA_RESOURCE_DIFF_REPORT"):
+        if REPORT:
             print("\nsession census trees:", TREES, dict(kinds), file=sys.stderr)
 
     def test_census_matches_pinned_on_live_proc(self):

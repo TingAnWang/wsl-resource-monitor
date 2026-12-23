@@ -21,7 +21,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from delta_resource import process_monitor as monitor
+from wsl_resource import process_monitor as monitor
+
+try:
+    from .test_scenarios import switch
+except ImportError:
+    from test_scenarios import switch
 
 
 BOOT = "00000000-1111-2222-3333-444444444444"
@@ -1556,7 +1561,7 @@ LOW_LIMIT_CHILD = r"""
 import json, os, resource, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from delta_resource import process_monitor as monitor
+from wsl_resource import process_monitor as monitor
 
 SOFT, FILLED = 1600, 1300
 with tempfile.TemporaryDirectory() as tmp:
@@ -1698,7 +1703,7 @@ class CensusSelectionTests(CensusFixture):
         self.assertEqual(snap["coverage"]["omitted"]["count"], 2)
 
 
-@unittest.skipUnless(os.getenv("DELTA_RESOURCE_LIVE_TESTS") == "1", "opt in to a live /proc census check")
+@unittest.skipUnless(switch("LIVE_TESTS") == "1", "opt in to a live /proc census check")
 class LiveCensusTests(unittest.TestCase):
     """Idle children forked by this test are the only processes it creates or signals."""
 

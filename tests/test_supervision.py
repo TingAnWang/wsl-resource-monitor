@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 from uuid import uuid4
 
-from delta_resource import backend, cli, records, runner
+from wsl_resource import backend, cli, records, runner
 
 INVOCATION = "b" * 32
 

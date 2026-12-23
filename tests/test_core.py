@@ -15,14 +15,17 @@ import time
 import unittest
 from unittest import mock
 
-from delta_resource import backend, cli, config, records, runner
+from wsl_resource import backend, cli, config, records, runner
 
 try:
     from .test_capabilities import agent_directory_guard
+    from .test_scenarios import switch
 except ImportError:
     from test_capabilities import agent_directory_guard
+    from test_scenarios import switch
 
-TOOL = str(Path(__file__).resolve().parents[1] / "bin/wsl-resource")
+ROOT = Path(__file__).resolve().parents[1]
+TOOL = str(ROOT / "bin/wsl-resource")
 JOB_ID = "0123456789abcdef" * 2
 SMALL = [
     "--cpu-percent", "50", "--memory-mib", "128", "--tasks", "16",
@@ -50,6 +53,46 @@ class CoreTests(unittest.TestCase):
                 env = config.environment(JOB_ID, limits)
                 self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
                 self.assertEqual(env["OMP_NUM_THREADS"], "1")
+
+    def test_a_job_gets_its_id_under_both_names(self):
+        outer = dict(WSL_RESOURCE_JOB_ID="f" * 32, DELTA_RESOURCE_JOB_ID="e" * 32)  # started inside another job
+        for inherited in ({}, outer):
+            with mock.patch.dict(os.environ, inherited):
+                env = config.environment(JOB_ID, config.requested_limits(parse()))
+            self.assertEqual((env["WSL_RESOURCE_JOB_ID"], env["DELTA_RESOURCE_JOB_ID"]), (JOB_ID, JOB_ID))
+
+    def test_every_switch_works_under_both_names(self):
+        code = """import os, runpy, sys
+sys.path[:0] = sys.argv[1:]
+import test_core, test_gate, test_hotpath_equivalence as hotpath, test_process_monitor, test_scenarios
+smoke = os.path.join(sys.argv[2], "examples/session-smoke")  # not in a release archive
+if os.path.exists(smoke):
+    main = runpy.run_path(smoke)["main"]
+    def reached(*args):
+        raise SystemExit("allowed")
+    main.__globals__["require"] = reached  # the first step after the switch
+    sys.argv[1:] = []
+    try:
+        main()
+    except SystemExit as exit:
+        assert (exit.code == "allowed") == (os.environ["EXPECT_SMOKE"] == "1"), exit.code
+print(*(not getattr(c, "__unittest_skip__", False) for c in
+        (test_core.LiveTests, test_process_monitor.LiveCensusTests, test_scenarios.Live)),
+      test_scenarios.LIVE, test_gate.INPUTS, hotpath.INPUTS, hotpath.REPORT)"""
+        names = dict(LIVE_TESTS="1", SCENARIO_TESTS="1", SESSION_TESTS="1", GATE_INPUTS="7", DIFF_INPUTS="8",
+                     DIFF_REPORT="9")
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("WSL_RESOURCE_", "DELTA_RESOURCE_"))}
+        on, off = "True True True True 7 8 9", "False False False False 600 20000 None"
+        for prefixes, value, expected in ((("WSL",), None, on), (("DELTA",), None, on), ((), None, off),
+                                          (("DELTA", "WSL"), "0", "False False False False 0 0 0")):
+            with self.subTest(prefixes=prefixes):
+                env = clean | {"EXPECT_SMOKE": "1" if expected == on else "0"}
+                for prefix in prefixes:  # the new name, set to another value, wins
+                    env |= {f"{prefix}_RESOURCE_{k}": value if value and prefix == "WSL" else v
+                            for k, v in names.items()}
+                result = subprocess.run([sys.executable, "-B", "-c", code, str(ROOT / "tests"), str(ROOT)],
+                                        env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual((result.returncode, result.stdout.strip()), (0, expected), result.stderr)
 
     def test_overrides_and_exact_service_argv(self):
         args = parse(*SMALL, "--swap-mib", "16", "--group-swap-mib", "24",
@@ -172,7 +215,7 @@ class CoreTests(unittest.TestCase):
             sampler.assert_not_called()
 
 
-@unittest.skipUnless(os.getenv("DELTA_RESOURCE_LIVE_TESTS") == "1", "opt in to bounded systemd probes")
+@unittest.skipUnless(switch("LIVE_TESTS") == "1", "opt in to bounded systemd probes")
 class LiveTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -218,15 +261,18 @@ def limits(d):
     return [(d / key).read_text().strip() for key in ('cpu.max','memory.max','memory.swap.max','pids.max')]
 print(json.dumps([sys.argv[1:], sys.stdin.read(), os.getenv('OMP_NUM_THREADS'),
                   os.getenv('CUDA_VISIBLE_DEVICES'), os.getenv('TEST_ENV_PRIVATE'),
-                  os.getcwd(), os.getpriority(os.PRIO_PROCESS, 0), limits(p), limits(p.parent)]))
+                  os.getcwd(), os.getpriority(os.PRIO_PROCESS, 0), limits(p), limits(p.parent),
+                  [os.getenv('WSL_RESOURCE_JOB_ID'), os.getenv('DELTA_RESOURCE_JOB_ID')]]))
 sys.exit(17)"""
         result = self.call(*self.command("argv", sys.executable, "-c", code, arg, ""), text="piped\n")
         self.assertEqual(result.returncode, 17, result.stderr)
-        self.assertEqual(json.loads(result.stdout),
+        *shown, job_ids = json.loads(result.stdout)
+        self.assertEqual(shown,
                          [[arg, ""], "piped\n", "1", "", "test-private-value", os.getcwd(), 10,
                           ["50000 100000", "134217728", "0", "16"],
                           ["100000 100000", "268435456", "0", "32"]])
         job = self.rows()["argv"]
+        self.assertEqual(job_ids, [job["job_id"]] * 2)
         receipt = job["receipt"]
         self.assertEqual(receipt["systemd_result"], "exit-code")
         self.assertEqual(receipt["payload_exit_code"], 17)

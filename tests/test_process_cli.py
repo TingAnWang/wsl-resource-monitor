@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-import delta_resource
-from delta_resource import backend, cli, dashboard, records, session_monitor
+import wsl_resource
+from wsl_resource import alerts, backend, cli, dashboard, records, session_monitor
 
 
 def observation():
@@ -49,7 +49,7 @@ class ProcessCLI(unittest.TestCase):
                                      Census=mock.Mock())
         self.census = self.probe.Census.return_value
         self.census.observe.return_value = self.data
-        self.enterContext(mock.patch.object(delta_resource, "process_monitor", self.probe, create=True))
+        self.enterContext(mock.patch.object(wsl_resource, "process_monitor", self.probe, create=True))
         self.enterContext(mock.patch.object(cli, "time", Clock()))
         self.state = self.enterContext(mock.patch.object(
             records, "default_state_dir", side_effect=AssertionError("no state dependency")))
@@ -148,5 +148,5 @@ class ProcessCLI(unittest.TestCase):
                                       orca_cli=None, discovery="process", process_scope="all-readable",
                                       agent_rules="/fixture/agents.toml", metadata_interval=30.0,
                                       session_sources=None, session_labels=(), claude_config_dir=None,
-                                      codex_home=None, idle_interval=40.0)
+                                      codex_home=None, idle_interval=40.0, alert_rules=alerts.DEFAULTS)
         self.assertEqual(cli.parser().prog, "wsl-resource")

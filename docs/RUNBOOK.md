@@ -1,6 +1,6 @@
 # WSL Resource Monitor: step-by-step runbook
 
-This guide covers **0.9.2** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
+This guide covers **0.10.0** for you or an AI agent working in your WSL terminal. The examples use the default installation path. For a custom prefix, use the path printed by your installer.
 
 The monitor observes Linux processes visible inside the current WSL distribution. It can place **new commands** under CPU, memory, swap, task and time limits. Existing processes are observation-only. Windows applications, remote inference and automatic intervention against unknown software are outside its control. GPU readings are shared device telemetry; there is no per-agent GPU accounting or GPU/VRAM quota.
 
@@ -10,27 +10,27 @@ Open the [repository](https://github.com/TingAnWang/wsl-resource-monitor). It is
 
 Save these three files together in a fresh directory under your WSL Linux home. The links point to the versioned repository location. If the files are unavailable there, obtain the matching set directly from the release owner. Once you have them, you can install offline.
 
-- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.2/wsl-resource-0.9.2.tar.gz?raw=true)
-- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.2/wsl-resource-0.9.2.tar.gz.sha256?raw=true)
-- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.2/wsl-resource-0.9.2.manifest.sha256?raw=true)
+- [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.10.0/wsl-resource-0.10.0.tar.gz?raw=true)
+- [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.10.0/wsl-resource-0.10.0.tar.gz.sha256?raw=true)
+- [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.10.0/wsl-resource-0.10.0.manifest.sha256?raw=true)
 
 In Windows PowerShell, run `wsl.exe --list --verbose` and confirm your distribution uses version 2. In its Linux terminal, run `python3 --version`; installation requires Python 3.12 or newer. The tested baseline is Ubuntu 24.04, Python 3.12 and systemd 255 on WSL 2. Other machines still need their own preflight.
 
-**Upgrading?** [Prepare both releases](INSTALL_WSL.md#before-upgrading) and follow the instructions for [0.9.1](INSTALL_WSL.md#upgrade-from-091), [0.9.0](INSTALL_WSL.md#upgrade-from-090), [0.8.0](INSTALL_WSL.md#upgrade-from-080), [0.7.1](INSTALL_WSL.md#upgrade-from-071), [0.7.0](INSTALL_WSL.md#upgrade-from-070), [0.6.0](INSTALL_WSL.md#upgrade-from-060), [0.5.0](INSTALL_WSL.md#upgrade-from-050), [0.4.0](INSTALL_WSL.md#upgrade-from-040), [0.3.0](INSTALL_WSL.md#upgrade-from-030) or [0.2.0](INSTALL_WSL.md#upgrade-from-020). Use the old release's own uninstaller before installing 0.9.2, even when the command name is unchanged. Preserve your state settings and stop on any ownership conflict. Verify the upgrade and resume at **step 2**.
+**Upgrading?** From 0.3.0 to 0.9.2, [prepare the upgrade](INSTALL_WSL.md#before-upgrading) and run the commands below: the new installer [replaces the old release by itself](INSTALL_WSL.md#upgrade-from-030-to-092), and you do not need the old release for it. From 0.2.0, [remove it with its own uninstaller first](INSTALL_WSL.md#upgrade-from-020). Preserve your state settings and stop on any ownership conflict. [Verify the upgrade](INSTALL_WSL.md#verify-the-upgrade) and resume at **step 2**.
 
-For a fresh installation, run each command below in order from the directory containing the downloads. Stop if verification or installation fails.
+For a fresh installation or an upgrade from 0.3.0 to 0.9.2, run each command below in order from the directory containing the downloads. Stop if verification or installation fails.
 
 ```sh
-sha256sum -c wsl-resource-0.9.2.tar.gz.sha256
-tar -xzf wsl-resource-0.9.2.tar.gz
-sha256sum -c wsl-resource-0.9.2.manifest.sha256
-cd wsl-resource-0.9.2
+sha256sum -c wsl-resource-0.10.0.tar.gz.sha256
+tar -xzf wsl-resource-0.10.0.tar.gz
+sha256sum -c wsl-resource-0.10.0.manifest.sha256
+cd wsl-resource-0.10.0
 sha256sum -c MANIFEST.sha256
 python3 install.py
 "$HOME/.local/bin/wsl-resource" --version
 ```
 
-Look for `OK` on each checksum check, the installed executable path and version `0.9.2`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
+Look for `OK` on each checksum check, the installed executable path and version `0.10.0`. Checksums detect changed bytes. Obtain the files from a trusted source. Keep the extracted directory and Python interpreter for later removal. The installer needs no sudo, pip downloads or shell-profile changes.
 
 ## 2. Check capabilities and the record directory
 
@@ -73,13 +73,13 @@ Open the **complete link printed by this server**, including its token. A plain 
 5. Choose **Resume** to return all live charts to the latest sample. Sampling continues while paused. The browser retains up to 180 live samples in memory.
 6. In **Simulation**, use the illustrative scenario playback to explore throttling, memory and task limits, timeouts and unavailable data. Playing these examples starts no workloads. The separate **Real limit tests** panel can launch jobs. Leave its Run buttons alone for a monitoring-only check.
 
-Monitoring is read-only. Hide the overall charts or GPU details to collapse them. Expanding a panel draws its history at the current cursor. You can leave the page open in a background tab. A hidden tab does not count as somebody looking: ten seconds after the last visible page stops asking, the dashboard takes one sample every 40 seconds instead of one every two. When you return to the tab, the page gets a new sample at once. The charts show the hidden time as single dots, and the first CPU and storage rates are averages over up to 40 seconds. A paused sample stays pinned. See [hidden tabs](DASHBOARD.md#hidden-tabs-and-collapsed-charts). To keep every sample while the tab is hidden, start the dashboard with `--idle-interval off`.
+Monitoring is read-only. Hide the overall charts or GPU details to collapse them. Expanding a panel draws its history at the current cursor. You can leave the page open in a background tab. A hidden tab does not count as somebody looking: ten seconds after the last visible page stops asking, the dashboard takes a sample at least every 40 seconds instead of one every two. When you return to the tab, the page gets a new sample at once. The charts show the hidden time as single dots, and the first CPU and storage rates are averages over up to 40 seconds. A paused sample stays pinned. See [hidden tabs](DASHBOARD.md#hidden-tabs-and-collapsed-charts). To keep every sample while the tab is hidden, start the dashboard with `--idle-interval off`.
 
 Closing the browser stops neither the server nor its active test. Ctrl-C in the server terminal requests cancellation and cleanup checks for its own active test while shutting down. Other jobs and agents keep running.
 
 ### See agent sessions without Orca
 
-The process-only dashboard above still lists your agents. Under **Workloads**, choose **Sessions**. Each row is one agent process, such as Claude Code or Codex, and every process it started. Its second line names the source: **Agent record** when the agent's own session record named the session, **Process tree only** when no session ID is available. Then come the state and the terminal, such as **verified · pts/3**. A new agent appears once it has run for 3 seconds. Grey notes need no action; only a failure is amber. For the same list in a terminal:
+The process-only dashboard above still lists your agents. Under **Workloads**, choose **Sessions**. Each row is one agent process, such as Claude Code or Codex, and every process it started. Its second line starts with [the state the agent reports](DASHBOARD.md#read-the-session-list), such as **● Busy 12 min**, if it reports one. Then it names the source: **Agent record** when the agent's own session record named the session, **Process tree only** when no session ID is available. After that it says whether the session is verified, and names the terminal, such as **verified · pts/3**. A new agent appears once it has run for 3 seconds. Grey notes need no action; only a failure is amber. For the same list in a terminal:
 
 ```sh
 "$HOME/.local/bin/wsl-resource" sessions status
@@ -218,7 +218,7 @@ The default CLI candidate is `~/.orca/cli/bin/orca`. If necessary, pass its full
 | Installer says controlled jobs are still running | Wait for them to finish or stop them by job ID, then rerun it. Add `--ignore-running-jobs` only if those jobs may lose their result: they would end as `unknown` with exit 125. See [jobs during an upgrade](INSTALL_WSL.md#controlled-jobs-during-an-upgrade). |
 | A job ended `unknown` with `systemd completion data unavailable` | Check whether its installation was replaced or removed while it ran. Its own exit code is not recorded. |
 
-Resolve any real test cleanup and record the outcome before stopping the dashboard. Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop your other controlled jobs separately: the 0.9.2 uninstaller refuses while any are running. To remove 0.9.2, run `python3 install.py --uninstall` from the extracted `wsl-resource-0.9.2` directory, repeating any custom `--prefix`. For an older version, use its matching uninstaller. Removal preserves records. Coordinate WSL restart, boot configuration and system-wide changes separately. `wsl.exe --shutdown` stops all running distributions.
+Resolve any real test cleanup and record the outcome before stopping the dashboard. Stop dashboards and monitors with Ctrl-C when done. Finish or deliberately stop your other controlled jobs separately: the uninstaller refuses while any are running. To remove 0.10.0 or an installation of 0.3.0 to 0.9.2, run `python3 install.py --uninstall` from the extracted `wsl-resource-0.10.0` directory, repeating any custom `--prefix`. For 0.2.0, use its own uninstaller. Removal preserves records. Coordinate WSL restart, boot configuration and system-wide changes separately. `wsl.exe --shutdown` stops all running distributions.
 
 ## Checklist for an AI operator
 
@@ -230,4 +230,4 @@ Resolve any real test cleanup and record the outcome before stopping the dashboa
 6. When a command fails, report the diagnostic and unknowns. Do not bypass preflight, silently raise budgets, select another record store, or substitute PID killing.
 7. At completion, check receipts and cleanup; report measured usage with its scope and gaps. Leave unrelated work alone and avoid rerunning accepted checks without a new reason.
 
-The 0.9.2 archive includes this runbook and the [validation guide](VALIDATION.md). The guide separates what was checked for 0.9.2 from the checks of 0.9.1, 0.9.0 and 0.8.0, the read-only GPU and browser checks of 0.7.1 and the live limit tests run for 0.7.0.
+The 0.10.0 archive includes this runbook and the [validation guide](VALIDATION.md). The guide separates what was checked for 0.10.0 from the checks of 0.9.2, 0.9.1, 0.9.0 and 0.8.0, the read-only GPU and browser checks of 0.7.1 and the live limit tests run for 0.7.0.

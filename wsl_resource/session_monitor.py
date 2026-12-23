@@ -10,10 +10,12 @@ import subprocess
 import threading
 import time
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
+
+from . import agent_state
 
 SCHEMA = "delta-resource/session-observation-v1"
 _CLI_SECONDS = 2.0
@@ -794,7 +796,7 @@ class Roots:
 
 
 def probe_sessions(previous=None, *, orca_cli=None, proc_root="/proc", optional=False, metadata=None,
-                   roots=None):
+                   roots=None, states=None):
     """Take a bounded local observation. Optional discovery returns None without a usable CLI.
 
     Without metadata, query the CLI now (session commands and recording). With a
@@ -808,21 +810,26 @@ def probe_sessions(previous=None, *, orca_cli=None, proc_root="/proc", optional=
     roots are inside Orca terminals and when Orca last looked. The snapshot and
     its rows are exactly those of the same observation without roots: fresh
     metadata vouches for every root, as before.
+
+    states: a dict of the caller that receives, by session key, the state
+    (agent_state.AgentState) that Orca's list gives for each verified row. A
+    session that Orca calls inactive is never verified, so it has none. The
+    snapshot itself does not hold it.
     """
     proc = Path(proc_root)
     if metadata is not None:
         return _observation(metadata, previous, proc, _boot(proc), cached=True,
-                            roots=Roots() if roots is None else roots)
+                            roots=Roots() if roots is None else roots, states=states)
     # A missing optional client should cost no procfs work, while explicit
     # session commands still receive a typed gap.
     executable = _client(orca_cli, optional)
     if executable is _MISSING:
         return None
     boot = _boot(proc)
-    return _observation(_fetch(executable), previous, proc, boot, roots=roots)
+    return _observation(_fetch(executable), previous, proc, boot, roots=roots, states=states)
 
 
-def _observation(metadata, previous, proc, boot, cached=False, roots=None):
+def _observation(metadata, previous, proc, boot, cached=False, roots=None, states=None):
     warnings = list(metadata.warnings)
     coverage = {"partial": False, "truncated": metadata.truncated, "metadata_complete": True,
                 "census_complete": False, "overlap": False, "logical_cpus": os.cpu_count(),
@@ -923,6 +930,11 @@ def _observation(metadata, previous, proc, boot, cached=False, roots=None):
             _gap(row, "census_incomplete")
     coverage["partial"] = bool(warnings) or any(r["coverage"]["partial"] for r in snapshot["sessions"])
     coverage["truncated"] |= any(r["coverage"]["truncated"] for r in snapshot["sessions"])
+    if states is not None:
+        for row, (a, _, _) in zip(snapshot["sessions"], proposals):
+            state = agent_state.from_orca(a.get("state")) if row["mapping_status"] == "verified" else None
+            if state is not None:
+                states[row["session_key"]] = state
     return snapshot
 
 
@@ -1021,7 +1033,8 @@ class SessionObserver:
     the Orca source alone the commands call probe_sessions as 0.8.0 did). observe() returns the
     Orca snapshot of probe_sessions (or an empty one when Orca is off or not installed) with two
     additive fields: local_sessions (local_row) and session_discovery (the state of each
-    source, root counts, neutral notes and failure sentences, as in dashboard frames).
+    source, root counts, neutral notes and failure sentences, as in dashboard frames). Every
+    row, Orca's and local, also has agent_state, as a dashboard row has it.
 
     Orca is optional with a local source unless orca_cli names it: a missing CLI is then a
     neutral note, not a failure. repeating: a monitor. Its first observation has no CPU rates;
@@ -1048,6 +1061,8 @@ class SessionObserver:
         self.repeating = repeating
         self.sleep, self.monotonic = time.sleep, time.monotonic  # fixtures replace these
         self._previous = None  # the latest Orca snapshot, the baseline of its CPU rates
+        self._orca_states = {}  # the state that Orca's list gave its verified rows, by session key
+        self._listed_ticks = None  # the boot clock tick just before that list was fetched
         self._roots = Roots() if repeating and self.orca else None
         self._latest = self._interval = (None, None)
         self._census = self._sources = None
@@ -1122,7 +1137,7 @@ class SessionObserver:
     def _observe_orca(self, view=None):
         if not self.orca:
             return None, "disabled"
-        roots = None
+        roots, self._orca_states = None, {}
         if self._roots is not None:
             if view and _young_orca_agents(view):
                 # A root that Orca may still report: Orca's census runs too, so that the hold
@@ -1132,7 +1147,9 @@ class SessionObserver:
                 # Nothing to hold, so no census for Orca. A fresh ledger lets a later root count
                 # from its own start, as the local tier does.
                 self._roots = Roots()
-        current = probe_sessions(self._previous, orca_cli=self.orca_cli, optional=self.optional, roots=roots)
+        self._listed_ticks = _boot_ticks()
+        current = probe_sessions(self._previous, orca_cli=self.orca_cli, optional=self.optional, roots=roots,
+                                 states=self._orca_states)
         self._previous = current
         if current is None:
             return None, "absent"
@@ -1143,11 +1160,9 @@ class SessionObserver:
         from . import session_sources
         if state != "working":
             return None  # Orca off, not installed or failing: no root is left to it
-        if self._roots is not None:
-            return session_sources.orca_claims(orca, self._roots)
+        claims = session_sources.orca_claims(orca, self._roots, self._orca_states, self._listed_ticks)
         # One-shot: Orca's verified roots keep their Orca rows; no young root is held.
-        return session_sources.OrcaClaims("working", session_sources.orca_claims(orca).verified,
-                                          census_ticks=_boot_ticks())
+        return claims if self._roots is not None else replace(claims, census_ticks=_boot_ticks())
 
     def _shell(self):
         """The Orca part of a snapshot when Orca is off or not installed: no row, no warning."""
@@ -1159,6 +1174,7 @@ class SessionObserver:
                 "warnings": []}
 
     def _snapshot(self, orca, state, local):
+        from . import session_sources
         snapshot = dict(orca if orca is not None else self._shell())
         if local is not None and local.overlaps:
             # As in the dashboard: an Orca row whose tree overlaps a local row gains nested_overlap.
@@ -1171,8 +1187,16 @@ class SessionObserver:
                 marked.append(row)
             snapshot["sessions"] = marked
             snapshot["coverage"] = {**snapshot["coverage"], "overlap": True, "partial": True}
+        # The reported states: Orca's words, and where a claude process has a record of its own, the
+        # state that session_sources chose between the two, as in the dashboard.
+        now_ms = session_sources.wall_ms()
+        states = self._orca_states if local is None else {**self._orca_states, **local.orca_states}
+        snapshot["sessions"] = [{**row, "agent_state": agent_state.project(states.get(row["session_key"]), now_ms)}
+                                for row in snapshot["sessions"]]
         start, end = self._interval
-        rows = [] if local is None else [local_row(row, start, end) for row in local.rows]
+        rows = [] if local is None else [
+            {**local_row(row, start, end), "agent_state": agent_state.project(row.agent_state, now_ms)}
+            for row in local.rows]
         snapshot["local_sessions"] = rows
         snapshot["session_discovery"] = self._discovery(snapshot, state, local, rows)
         return snapshot
@@ -1224,6 +1248,18 @@ def _young_orca_agents(view):
                and entry.start_ticks > oldest for entry in view.entries)
 
 
+def _reported(row):
+    """The cell of a row's reported state: `busy 12m`, `busy` without an age, `other`, `-` for none."""
+    reported = row.get("agent_state")
+    if reported is None:
+        return "-"
+    state, age = reported["state"], reported["age_seconds"]
+    if age is None or state == agent_state.OTHER:
+        return state
+    size, unit = next(((size, unit) for size, unit in ((86400, "d"), (3600, "h"), (60, "m")) if age >= size), (1, "s"))
+    return f"{state} {int(age // size)}{unit}"
+
+
 def render_sessions(snapshot):
     """The merged table of SessionObserver: every row names its source, terminal and root PID.
     Only fixed or validated fields; labels only when they were asked for."""
@@ -1235,14 +1271,14 @@ def render_sessions(snapshot):
     labels = discovery["labels"]
     lines = [f"Local sessions   {snapshot['timestamp_utc']}   observe only   ? = unknown",
              f"Sources: {', '.join(enabled)}; labels: {', '.join(labels) or 'none'}"]
-    table = [("SESSION", "SOURCE", "TERMINAL", "AGENT", "MAPPING", "PID", "CPU%/1", "CPU%/VM", "RSS MiB",
+    table = [("SESSION", "SOURCE", "TERMINAL", "AGENT", "MAPPING", "STATE", "PID", "CPU%/1", "CPU%/VM", "RSS MiB",
               "PROCS", "THREADS", "GPU MiB", "NOTES", *(kind.upper() for kind in labels))]
     for row in snapshot["sessions"]:
         m = row["metrics"]
         notes = [r for r in row["coverage"]["reasons"] if r != "gpu_unattributed"]
         terminal = (row.get("terminal_handle") or "?").removeprefix("term_")
         table.append((
-            row["session_key"], "orca", terminal[:8], row["agent"], row["mapping_status"],
+            row["session_key"], "orca", terminal[:8], row["agent"], row["mapping_status"], _reported(row),
             show((row["root"] or {}).get("pid")),
             show(m["cpu_percent_one_core"], decimals=1), show(m["cpu_percent_machine"], decimals=2),
             show(m["rss_bytes_sampled_sum"], 1024**2, 1), show(m["process_count"]),
@@ -1255,6 +1291,7 @@ def render_sessions(snapshot):
             notes = [f"{code} ({row['sessions_count']})" if code == "multiple_sessions" else code for code in notes]
         table.append((
             row["session_key"], row["source"], row["terminal"] or "-", row["agent"], row["mapping_status"],
+            _reported(row),
             show(row["root"]["pid"]),
             show(m["cpu_percent_one_core"], decimals=1), show(m["cpu_percent_machine"], decimals=2),
             show(m["rss_bytes_sampled_sum"], 1024**2, 1), show(m["process_count"]),
@@ -1263,11 +1300,13 @@ def render_sessions(snapshot):
         ))
     widths = [max(map(len, column)) for column in zip(*table)]
     for cells in table:
-        lines.append("  ".join(value.rjust(width) if 5 <= n <= 11 else value.ljust(width)
+        lines.append("  ".join(value.rjust(width) if 6 <= n <= 12 else value.ljust(width)
                                for n, (value, width) in enumerate(zip(cells, widths))).rstrip())
     if len(table) == 1:
         lines.append("No session rows available.")
     lines.extend(discovery["notes"])
     lines.extend(f"Warning: {warning}" for warning in (*snapshot["warnings"], *discovery["coverage"]))
     lines.append("Inclusive process trees may overlap. RSS is sampled. GPU ownership is unknown.")
+    lines.append("STATE is what the agent reports about itself and for how long, unchecked. "
+                 "background: its turn ended, its own commands still run.")
     return "\n".join(lines)

@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from delta_resource import records
-from delta_resource.records import RunRecord, default_state_dir, list_runs, read_run, rebuild_index
+from wsl_resource import records
+from wsl_resource.records import RunRecord, default_state_dir, list_runs, read_run, rebuild_index
 
 
 def _append_series(root, writer):

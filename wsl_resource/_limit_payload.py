@@ -12,7 +12,7 @@ import time
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from delta_resource import backend, config
+from wsl_resource import backend, config
 
 
 # Percent of a logical CPU, MiB, tasks, service watchdog seconds. No swap.
@@ -77,7 +77,7 @@ def _wait(path, seconds):
 def _launch(state, mode):
     # Use the existing isolated service launcher, including its own verification,
     # watchdog, post-stop counters, cancellation protocol and durable receipt.
-    from delta_resource import cli, runner
+    from wsl_resource import cli, runner
     cpu, memory, tasks, wall = PLANS[mode]
     args = cli.parser().parse_args([
         "run", "--batch", "--name", mode, "--wall-seconds", str(wall),
@@ -154,7 +154,7 @@ def _tasks(group):
 
 
 def _payload(state, mode):
-    job_id = os.environ["DELTA_RESOURCE_JOB_ID"]
+    job_id = os.environ.get("WSL_RESOURCE_JOB_ID") or os.environ["DELTA_RESOURCE_JOB_ID"]
     ready = _inside(mode, job_id)
     if mode in ("stop", "cancel"):
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))

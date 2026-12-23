@@ -4,7 +4,7 @@ from copy import deepcopy
 import unittest
 from unittest.mock import patch
 
-from delta_resource import backend, dashboard, session_records
+from wsl_resource import backend, dashboard, session_records
 
 if __package__:
     from .test_dashboard import completed

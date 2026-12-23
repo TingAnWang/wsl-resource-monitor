@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from delta_resource import dashboard, limit_tests as limits
+from wsl_resource import dashboard, limit_tests as limits
 
 
 ROOT = "/api/limit-tests"

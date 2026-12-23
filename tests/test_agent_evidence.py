@@ -1,6 +1,7 @@
 """Agent evidence adapters on fixtures only: Claude records in temporary directories,
 Codex descriptors of a stand-in child process this test starts and stops."""
 
+import dataclasses
 import errno
 import json
 import os
@@ -15,8 +16,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from delta_resource import agent_evidence as ae
-from delta_resource import process_monitor
+from wsl_resource import agent_evidence as ae
+from wsl_resource import agent_state
+from wsl_resource import process_monitor
 
 NS = 4026532999
 MACHINE = "0123456789abcdef0123456789abcdef"
@@ -159,7 +161,8 @@ class ClaudeAcceptance(ClaudeFixture):
     def test_matching_record_is_verified(self):
         self.write()
         result = self.lookup()
-        self.assertEqual(result, ae.Evidence("verified", SID, "claude_session_file", None, 1, None, (SID,)))
+        state = agent_state.AgentState("busy", "claude_session_file", 1766300002000)
+        self.assertEqual(result, ae.Evidence("verified", SID, "claude_session_file", None, 1, None, (SID,), state))
         self.assertIsNone(result.name)
 
     def test_pid_reuse_and_file_of_a_dead_process_are_stale(self):
@@ -301,7 +304,7 @@ class ClaudeValidation(ClaudeFixture):
 import sys, threading
 from types import SimpleNamespace
 sys.path.insert(0, sys.argv[1])
-from delta_resource import agent_evidence as ae
+from wsl_resource import agent_evidence as ae
 root = SimpleNamespace(pid=int(sys.argv[3]), start_ticks=int(sys.argv[4]), agent="claude", age_seconds=10.0)
 adapter = ae.ClaudeRecords(sys.argv[2], namespace=int(sys.argv[5]), machine=sys.argv[6])
 threading.stack_size(1 << 20)
@@ -542,7 +545,7 @@ class ClaudeCache(ClaudeFixture):
             self.assertEqual(dict(fake.calls), {"stat": 1})
         self.write(record(status="waiting"))
         changed, fake = self.counted()
-        self.assertEqual(changed, first)
+        self.assertEqual(changed, dataclasses.replace(first, state=dataclasses.replace(first.state, state="waiting")))
         self.assertEqual((fake.calls["stat"], fake.calls["open"], fake.calls["fstat"], fake.calls["read"],
                           fake.calls["close"]), (1, 1, 1, 1, 1))
 

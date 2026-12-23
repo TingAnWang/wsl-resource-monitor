@@ -13,9 +13,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from delta_resource import local_sessions as trees
-from delta_resource import process_monitor as monitor
-from delta_resource.process_monitor import CensusView, ViewEntry
+from wsl_resource import local_sessions as trees
+from wsl_resource import process_monitor as monitor
+from wsl_resource.process_monitor import CensusView, ViewEntry
 
 BOOT = "00000000-1111-2222-3333-444444444444"
 NS = 4026531836

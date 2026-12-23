@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from delta_resource import capabilities, monitor, process_monitor, session_monitor
+from wsl_resource import capabilities, monitor, process_monitor, session_monitor
 
 
 class ProcessCapabilityTests(unittest.TestCase):

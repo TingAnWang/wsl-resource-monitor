@@ -1,17 +1,18 @@
 # WSL Resource Monitor: beginner runbook
 
-This guide covers **0.9.2**. Pick the scenario that matches what you want to do and follow its steps in order. Each scenario stands on its own and tells you what you should see after each step.
+This guide covers **0.10.0**. Pick the scenario that matches what you want to do and follow its steps in order. Each scenario stands on its own and tells you what you should see after each step.
 
-You do not need Orca for any scenario except the two that name it.
+You do not need Orca for any scenario except 5 and 10.
 
 | I want to… | Go to |
 | --- | --- |
 | Install the monitor for the first time | [Scenario 1](#scenario-1-install-for-the-first-time) |
-| Upgrade from 0.8.0, 0.9.0 or 0.9.1 | [Scenario 2](#scenario-2-upgrade-from-080-090-or-091) |
+| Upgrade from an older version | [Scenario 2](#scenario-2-upgrade-from-an-older-version) |
 | See what is using my CPU and memory | [Scenario 3](#scenario-3-see-what-is-using-your-machine) |
 | See my AI agents, and I do not have Orca | [Scenario 4](#scenario-4-see-your-agents-without-orca) |
 | See my AI agents, and I use Orca | [Scenario 5](#scenario-5-see-your-agents-with-orca) |
 | See my agents in the terminal, without a browser | [Scenario 6](#scenario-6-see-your-agents-in-the-terminal) |
+| Be told when an agent waits for me | [Scenario 14](#scenario-14-be-told-when-an-agent-waits-for-you) |
 | Show readable names instead of long IDs | [Scenario 7](#scenario-7-show-readable-names) |
 | Keep a history of my agent sessions | [Scenario 8](#scenario-8-keep-a-history-of-your-sessions) |
 | See Codex session IDs | [Scenario 9](#scenario-9-see-codex-session-ids) |
@@ -61,39 +62,39 @@ Four words you will meet:
 
 3. Download these three files in your browser. The repository is public, so you need no GitHub account.
 
-   - [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.2/wsl-resource-0.9.2.tar.gz?raw=true)
-   - [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.2/wsl-resource-0.9.2.tar.gz.sha256?raw=true)
-   - [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.9.2/wsl-resource-0.9.2.manifest.sha256?raw=true)
+   - [Installation archive](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.10.0/wsl-resource-0.10.0.tar.gz?raw=true)
+   - [Archive checksum](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.10.0/wsl-resource-0.10.0.tar.gz.sha256?raw=true)
+   - [File manifest](https://github.com/TingAnWang/wsl-resource-monitor/blob/main/downloads/v0.10.0/wsl-resource-0.10.0.manifest.sha256?raw=true)
 
 4. Copy the files from your Windows Downloads folder into a new folder in your Linux home. Replace `YOUR_WINDOWS_NAME` with your Windows user name.
 
    ```sh
    mkdir -p ~/wsl-resource-download
-   cp /mnt/c/Users/YOUR_WINDOWS_NAME/Downloads/wsl-resource-0.9.2* ~/wsl-resource-download/
+   cp /mnt/c/Users/YOUR_WINDOWS_NAME/Downloads/wsl-resource-0.10.0* ~/wsl-resource-download/
    cd ~/wsl-resource-download
    ls
    ```
 
-   You should see three file names that start with `wsl-resource-0.9.2`.
+   You should see three file names that start with `wsl-resource-0.10.0`.
 
 5. Check that the files arrived unchanged, then unpack them. Run the lines one at a time.
 
    ```sh
-   sha256sum -c wsl-resource-0.9.2.tar.gz.sha256
-   tar -xzf wsl-resource-0.9.2.tar.gz
-   sha256sum -c wsl-resource-0.9.2.manifest.sha256
+   sha256sum -c wsl-resource-0.10.0.tar.gz.sha256
+   tar -xzf wsl-resource-0.10.0.tar.gz
+   sha256sum -c wsl-resource-0.10.0.manifest.sha256
    ```
 
-   The first line should print `wsl-resource-0.9.2.tar.gz: OK`. The third prints many lines, and every one should end in `OK`. If any line says `FAILED`, stop and download the files again.
+   The first line should print `wsl-resource-0.10.0.tar.gz: OK`. The third prints many lines, and every one should end in `OK`. If any line says `FAILED`, stop and download the files again.
 
 6. Install.
 
    ```sh
-   cd wsl-resource-0.9.2
+   cd wsl-resource-0.10.0
    python3 install.py
    ```
 
-   You should see `Installed WSL Resource Monitor 0.9.2 at` followed by a path that ends in `.local/bin/wsl-resource`.
+   You should see `Installed WSL Resource Monitor 0.10.0 at` followed by a path that ends in `.local/bin/wsl-resource`.
 
 7. Check the installation.
 
@@ -102,81 +103,45 @@ Four words you will meet:
    "$HOME/.local/bin/wsl-resource" doctor
    ```
 
-   The first command should print `0.9.2`. The second prints about a dozen lines. Look for these two:
+   The first command should print `0.10.0`. The second prints about a dozen lines. Look for these two:
 
    - A line that starts with `Dashboard ready`. It lists what works on your machine.
    - A line that starts with `Sessions ready`. It names the sources the monitor uses to find your agents.
 
    If the first of these lines says that controlled jobs are not ready, you can still do every scenario except 11.
 
-**Keep the folder `~/wsl-resource-download/wsl-resource-0.9.2`.** You need it later to remove or upgrade the monitor.
+**Keep the folder `~/wsl-resource-download/wsl-resource-0.10.0`.** You need it later to remove the monitor.
 
-## Scenario 2: Upgrade from 0.8.0, 0.9.0 or 0.9.1
+## Scenario 2: Upgrade from an older version
 
-**You need:** the unpacked folder of the version you have now, `wsl-resource-0.8.0`, `wsl-resource-0.9.0` or `wsl-resource-0.9.1`, and the unpacked folder `wsl-resource-0.9.2`, next to each other in one folder.
+**You need:** the unpacked folder `wsl-resource-0.10.0`. Do Scenario 1, steps 3 to 5, and stop before step 6. You do not need the files of the version you have now.
 
-- For 0.9.2, do Scenario 1, steps 3 to 5, and stop before step 6.
-- If you deleted the folder of your old version, download its three files from the repository, from the folder `downloads/v0.8.0`, `downloads/v0.9.0` or `downloads/v0.9.1`. Then copy and unpack them as in Scenario 1, steps 4 and 5, with the old version number in place of `0.9.2`.
+This works for every version from 0.3.0 to 0.9.2. If you have Delta Resource 0.2.0, whose command is called `delta-resource`, follow [its own section](INSTALL_WSL.md#upgrade-from-020) instead.
 
 1. Stop your dashboard if it is running: click its terminal and press Ctrl-C.
 
-2. Check which version is installed.
+2. Go to the new folder and run its installer.
+
+   ```sh
+   cd ~/wsl-resource-download/wsl-resource-0.10.0
+   python3 install.py
+   ```
+
+   You should see a line that starts with `Replaced WSL Resource Monitor` and names your old version, and further down a line that starts with `Installed WSL Resource Monitor 0.10.0`. The line that starts with `A dashboard of` matters only if you did not stop your dashboard in step 1.
+
+3. Check the result.
 
    ```sh
    "$HOME/.local/bin/wsl-resource" --version
    ```
 
-   You should see `0.8.0`, `0.9.0` or `0.9.1`. Remember which one: step 4 depends on it. If you see another version, follow [the matching upgrade section](INSTALL_WSL.md#before-upgrading) instead.
-
-3. Check that no limited job is still running.
-
-   ```sh
-   systemctl --user list-units 'delta-resource-*'
-   ```
-
-   You should see `0 loaded units listed.` If jobs are listed, wait until they finish.
-
-4. Go to the folder that holds both unpacked folders, remove the old version with its own installer, and install 0.9.2.
-
-   If step 2 printed `0.9.1`:
-
-   ```sh
-   cd ~/wsl-resource-download
-   python3 wsl-resource-0.9.1/install.py --uninstall &&
-     python3 wsl-resource-0.9.2/install.py
-   ```
-
-   If step 2 printed `0.9.0`:
-
-   ```sh
-   cd ~/wsl-resource-download
-   python3 wsl-resource-0.9.0/install.py --uninstall &&
-     python3 wsl-resource-0.9.2/install.py
-   ```
-
-   If step 2 printed `0.8.0`:
-
-   ```sh
-   cd ~/wsl-resource-download
-   python3 wsl-resource-0.8.0/install.py --uninstall &&
-     python3 wsl-resource-0.9.2/install.py
-   ```
-
-   You should see a line that starts with `Removed` and then a line that starts with `Installed WSL Resource Monitor 0.9.2`.
-
-5. Check the result.
-
-   ```sh
-   "$HOME/.local/bin/wsl-resource" --version
-   ```
-
-   You should see `0.9.2`.
+   You should see `0.10.0`.
 
 Your saved records stay where they were. Nothing needs converting.
 
-**If step 4 says `Package and installer versions disagree`,** nothing was changed. The command used the folder of another version than the one installed. Go back to step 2 and use the block for the version it prints.
+**If step 2 says that controlled jobs are still running,** nothing was changed. A controlled job is a command that you started as in Scenario 11. Wait for the jobs to finish and run step 2 again.
 
-**If step 4 says that controlled jobs are still running,** nothing was changed. Wait for the jobs to finish and run step 4 again.
+**If step 2 says `Installation was modified or is unowned` or `Package and installer versions disagree`,** nothing was changed. The installer found files that are not as an older version left them, or a version that it does not know. [What the installer checks](INSTALL_WSL.md#upgrade-from-030-to-092) explains both.
 
 ## Scenario 3: See what is using your machine
 
@@ -186,12 +151,13 @@ Your saved records stay where they were. Nothing needs converting.
    "$HOME/.local/bin/wsl-resource" dashboard
    ```
 
-   You should see three lines like these:
+   You should see four lines like these:
 
    ```
    Open http://127.0.0.1:8765/#token=…
    Copy the whole link, including the part after #. Without that part the page shows no data.
    Session sources: orca, claude, process-tree; labels: none
+   Alerts: waiting 15 s, finished 60 s, job, memory 90% for 60 s
    ```
 
 2. Copy the whole link from the line that starts with `Open`, including everything after `#token=`, and open it in your browser. The link works only on your own computer. Keep it private: do not put it in screenshots or messages.
@@ -202,7 +168,7 @@ Your saved records stay where they were. Nothing needs converting.
 
 5. Under **Workloads**, choose **Processes**. Choose a sort order such as CPU or memory to find the busiest program. Click a row to see its history.
 
-6. You can switch to another tab or minimize the window and leave the dashboard open. While nobody looks at it, it measures only once every 40 seconds. When you come back, you should see new numbers within about two seconds. The charts show the time you were away as single dots instead of a line. The first CPU number is an average over up to 40 seconds.
+6. You can switch to another tab or minimize the window and leave the dashboard open. While nobody looks at it, it measures only about every 40 seconds. When you come back, you should see new numbers within about two seconds. The charts show the time you were away as single dots instead of a line. The first CPU number is an average over up to 40 seconds.
 
 7. When you have finished, go back to the terminal and press Ctrl-C. Closing the browser tab alone does not stop the dashboard.
 
@@ -234,7 +200,7 @@ Your saved records stay where they were. Nothing needs converting.
    | **Process tree: 1 agent** | It found one agent for which no session ID is available. |
    | **Off: Codex files** | Codex session IDs are switched off, which is the default. See [Scenario 9](#scenario-9-see-codex-session-ids). |
 
-5. Read the rows. Each row is one agent and everything it started. The second line of a row says where the row comes from:
+5. Read the rows. Each row is one agent and everything it started. The second line of a row starts with what the agent says it is doing, if it says so, for example **● Busy 12 min**. The [dashboard guide](DASHBOARD.md#read-the-session-list) explains each word. After that, the line says where the row comes from:
 
    | Second line | Meaning |
    | --- | --- |
@@ -253,7 +219,7 @@ Grey notes need no action. Only amber text reports a failure.
 
 2. Under **Workloads**, choose **Sessions**.
 
-3. Read the rows:
+3. Read the rows. The second line of a row starts with what the agent says it is doing, if it says so, for example **● Busy 12 min**. After that, it says where the row comes from:
 
    | Second line | Meaning |
    | --- | --- |
@@ -283,14 +249,16 @@ Do not use `/usr/bin/orca`. That is a different program, a screen reader.
    "$HOME/.local/bin/wsl-resource" sessions status
    ```
 
-   You should see something like this, with your own values. The line is shortened here.
+   You should see something like this, with your own values. The session ID is shortened here.
 
    ```
    Local sessions   2026-12-22T04:12:08+00:00   observe only   ? = unknown
    Sources: orca, claude, process-tree; labels: none
-   SESSION           SOURCE      TERMINAL  AGENT   MAPPING   PID    CPU%/1  CPU%/VM  RSS MiB  PROCS  THREADS  GPU MiB  NOTES
-   claude:3f9c1a2e…  agent_file  pts/3     claude  verified  41235     4.0     0.25    455.6      6       39        ?  -
+   SESSION           SOURCE      TERMINAL  AGENT   MAPPING   STATE       PID  CPU%/1  CPU%/VM  RSS MiB  PROCS  THREADS  GPU MiB  NOTES
+   claude:3f9c1a2e…  agent_file  pts/3     claude  verified  busy 12m  41235     4.0     0.25    455.6      6       39        ?  -
    Orca is not installed.
+   Inclusive process trees may overlap. RSS is sampled. GPU ownership is unknown.
+   STATE is what the agent reports about itself and for how long, unchecked. background: its turn ended, its own commands still run.
    ```
 
    The line `Orca is not installed.` appears only on a machine without Orca. It is not an error.
@@ -304,6 +272,7 @@ Do not use `/usr/bin/orca`. That is a different program, a screen reader.
    | TERMINAL | The terminal the agent runs in, such as `pts/3`. |
    | AGENT | Which agent it is. |
    | MAPPING | `verified` when the session ID was checked against this exact process. |
+   | STATE | What the agent says it is doing, and for how long: `busy`, `idle`, `waiting` (for you) or `background` (its turn has ended, but commands it started still run). `other` is a word that the monitor does not know. `-` means that the agent reports nothing the monitor can use, which is normal for Codex and Gemini CLI outside Orca. |
    | PID | The agent's process ID. |
    | CPU%/1 | CPU use as a share of one core. 100 means one core fully busy. |
    | CPU%/VM | CPU use as a share of all cores that WSL has. |
@@ -416,15 +385,15 @@ For this source the monitor looks only at which files the Codex process has open
 
 ## Scenario 10: Show only Orca's sessions
 
-Use this if you want the session list exactly as 0.8.0 showed it.
+Use this if you want to see only the sessions that Orca knows.
 
-In the terminal:
+In the terminal, where the output is exactly that of 0.8.0:
 
 ```sh
 "$HOME/.local/bin/wsl-resource" sessions status --session-sources orca
 ```
 
-In the dashboard:
+In the dashboard, where each row also shows the state that Orca reports for the agent:
 
 ```sh
 "$HOME/.local/bin/wsl-resource" dashboard --session-sources orca
@@ -467,7 +436,7 @@ This is the only scenario that starts something. It runs **a new command** under
 | `Address already in use` when you start the dashboard | Another dashboard is running. Stop it with Ctrl-C in its terminal, or add `--port 0`. |
 | The page says **Access required** | Copy the whole link, including `#token=…`, from the latest line that starts with `Open` in the terminal where the dashboard is running now. An address copied from another browser tab does not work. See [Scenario 3](#scenario-3-see-what-is-using-your-machine). |
 | The page says **Offline** | The dashboard was stopped, or WSL was shut down. Start the dashboard again and open the new link. |
-| When you come back to the page, part of the charts is single dots instead of a line | Normal. The page was hidden at that time, and the dashboard then measures only once every 40 seconds. To measure at the full rate all the time, start it with `--idle-interval off`. |
+| When you come back to the page, part of the charts is single dots instead of a line | Normal. The page was hidden at that time, and the dashboard then measures only about every 40 seconds. To measure at the full rate all the time, start it with `--idle-interval off`. |
 | The Sessions list is empty | Read the sentence in the list: it says why. Most often no agent is running, or the agent started less than 3 seconds ago. |
 | My agent is running but has no row | Wait 3 seconds, or up to 30 seconds with Orca. Also check that the agent runs inside the same WSL distribution: agents on the Windows side or in containers are not shown. |
 | A Claude Code row says **Process tree only** | Click the row. The inspector says in a sentence why the session ID could not be used, for example that the record was not readable. The measurements are still correct. |
@@ -489,7 +458,7 @@ This is the only scenario that starts something. It runs **a new command** under
 2. Go to the folder you kept in Scenario 1 and run its installer with `--uninstall`.
 
    ```sh
-   cd ~/wsl-resource-download/wsl-resource-0.9.2
+   cd ~/wsl-resource-download/wsl-resource-0.10.0
    python3 install.py --uninstall
    ```
 
@@ -498,6 +467,66 @@ This is the only scenario that starts something. It runs **a new command** under
 Removal keeps your recordings. They are in `~/.local/state/wsl-resource`. Delete that folder yourself only if you no longer want them.
 
 **If it says that controlled jobs are still running,** nothing was removed. Wait for the jobs to finish and run it again.
+
+## Scenario 14: Be told when an agent waits for you
+
+The dashboard can tell you when an agent waits for your answer, so that you do not have to watch its terminal. It also tells you when an agent has finished a turn that took a minute or longer, when a command that you started as in Scenario 11 fails, and when the machine runs short of memory. Each of these is called an **alert**. Your browser can show an alert on your screen as a **notification** while you work in another window.
+
+**You need:** an agent that reports its state. Claude Code does. Inside Orca, the other agents that Orca lists can do so too. Codex and Gemini CLI outside Orca do not, so the monitor cannot tell when they wait.
+
+1. Start the dashboard in a terminal that you can leave open.
+
+   ```sh
+   "$HOME/.local/bin/wsl-resource" dashboard
+   ```
+
+   The line that starts with `Alerts:` should begin with `Alerts: waiting 15 s`. This means that you are told about an agent once it has waited for 15 seconds.
+
+2. Open the whole link in your browser, for example in Chrome on Windows, as in [Scenario 3](#scenario-3-see-what-is-using-your-machine), step 2.
+
+3. Find **Alerts** near the top of the page. If nothing has happened yet, it says **No alerts.** Beside the button **Enable notifications** you should see **Not asked**.
+
+4. Click **Enable notifications**. The browser asks whether this address may show notifications. Allow it.
+
+   The text beside the button should change to **Notifications on**, and the button to **Pause notifications**.
+
+5. Go back to your work. Leave the browser running and the dashboard's tab open. The tab can be in the background, and the window can be minimized.
+
+6. When an agent has waited for you for 15 seconds, you should see a notification with the title **WSL Resource Monitor** and a sentence such as:
+
+   ```
+   claude 3f9c1a2e (pts/3) is waiting for you.
+   ```
+
+   It names the kind of agent, the start of its session ID and its terminal. It usually comes within seconds after that. In some cases it can take a minute or two, for example when the browser slows down pages in the background.
+
+7. Go to that agent's terminal and answer it. The notification should then disappear by itself. If you click the notification instead, the browser brings the dashboard forward and selects the agent's row.
+
+You do not get a notification while you are looking at the dashboard. The alert is then in the list **Alerts**, and the tab's title shows the number of active alerts, for example **(1) WSL Resource Monitor**.
+
+**To have quiet for a while,** click **Pause notifications**. The list goes on. Click **Resume notifications** when you want them again.
+
+**To change what you are told about,** stop the dashboard with Ctrl-C, start it again with one of these commands and open the new link:
+
+| I want… | Command |
+| --- | --- |
+| To hear about a waiting agent only after a minute | `"$HOME/.local/bin/wsl-resource" dashboard --alert waiting=60` |
+| No alert when an agent has finished a turn | `"$HOME/.local/bin/wsl-resource" dashboard --alert finished=off` |
+| To hear about memory at 80% instead of 90% | `"$HOME/.local/bin/wsl-resource" dashboard --alert memory=80` |
+| No alerts at all | `"$HOME/.local/bin/wsl-resource" dashboard --alerts off` |
+
+You can use `--alert` several times in one command, once for each thing you want to change. The [dashboard guide](DASHBOARD.md#alerts-and-notifications) lists everything you can set.
+
+**If no notification comes,** look at the text beside the button:
+
+| You see | What to do |
+| --- | --- |
+| **Not asked** | Click **Enable notifications** and answer the browser's question. |
+| **Blocked by the browser** | Notifications were refused for this address. Allow them in the browser's settings for this site. The text should then change to **Notifications on**. |
+| **Paused in this tab** | Click **Resume notifications**. |
+| **Notifications on** | Check that Windows shows notifications of your browser and that **Do not disturb** is off. The page cannot see these settings. |
+
+After you restart the dashboard, open its new link. The old tab gets no more alerts.
 
 ## Where to read more
 

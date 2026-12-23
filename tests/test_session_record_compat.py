@@ -17,7 +17,7 @@ import tempfile
 import unittest
 import zlib
 
-from delta_resource import session_records as sr
+from wsl_resource import session_records as sr
 
 try:
     from .test_session_records import _at, _snapshot as orca_snapshot
@@ -32,18 +32,18 @@ LOCAL_PREFIXES = ("claude:", "codex:", "tree:")
 
 
 def recorder_080():
-    """The 0.8.0 module, executed from its exact source as delta_resource._session_records_080
+    """The 0.8.0 module, executed from its exact source as wsl_resource._session_records_080
     (its relative imports resolve to this package's records and session_identity, which 0.9.0
     has not changed)."""
     source = zlib.decompress(base64.b64decode("".join(RECORDER_0_8_0)))
     if hashlib.sha256(source).hexdigest() != RECORDER_0_8_0_SHA256:
         raise AssertionError("the frozen 0.8.0 recorder changed")
-    name = "delta_resource._session_records_080"
+    name = "wsl_resource._session_records_080"
     module = sys.modules.get(name)
     if module is None:
         spec = importlib.util.spec_from_loader(name, loader=None)
         module = importlib.util.module_from_spec(spec)
-        module.__package__ = "delta_resource"
+        module.__package__ = "wsl_resource"
         exec(compile(source, "session_records@3d3ddfa.py", "exec"), module.__dict__)
         sys.modules[name] = module
     return module
@@ -410,6 +410,30 @@ class LocalHistory(Store):
             "session_key", "instance_key", "agent", "source", "evidence", "mapping_status", "control_mode",
             "root", "terminal", "age_seconds", "nested_agents", "sessions_count", "reasons", "measured",
             "metrics", "missing"})
+
+
+class ReportedStates(Store):
+    """agent_state, which snapshots of 0.10.0 carry on every row, is not recorded."""
+
+    # The line that delta_resource/session_records.py of tag v0.9.2 wrote from the snapshot below
+    # without the key, and from the same snapshot with it.
+    LINE_0_9_2 = (3353, "d9c2e1da80189cde6d0403513a0cc1c776a4c1e5b7e3357be8ffe708bb372d13")
+
+    def test_a_record_of_rows_with_a_state_is_the_record_of_0_9_2(self):
+        snapshot = merged(12, [local("claude:" + SID_A, 12, start=10, rate=25.0), local(TREE, 12, pid=77)],
+                          base=orca_snapshot(12, previous=10, delta=0.5))
+        snapshot["sessions"][0]["root"]["uid"] = 1000
+        stated = json.loads(json.dumps(snapshot))
+        stated["sessions"][0]["agent_state"] = {"state": "busy", "source": "orca_agent_list", "age_seconds": None}
+        for row, state in zip(stated["local_sessions"],
+                              ({"state": "waiting", "source": "claude_session_file", "age_seconds": 40.0}, None)):
+            row["agent_state"] = state
+        for name, data in (("without", snapshot), ("with", stated)):
+            with self.subTest(name=name):
+                sr.append_observation(self.store(name), data)
+                line, = self.lines(self.store(name))
+                self.assertNotIn(b"agent_state", line)
+                self.assertEqual((len(line), hashlib.sha256(line).hexdigest()), self.LINE_0_9_2)
 
 
 CANARY_DIR = "canary-dir-Zr4"

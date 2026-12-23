@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
-from delta_resource import backend, cli, dashboard, session_cache, session_monitor
+from wsl_resource import alerts, backend, cli, dashboard, session_cache, session_monitor
 
 if __package__:
     from .test_session_cli import BUNDLE, fake_metadata, observation, primed, settle
@@ -287,7 +287,8 @@ class Sampling(unittest.TestCase):
         self.jobs.assert_called_once_with(Path("unused"), {}, include_gpu_processes=False,
                                           history_cache=self.sampler._history_cache, gpu_probe=mock.ANY,
                                           cpu_window=self.sampler._cpu_window)
-        self.observer.assert_called_once_with(None, metadata=BUNDLE, roots=self.sampler._metadata.roots)
+        self.observer.assert_called_once_with(None, metadata=BUNDLE, roots=self.sampler._metadata.roots,
+                                              states={})
         self.fetch.assert_called_once_with("/fixture/orca", optional=False, seconds=5.0, compile_cache=True,
                                            owner=self.sampler._metadata._owner)
         for _ in range(3):
@@ -629,6 +630,7 @@ class Sampling(unittest.TestCase):
 
     def test_event_deltas_identity_reset_and_rollover(self):
         self.sampler._events = dashboard.deque(maxlen=3)
+        self.sampler._alerts = None  # An alert is an event too; test_alerts.py has those.
         with mock.patch.object(dashboard, "MAX_EVENTS", 3):
             self.assertEqual(self.tick()["events"], [])
             self.jobs.return_value = controlled(2)
@@ -765,10 +767,10 @@ class HTTPTests(unittest.TestCase):
     def test_exact_static_allowlist_and_packaging(self):
         root = Path(__file__).resolve().parents[1]
         project = tomllib.loads((root / "pyproject.toml").read_text())
-        files = project["tool"]["setuptools"]["package-data"]["delta_resource"]
+        files = project["tool"]["setuptools"]["package-data"]["wsl_resource"]
         self.assertCountEqual(files, ["static/index.html", "static/app.js", "static/style.css"])
         for target, (name, mime) in dashboard._STATIC.items():
-            self.assertEqual(self.request(target), (root / "delta_resource/static" / name).read_bytes())
+            self.assertEqual(self.request(target), (root / "wsl_resource/static" / name).read_bytes())
         for target in ("/index.html", "/../cli.py", "/%2E%2E/cli.py", "/style.css?v=1",
                        f"http://{self.url.netloc}/app.js", "/api/snapshot/", "/static/app.js", "/api/stop"):
             with self.subTest(target=target):
@@ -835,14 +837,16 @@ class DashboardCLI(unittest.TestCase):
             serve.assert_called_once_with(Path("unused"), port=8765, interval=2, session_interval=6, orca_cli=None,
                                           discovery="auto", process_scope="user", agent_rules=None,
                                           metadata_interval=30, session_sources=None, session_labels=(),
-                                          claude_config_dir=None, codex_home=None, idle_interval=40)
+                                          claude_config_dir=None, codex_home=None, idle_interval=40,
+                                          alert_rules=alerts.DEFAULTS)
             self.assertEqual(cli.main(["dashboard", "--port", "0", "--interval", "0.5",
                                        "--session-interval", "3.25", "--orca-cli", "./fixture",
                                        "--session-metadata-interval", "45", "--idle-interval", "50"]), 0)
             serve.assert_called_with(Path("unused"), port=0, interval=.5, session_interval=3.25, orca_cli="./fixture",
                                      discovery="auto", process_scope="user", agent_rules=None,
                                      metadata_interval=45, session_sources=None, session_labels=(),
-                                     claude_config_dir=None, codex_home=None, idle_interval=50)
+                                     claude_config_dir=None, codex_home=None, idle_interval=50,
+                                     alert_rules=alerts.DEFAULTS)
             for option, value in (("--port", "-1"), ("--port", "65536"), ("--port", "1.2"),
                                   ("--interval", "0"), ("--interval", "NaN"), ("--interval", "inf"),
                                   ("--session-interval", "-1"), ("--session-interval", "0.09"),

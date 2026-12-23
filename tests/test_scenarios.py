@@ -23,10 +23,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
-from delta_resource import backend, cli, config, monitor, records, runner
+from wsl_resource import backend, cli, config, monitor, records, runner
 
 
-LIVE = os.getenv("DELTA_RESOURCE_SCENARIO_TESTS") == "1"
+def switch(name, default=None):
+    """The test switch WSL_RESOURCE_<name>, or else DELTA_RESOURCE_<name>, its name up to 0.9.2.
+
+    For every test module. It is defined here because this file also runs alone inside a job.
+    """
+    return os.environ.get("WSL_RESOURCE_" + name) or os.environ.get("DELTA_RESOURCE_" + name, default)
+
+
+LIVE = switch("SCENARIO_TESTS") == "1"
 TOOL = ROOT / "bin/wsl-resource"
 MIB = 2**20
 GROUP = (60, 256, 24)
@@ -259,7 +267,7 @@ class Offline(Checks):
                 patch.object(sys, "argv", ["_gate.py", "fixture", "start"]), \
                 patch.dict(posix.environ, {b"INVOCATION_ID": self.invocation.encode()}):
             with self.assertRaises(SystemExit) as exc:
-                runpy.run_module("delta_resource._gate", run_name="__main__")
+                runpy.run_module("wsl_resource._gate", run_name="__main__")
         self.check("hello sent before EOF", 1, conn.sendall.call_count)
         self.check("gate exit", 125, exc.exception.code)
         self.check("exec attempts", 0, execute.call_count)
@@ -717,7 +725,7 @@ class _Service:
                 os.close(fd)
 
 
-@unittest.skipUnless(LIVE, "requires DELTA_RESOURCE_SCENARIO_TESTS=1")
+@unittest.skipUnless(LIVE, "requires WSL_RESOURCE_SCENARIO_TESTS=1")
 class Live(Checks):
     def setUp(self):
         super().setUp()

@@ -11,10 +11,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from delta_resource import agent_evidence as ae
-from delta_resource import local_sessions
-from delta_resource import process_monitor
-from delta_resource import session_sources as ss
+from wsl_resource import agent_evidence as ae
+from wsl_resource import local_sessions
+from wsl_resource import process_monitor
+from wsl_resource import session_sources as ss
 
 try:
     from .test_local_sessions import BOOT, HZ, NS, REFERENCE, census_of, entry, plain, random_tables, view

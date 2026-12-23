@@ -23,8 +23,10 @@ Two adapters, one interface (``lookup(root, now)``, ``retain(keys)``, ``describe
     a fixed pattern is kept. Nothing under the Codex home is opened.
 
 Nothing else under an agent's directory is opened, listed or read. Only validated
-IDs and enums leave a parse; the agent-reported session ``name`` leaves it only when
-the adapter was built with ``names=True``, sanitised like a rule label. Nothing is
+IDs and enums leave a parse, and of a Claude record the state that the agent reports
+about itself (``status`` and ``statusUpdatedAt``) as a fixed word and a time
+(``agent_state``); the agent-reported session ``name`` leaves it only when the
+adapter was built with ``names=True``, sanitised like a rule label. Nothing is
 logged and no exception carries file content. Not thread-safe: one caller thread.
 """
 
@@ -36,6 +38,8 @@ import re
 import stat
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from . import agent_state
 
 VERIFIED = "verified"
 AMBIGUOUS = "ambiguous"
@@ -103,7 +107,9 @@ class Evidence:
     sessions_count: 1 when verified, the count with ``multiple_sessions``, else
     None. name: the agent-reported session name, sanitised; only from an adapter
     built with ``names=True``; never in ``repr``. claims: the session IDs this
-    root holds (at most MAX_CLAIMS), for ``mark_conflicts``.
+    root holds (at most MAX_CLAIMS), for ``mark_conflicts``. state: the
+    ``agent_state.AgentState`` that a verified Claude record reports; None in
+    every other case.
     """
 
     status: str | None = None
@@ -113,6 +119,7 @@ class Evidence:
     sessions_count: int | None = None
     name: str | None = field(default=None, repr=False)
     claims: tuple = ()
+    state: agent_state.AgentState | None = None
 
 
 NONE = Evidence()
@@ -122,8 +129,8 @@ def _failure(evidence, reason):
     return Evidence(evidence=evidence, reason=reason)
 
 
-def _verified(evidence, session_id, name=None):
-    return Evidence(VERIFIED, session_id, evidence, None, 1, name, (session_id,))
+def _verified(evidence, session_id, name=None, state=None):
+    return Evidence(VERIFIED, session_id, evidence, None, 1, name, (session_id,), state)
 
 
 def sanitise_label(value):
@@ -290,7 +297,8 @@ def _parse_record(raw, pid, start, namespace, machine, names):
         return False, _failure(CLAUDE_SESSION_FILE, PID_NAMESPACE_MISMATCH)
     if record_pid != pid or int(ticks) != start:
         return False, _failure(CLAUDE_SESSION_FILE, AGENT_FILE_STALE)
-    return False, _verified(CLAUDE_SESSION_FILE, session, sanitise_label(data.get("name")) if names else None)
+    return False, _verified(CLAUDE_SESSION_FILE, session, sanitise_label(data.get("name")) if names else None,
+                            agent_state.from_claude(data.get("status"), data.get("statusUpdatedAt")))
 
 
 def _signature(info):
@@ -300,7 +308,7 @@ def _signature(info):
 @dataclass(slots=True)
 class _Record:
     """The cached outcome of the last read of one instance's record. Holds no text
-    but validated IDs, enums and (with names) the sanitised name."""
+    but validated IDs, enums, the reported state and (with names) the sanitised name."""
 
     signature: tuple
     outcome: Evidence
@@ -517,11 +525,38 @@ class ClaudeRecords:
                 del self._entries[next(iter(self._entries))]
         return entry.result(now)
 
+    def changed(self):
+        """True when a record kept here is no longer the file that was last read: its signature
+        differs, or it is gone. The next lookup of its root then reads it, or drops it.
+
+        At most one stat for each kept record, by name, and no open and no read. Nothing kept here
+        changes. A record that cannot be looked at counts as unchanged. A root without a record
+        has nothing to compare, so a first record is found by a lookup only."""
+        if self._fd is None:
+            return False
+        for (pid, _), entry in self._entries.items():
+            try:
+                info = os.stat("%d.json" % pid, dir_fd=self._fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                continue
+            if _signature(info) != entry.signature:
+                return True
+        return False
+
     def retain(self, keys):
         """Forget every instance not in keys ((pid, start_ticks) pairs)."""
         keys = set(keys)
         for key in [key for key in self._entries if key not in keys]:
             del self._entries[key]
+
+    def twin(self):
+        """Another reader of the same directory, with a descriptor and a cache of its own. It keeps
+        no name."""
+        other = ClaudeRecords(self.config_dir, uid=self.uid, namespace=self.namespace, machine=self.machine or "")
+        other.namespace = self.namespace  # also when it is not known
+        return other
 
     def absent(self, now):
         """True when the latest lookup found no sessions directory under the configuration
@@ -839,13 +874,13 @@ def mark_conflicts(results):
     """Mark roots that claim one session ID. results maps any root key to its
     Evidence; returns a new dict in which every root sharing a claim (same evidence
     source, same ID) with another root is ambiguous with identity_conflict, with no
-    session ID and no name. Other entries are returned unchanged."""
+    session ID, no name and no state. Other entries are returned unchanged."""
     owners = {}
     for key, evidence in results.items():
         for claim in evidence.claims:
             owners.setdefault((evidence.evidence, claim), set()).add(key)
     conflicted = {key for keys in owners.values() if len(keys) > 1 for key in keys}
-    return {key: replace(evidence, status=AMBIGUOUS, session_id=None, reason=IDENTITY_CONFLICT, name=None)
+    return {key: replace(evidence, status=AMBIGUOUS, session_id=None, reason=IDENTITY_CONFLICT, name=None, state=None)
             if key in conflicted else evidence for key, evidence in results.items()}
 
 
@@ -865,6 +900,7 @@ class AgentEvidence:
         if "codex" in sources:
             codex = {key: value for key, value in options.items() if key in ("uid", "proc_root")}
             self.adapters["codex"] = CodexDescriptors(codex_home, environ=environ, **codex)
+        self._claimed = None  # the reader behind states(), made at its first use
 
     def __enter__(self):
         return self
@@ -875,6 +911,8 @@ class AgentEvidence:
     def close(self):
         for adapter in self.adapters.values():
             adapter.close()
+        if self._claimed is not None:
+            self._claimed.close()
 
     def lookup(self, root, now):
         adapter = self.adapters.get(root.agent)
@@ -892,6 +930,30 @@ class AgentEvidence:
         for adapter in self.adapters.values():
             adapter.retain(results)
         return mark_conflicts(results)
+
+    def states(self, roots, now):
+        """{(pid, start_ticks): AgentState} for the claude roots that another source identifies
+        (Orca): what their records report, and nothing else of them. Call it once per
+        observation; it forgets the records of roots not passed.
+
+        A lookup here can change nothing that observe() returns, now or later. It takes no part in
+        the marking of conflicts, and it reads through a twin of the claude adapter: a directory
+        found missing here, or a record read here, is unknown to the adapter that names sessions.
+        """
+        first = self.adapters.get("claude")
+        if first is None or self._claimed is None and not roots:
+            return {}
+        if self._claimed is None:
+            self._claimed = first.twin()
+        found = {_instance(root): self._claimed.lookup(root, now).state for root in roots}
+        self._claimed.retain(found)
+        return {key: state for key, state in found.items() if state is not None}
+
+    def changed(self):
+        """True when a Claude record that the latest observation read has changed since
+        (ClaudeRecords.changed), those behind states() included."""
+        return any(records is not None and records.changed()
+                   for records in (self.adapters.get("claude"), self._claimed))
 
     def absent(self, agent, now):
         """True when the adapter for agent ("claude", "codex") is on and its directory does

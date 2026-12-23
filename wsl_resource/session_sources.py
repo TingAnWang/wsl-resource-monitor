@@ -26,6 +26,11 @@ of their own. Measurements (sums over the tree's members, from the census) are g
 row whose tree is intact, whatever its mapping status: the tree is a kernel fact, the mapping
 status describes the session identity only.
 
+A verified Claude row also carries the state its record reports (agent_state: busy, idle, ...). It
+is the agent's own word, a label: it changes no key, identity, status, reason or measurement. The
+record of a claude root behind a verified Orca row is looked up for that state alone; the Orca row
+stands as Orca gives it.
+
 Opt-in labels (--session-labels): "directory", the last component of the root's working
 directory, read with the process pinned and cached per process instance for at most
 LABEL_REFRESH_SECONDS; "name", the session name from the agent's own record. With labels off no
@@ -43,9 +48,10 @@ from dataclasses import dataclass, field
 from operator import attrgetter
 from typing import NamedTuple
 
-from . import local_sessions
+from . import agent_state, local_sessions, session_monitor
 from .agent_evidence import (AMBIGUOUS, NONE, NO_SESSION_IDENTITY, VERIFIED, AgentEvidence,
                              sanitise_label)
+from .agent_state import AgentState
 
 SOURCES = ("orca", "claude", "codex", "process-tree")
 LOCAL_SOURCES = ("claude", "codex", "process-tree")
@@ -157,6 +163,12 @@ def root_notes(roots):
     return notes
 
 
+def wall_ms():
+    """The wall clock in milliseconds since 1970, to which the age of a reported state counts. A
+    caller reads it after an observation, so a state that began during it is not still to come."""
+    return time.time_ns() // 10**6
+
+
 def _valid(pid, start):
     return (type(pid) is int and 0 < pid <= _PID_MAX and type(start) is int and 0 < start < 2**64)
 
@@ -170,6 +182,8 @@ class OrcaClaims:
     holds the roots Orca withheld for confirmation (metadata_stale). terminal maps each agent
     root that Orca's census found inside an Orca terminal to the boot clock tick at which it
     became a root. census_ticks is the boot clock tick just after Orca's latest census, or None.
+    states maps the key of a verified row to the state that Orca's list gives it, and listed_ticks
+    is the boot clock tick at which that list was fetched, or None when it is not known.
     """
 
     state: str = "working"
@@ -177,14 +191,17 @@ class OrcaClaims:
     waiting: frozenset = frozenset()
     terminal: dict = field(default_factory=dict)
     census_ticks: int | None = None
+    states: dict = field(default_factory=dict)
+    listed_ticks: int | None = None
 
 
 WAITING = OrcaClaims("waiting")
 
 
-def orca_claims(snapshot, roots=None):
+def orca_claims(snapshot, roots=None, states=None, listed_ticks=None):
     """Claims from one Orca observation (session_monitor.probe_sessions) and, for the dashboard's
-    cached observations, the Roots ledger that observation updated (session_monitor.Roots)."""
+    cached observations, the Roots ledger that observation updated (session_monitor.Roots). states:
+    what probe_sessions put into the caller's dict of that name. listed_ticks: see OrcaClaims."""
     verified = {}
     rows = snapshot.get("sessions") if isinstance(snapshot, dict) else None
     for row in rows if isinstance(rows, list) else ():
@@ -204,7 +221,22 @@ def orca_claims(snapshot, roots=None):
             if key[2] and _valid(key[0], key[1]) and type(became) is int:
                 terminal[key[0], key[1]] = became
         ticks = roots.ticks if type(getattr(roots, "ticks", None)) is int else None
-    return OrcaClaims("working", verified, frozenset(waiting), terminal, ticks)
+    return OrcaClaims("working", verified, frozenset(waiting), terminal, ticks, states or {}, listed_ticks)
+
+
+def _shown(records, orca):
+    """{key of an Orca row: AgentState} for records, the states that the claude roots behind verified
+    Orca rows report themselves, by root: agent_state.shown for each, against Orca's word."""
+    if not records:
+        return {}
+    # A record's time is on the wall clock, the list's on the boot clock. The list's age, which no
+    # setting of the wall clock changes, is taken from the wall clock of now. So a record written after
+    # the clock was set still compares correctly with a list fetched before.
+    now_ms = wall_ms()
+    listed_ms = None if orca.listed_ticks is None else (
+        now_ms - (session_monitor._boot_ticks() - orca.listed_ticks) * 1000 // os.sysconf("SC_CLK_TCK"))
+    return {orca.verified[root]: agent_state.shown(orca.states.get(orca.verified[root]), state, listed_ms, now_ms)
+            for root, state in records.items()}
 
 
 class _Root(NamedTuple):
@@ -215,6 +247,10 @@ class _Root(NamedTuple):
     agent: str
     age_seconds: float | None
     pid_namespace: int | None
+
+
+def _root(tree):
+    return _Root(tree.pid, tree.start_ticks, tree.agent, tree.age_seconds, tree.entry.pid_namespace)
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,7 +266,8 @@ class LocalRow:
     unmapped. reasons: codes from REASONS, in that order. sessions_count: only with
     multiple_sessions. measured: the tree is intact, so the sums are published; missing then
     counts the members without each value (a CPU sum with missing members is a lower bound).
-    labels: only what --session-labels asked for and could be read; never in repr.
+    labels: only what --session-labels asked for and could be read; never in repr. agent_state:
+    the state that a verified row's own record reports (agent_state.AgentState), else None.
     """
 
     key: str
@@ -257,6 +294,7 @@ class LocalRow:
     missing: local_sessions.Missing
     labels: dict = field(default_factory=dict, repr=False)
     tree: object = field(default=None, repr=False, compare=False)
+    agent_state: AgentState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,7 +314,9 @@ class LocalSessions:
     source ("claude", "codex", "process_tree") one of disabled, idle, working, absent, failing.
     overlaps: keys of Orca rows whose process tree overlaps a local row (both get
     nested_overlap). request_orca: a root is waiting for the Orca path's first look; an early
-    Orca observation shortens the hold.
+    Orca observation shortens the hold. orca_states: for verified Orca rows whose root is a claude
+    process with a state in its own record, the state to show (agent_state.AgentState) by the row's
+    key: the record's, or Orca's where agent_state.shown prefers it. The other rows keep Orca's.
     """
 
     available: bool
@@ -286,6 +326,7 @@ class LocalSessions:
     states: dict
     overlaps: frozenset = frozenset()
     request_orca: bool = False
+    orca_states: dict = field(default_factory=dict)
 
     @property
     def failures(self):
@@ -427,6 +468,14 @@ class SessionSources:
         """The active local sources and labels, as names (for start-up output and frames)."""
         return {"sources": list(self.sources), "labels": list(self.labels)}
 
+    def changed(self):
+        """Whether an agent record that the latest observation read has changed since, so that an
+        observation now would show something new. For a caller that waits between observations, on
+        the same thread: at most one stat for each such record, no open and no read, and nothing
+        that the next observation finds is different for it. Never raises; False when no record is
+        known or the sources are closed."""
+        return not self._closed and self._evidence is not None and self._evidence.changed()
+
     def observe_census(self, census, orca=None, now=None):
         """observe() for a process_monitor.Census after its observe(). With no recognised agent
         in that observation (Census.recognised(), a constant-time check) no view is built: the
@@ -447,6 +496,7 @@ class SessionSources:
     def _forget(self, roots, now):
         if self._evidence is not None:
             self._evidence.observe(roots, now)
+            self._evidence.states((), now)
         if self._directories is not None:
             self._directories.retain((root.pid, root.start_ticks) for root in roots)
         self._asked &= {(root.pid, root.start_ticks) for root in roots}
@@ -474,9 +524,12 @@ class SessionSources:
         working = orca is not None and orca.state == "working"
         hz = view.clock_ticks_per_second
         boot_ticks = view.boot_ns * hz // 10**9 if hz and view.boot_ns is not None else None
-        candidates, request, claimed = [], False, set()
+        candidates, request, claimed, named = [], False, set(), []
         for tree in trees.roots:
             counts["nested"] += len(tree.nested)
+            if working and "claude" in self.sources:
+                named.extend(item for item in (tree, *tree.nested)
+                             if item.agent == "claude" and (item.pid, item.start_ticks) in orca.verified)
             ident = (tree.pid, tree.start_ticks)
             if not _valid(*ident) or tree.agent not in AGENTS:
                 counts["invalid"] += 1
@@ -515,8 +568,7 @@ class SessionSources:
 
         # The root's own PID namespace, from its census entry (equal to the view's for every root
         # the tree tier admits today; the root's own is the one its record must name).
-        roots = [_Root(tree.pid, tree.start_ticks, tree.agent, tree.age_seconds, tree.entry.pid_namespace)
-                 for tree in candidates]
+        roots = [_root(tree) for tree in candidates]
         evidence, failed = {}, False
         try:
             if self._evidence is not None:
@@ -524,6 +576,12 @@ class SessionSources:
         except Exception:  # never forward exception text; the rows fall back to their trees
             evidence, failed = {}, True
             reasons.append("evidence_failed")
+        orca_states = {}
+        try:
+            if self._evidence is not None:
+                orca_states = _shown(self._evidence.states([_root(tree) for tree in named], now), orca)
+        except Exception:  # a label is missing; no row and no status depends on it
+            orca_states = {}
         if self._directories is not None:
             self._directories.retain((root.pid, root.start_ticks) for root in roots)
         self._asked &= {(tree.pid, tree.start_ticks) for tree in trees.roots}
@@ -549,7 +607,7 @@ class SessionSources:
         if counts["invalid"]:
             reasons.append("invalid_root")
         return LocalSessions(True, tuple(rows), counts, tuple(reasons),
-                             self._states(True, results, failed, now), overlaps, request)
+                             self._states(True, results, failed, now), overlaps, request, orca_states)
 
     def _row(self, view, tree, result, now):
         if result.status == VERIFIED and result.session_id:
@@ -581,7 +639,8 @@ class SessionSources:
             age_seconds=tree.age_seconds, nested_agents=len(tree.nested), measured=tree.intact,
             process_count=tree.process_count, cpu_percent_one_core=tree.cpu_percent_one_core,
             cpu_percent_machine=tree.cpu_percent_machine, rss_bytes=tree.rss_bytes,
-            threads_count=tree.threads_count, missing=tree.missing, labels=labels, tree=tree)
+            threads_count=tree.threads_count, missing=tree.missing, labels=labels, tree=tree,
+            agent_state=result.state if status == "verified" else None)
 
     @staticmethod
     def _overlaps(view, rows, orca):
@@ -644,4 +703,5 @@ __all__ = [
     "AGENTS", "DEFAULT_SOURCES", "FAILURES", "LABELS", "LOCAL_SOURCES", "LocalRow", "LocalSessions",
     "ORCA_AGENTS", "ORCA_HOLD_SECONDS", "OrcaClaims", "REASONS", "SETTLE_SECONDS", "SOURCES",
     "SessionSources", "WAITING", "orca_claims", "parse_labels", "parse_sources", "resolve", "root_notes",
+    "wall_ms",
 ]

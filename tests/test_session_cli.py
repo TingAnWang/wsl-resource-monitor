@@ -14,9 +14,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-import delta_resource
-from delta_resource import backend, cli, records, runner, session_identity, session_monitor, session_records
-from delta_resource import process_monitor, session_sources
+import wsl_resource
+from wsl_resource import backend, cli, records, runner, session_identity, session_monitor, session_records
+from wsl_resource import agent_state, process_monitor, session_sources
 
 try:
     from .test_capabilities import agent_directory_guard
@@ -151,7 +151,7 @@ class FakeCensus:
 
 
 def empty_view(tick=1):
-    from delta_resource.process_monitor import CensusView
+    from wsl_resource.process_monitor import CensusView
     return CensusView(boot_id="00000000-1111-2222-3333-444444444444", scope="user", monotonic_ns=tick * 10**9,
                       boot_ns=100 * 10**9, clock_ticks_per_second=100, logical_cpus=4, pid_namespace=4026531836,
                       complete=True, reasons=(), entries=())
@@ -171,7 +171,7 @@ class SessionFixture(unittest.TestCase):
                                           ORCA_SESSION_ID="outside", API_KEY="private-value",
                                           CLAUDE_CONFIG_DIR=str(agents / "claude"),
                                           CODEX_HOME=str(agents / "codex")))
-        from delta_resource import process_monitor
+        from wsl_resource import process_monitor
         FakeCensus.instances, FakeCensus.planned = [], []
         self.enterContext(mock.patch.object(process_monitor, "Census", FakeCensus))
         self.enterContext(mock.patch.object(session_monitor, "STATUS_RATE_SECONDS", 0))
@@ -211,8 +211,8 @@ class SessionCLI(SessionFixture):
                                               "unassigned_jobs": [], "coverage": {}}),
             render_summary=mock.Mock(return_value="Declared jobs and separate observations"),
         )
-        self.enterContext(mock.patch.object(delta_resource, "session_monitor", self.discovery, create=True))
-        self.enterContext(mock.patch.object(delta_resource, "session_records", self.history, create=True))
+        self.enterContext(mock.patch.object(wsl_resource, "session_monitor", self.discovery, create=True))
+        self.enterContext(mock.patch.object(wsl_resource, "session_records", self.history, create=True))
 
     def test_full_immutable_declaration_and_separate_parent_fields(self):
         session = {"session_id": "review.1", "agent": "Reviewer 甲", "model": "model-v1",
@@ -409,7 +409,7 @@ class SessionIntegration(SessionFixture):
         self.assertIn("invalid_registration", row["record_issues"])
 
     def test_recording_interrupt_retains_only_the_completed_baseline(self):
-        from delta_resource import session_monitor
+        from wsl_resource import session_monitor
 
         with mock.patch.object(session_monitor, "probe_sessions", side_effect=[observation(0), KeyboardInterrupt()]):
             out, _ = self.command("sessions", "monitor", "--record", "--json", *ORCA_ONLY, expected=130)
@@ -421,7 +421,7 @@ class SessionIntegration(SessionFixture):
         self.assertEqual(row["coverage"]["measured_intervals"], 0)
 
     def test_missing_discovery_coverage_at_either_endpoint_invalidates_cpu(self):
-        from delta_resource import session_monitor
+        from wsl_resource import session_monitor
 
         for endpoint in (0, 1):
             for flag in ("truncated", "metadata_complete", "census_complete"):
@@ -440,7 +440,7 @@ class SessionIntegration(SessionFixture):
                     self.assertEqual(observed["coverage"]["invalid_intervals"], 1)
 
     def test_record_and_replay_separate_attempts_and_observed_intervals(self):
-        from delta_resource import session_monitor
+        from wsl_resource import session_monitor
 
         self.job()
         for index in (1, 2):
@@ -482,7 +482,7 @@ class SessionIntegration(SessionFixture):
             stop.assert_not_called()
 
     def test_record_refuses_substituted_store_and_report_does_not_create_it(self):
-        from delta_resource import session_monitor
+        from wsl_resource import session_monitor
 
         data = json.loads(self.command("sessions", "report", "--json")[0])
         self.assertEqual(data["observed_sessions"], [])
@@ -573,28 +573,31 @@ class LocalSessionCommands(SessionFixture):
         self.plan(census(entries, 1), census(entries, 2))
         with mock.patch.object(session_monitor, "probe_sessions", return_value=observation(0)) as probe:
             out, err = self.command("sessions", "status")
-        self.assertEqual(probe.call_args.kwargs, {"orca_cli": None, "optional": True, "roots": None})
+        self.assertEqual(probe.call_args.kwargs, {"orca_cli": None, "optional": True, "roots": None, "states": {}})
         self.assertEqual(err, "")
         lines = out.splitlines()
         self.assertTrue(lines[0].startswith("Local sessions   "))
         self.assertEqual(lines[1], "Sources: orca, claude, process-tree; labels: none")
-        self.assertEqual(lines[2].split(), ["SESSION", "SOURCE", "TERMINAL", "AGENT", "MAPPING", "PID", "CPU%/1",
-                                            "CPU%/VM", "RSS", "MiB", "PROCS", "THREADS", "GPU", "MiB", "NOTES"])
+        self.assertEqual(lines[2].split(), ["SESSION", "SOURCE", "TERMINAL", "AGENT", "MAPPING", "STATE", "PID",
+                                            "CPU%/1", "CPU%/VM", "RSS", "MiB", "PROCS", "THREADS", "GPU", "MiB",
+                                            "NOTES"])
         rows = {line.split()[0]: line.split() for line in lines[3:6]}
-        self.assertEqual(rows["orca:alpha"][1:6], ["orca", "123", "codex", "verified", "101"])
-        self.assertEqual(rows[f"claude:{SID}"][1:12],
-                         ["agent_file", "pts/3", "claude", "verified", "300", "12.0", "3.00", "3.0", "2", "5", "?"])
+        self.assertEqual(rows["orca:alpha"][1:7], ["orca", "123", "codex", "verified", "-", "101"])
+        self.assertEqual(rows[f"claude:{SID}"][1:13],
+                         ["agent_file", "pts/3", "claude", "verified", "busy", "300", "12.0", "3.00", "3.0", "2",
+                          "5", "?"])
         tree = f"tree:gemini:{gemini.process_key[:32]}"
-        self.assertEqual(rows[tree][1:7], ["process_tree", "-", "gemini", "unmapped", "400", "1.0"])
+        self.assertEqual(rows[tree][1:8], ["process_tree", "-", "gemini", "unmapped", "-", "400", "1.0"])
         self.assertEqual(rows[tree][-1], "no_session_identity")
         self.assertNotIn("Warning", out)
         self.assertNotIn("Orca is not installed", out)
         census_ = FakeCensus.instances[0]
         self.assertEqual((census_.observed, census_.closed, self.made[0]._closed), (2, True, True))
-        # JSON: the Orca snapshot of 0.8.0 with two additive fields.
+        # JSON: the Orca snapshot of 0.8.0 with two additive fields, and agent_state on its rows.
         self.plan(census(entries, 1), census(entries, 2))
         with mock.patch.object(session_monitor, "probe_sessions", return_value=observation(0)):
             data = json.loads(self.command("sessions", "status", "--json")[0])
+        self.assertIsNone(data["sessions"][0].pop("agent_state"))
         self.assertEqual({key: data[key] for key in observation(0)}, observation(0))
         local = {row["session_key"]: row for row in data["local_sessions"]}
         self.assertEqual(set(local), {f"claude:{SID}", tree})
@@ -608,6 +611,179 @@ class LocalSessionCommands(SessionFixture):
         self.assertEqual({name: item["state"] for name, item in discovery["sources"].items()},
                          {"orca": "working", "claude": "working", "codex": "disabled", "process_tree": "working"})
         self.assertEqual((discovery["roots"]["orca"], discovery["roots"]["shown"]), (1, 2))
+
+    # The states that agents report (agent_state): a column of the table, a key of the JSON rows.
+
+    NOW = 1_766_400_000_000  # milliseconds since 1970
+
+    def states_of(self, command, records, orca=None, orca_agent="codex", query=0):
+        """Output of one command: a Claude agent for each record (its extra fields) and one Orca row,
+        whose session has the state `orca` in Orca's list. query: the ticks that Orca's lists take."""
+        entries = [entry(101, start=20, agent=orca_agent, cpu=5.0)]
+        for number, fields in enumerate(records, 300):
+            entries.append(entry(number, start=start(60), agent="claude", terminal="pts/3", cpu=1.0))
+            self.record(number, start(60), sid=f"{number:08x}{SID[8:]}", **{"status": None, **fields})
+        ticks = 3 if "monitor" in command else 2
+        self.plan(*(census(entries, second) for second in range(1, ticks + 1)))
+        seen, ticks = [], [10**12]
+
+        def probe(previous, *, states=None, **options):
+            seen.append(previous)
+            ticks[0] += query
+            if orca is not None and states is not None:
+                states["orca:alpha"] = agent_state.from_orca(orca)
+            return observation(len(seen) - 1)
+
+        with mock.patch.object(session_monitor, "probe_sessions", side_effect=probe), \
+                mock.patch.object(session_monitor, "_boot_ticks", side_effect=lambda: ticks[0]), \
+                mock.patch.object(session_sources, "wall_ms", return_value=self.NOW):
+            return self.command(*command)[0]
+
+    def test_status_shows_the_reported_states(self):
+        minute, hour, day = 60_000, 3_600_000, 86_400_000
+        cells = {
+            "busy 12m": ("busy", 12 * minute + 59_900), "idle 3m": ("idle", 3 * minute),
+            "background 40s": ("shell", 40_000), "waiting 59s": ("waiting", 59_900), "waiting 1m": ("waiting", minute),
+            "busy 0s": ("busy", 0), "busy 59m": ("busy", hour - 1000), "busy 4h": ("busy", 4 * hour + 59 * minute),
+            "idle 23h": ("idle", day - 1000), "idle 9d": ("idle", 9 * day), "other": ("canary-status", 5000),
+            "idle": ("idle", -1000), "-": (None, 5000),
+        }
+        records = [{"status": status, "statusUpdatedAt": self.NOW - ago} for status, ago in cells.values()]
+        out = self.states_of(("sessions", "status"), records, orca="working")
+        lines = out.splitlines()
+        first = lines[2].index("STATE")
+        self.assertEqual(lines[2][:first].split(), ["SESSION", "SOURCE", "TERMINAL", "AGENT", "MAPPING"])
+        column = [line[first:first + len("background 40s")].rstrip() for line in lines[3:4 + len(cells)]]
+        self.assertEqual(column, ["busy", *cells])  # Orca's row first; Orca gives no time
+        self.assertNotIn("canary", out)
+        legend = [line for line in lines if line.startswith("STATE ")]
+        self.assertEqual(legend, ["STATE is what the agent reports about itself and for how long, unchecked. "
+                                  "background: its turn ended, its own commands still run."])
+        data = json.loads(self.states_of(("sessions", "status", "--json"), records, orca="working"))
+        self.assertEqual(data["sessions"][0]["agent_state"],
+                         {"state": "busy", "source": "orca_agent_list", "age_seconds": None})
+        self.assertEqual([row["agent_state"] for row in data["local_sessions"]], [
+            None if status is None else {
+                "state": {"shell": "background", "canary-status": "other"}.get(status, status),
+                "source": "claude_session_file", "age_seconds": round(ago / 1000, 1) if ago >= 0 else None}
+            for status, ago in cells.values()])
+
+    def test_a_claude_agent_inside_orca_shows_its_own_record(self):
+        self.record(101, 20, sid=SID2, status="waiting", statusUpdatedAt=self.NOW - 40_000)
+        for options, expected in (((), ["waiting", "40s"]), (("--session-sources", "orca,process-tree"), ["idle"])):
+            for command in ("status", "monitor"):
+                arguments = ("--interval", "1", "--duration", "2") if command == "monitor" else ()
+                out = self.states_of(("sessions", command, *arguments, *options), [], orca="done", orca_agent="claude")
+                rows = [line.split() for line in out.splitlines() if line.startswith("orca:alpha")]
+                with self.subTest(command=command, options=options):
+                    self.assertEqual([row[5:6 + len(expected)] for row in rows], [[*expected, "101"]] * len(rows))
+                    self.assertEqual(len(rows), 2 if arguments else 1)
+
+    def test_orcas_waiting_hides_a_record_that_was_busy_before(self):
+        # The lists were asked for 3 s ago. A record that turned busy since then is an answered prompt.
+        waiting = {"state": "waiting", "source": "orca_agent_list", "age_seconds": None}
+
+        def busy(age):
+            return {"state": "busy", "source": "claude_session_file", "age_seconds": age}
+
+        cases = ((600_000, waiting, ["waiting"]), (3001, waiting, ["waiting"]), (None, waiting, ["waiting"]),
+                 (3000, busy(3.0), ["busy", "3s"]), (1000, busy(1.0), ["busy", "1s"]))
+        for command in (("status",), ("monitor", "--interval", "1", "--duration", "2")):
+            for ago, expected, cells in cases:
+                self.record(101, 20, sid=SID2, status="busy", statusUpdatedAt=None if ago is None else self.NOW - ago)
+                with self.subTest(command=command[0], ago=ago):
+                    out = self.states_of(("sessions", *command, "--json"), [], orca="waiting", orca_agent="claude",
+                                         query=300)
+                    self.assertEqual({json.dumps(json.loads(line)["sessions"][0]["agent_state"])
+                                      for line in out.splitlines()}, {json.dumps(expected)})
+                    out = self.states_of(("sessions", *command), [], orca="waiting", orca_agent="claude", query=300)
+                    rows = [line.split() for line in out.splitlines() if line.startswith("orca:alpha")]
+                    self.assertEqual([row[5:6 + len(cells)] for row in rows], [[*cells, "101"]] * len(rows))
+                    self.assertTrue(rows)
+        # Only this pair: every other word of either side leaves the record's state.
+        for status, orca, state in (("idle", "waiting", "idle"), ("shell", "waiting", "background"),
+                                    ("busy", "working", "busy"), ("busy", "done", "busy"), ("busy", None, "busy")):
+            self.record(101, 20, sid=SID2, status=status, statusUpdatedAt=self.NOW - 600_000)
+            with self.subTest(status=status, orca=orca):
+                out = self.states_of(("sessions", "status", "--json"), [], orca=orca, orca_agent="claude", query=300)
+                self.assertEqual(json.loads(out)["sessions"][0]["agent_state"],
+                                 {"state": state, "source": "claude_session_file", "age_seconds": 600.0})
+        # The Orca source alone reads no record and shows no state, as before.
+        self.record(101, 20, sid=SID2, status="busy", statusUpdatedAt=self.NOW - 600_000)
+        for form in ((), ("--json",)):
+            out = self.states_of(("sessions", "status", *form, *ORCA_ONLY), [], orca="waiting", orca_agent="claude")
+            self.assertNotRegex(out, "(?i)state|waiting|busy")
+
+    def test_a_state_changes_only_its_column_and_its_key(self):
+        def table(out):
+            """The lines of a table without the STATE column, and that column's cells."""
+            lines, bare, cells = out.splitlines(), [], []
+            for index, line in enumerate(lines):
+                if line.startswith("SESSION "):
+                    first, rows = line.index("STATE"), next(
+                        count for count, row in enumerate(lines[index + 1:]) if ":" not in row.split()[0])
+                    texts = [row[first:].partition("  ")[0] for row in lines[index:index + 1 + rows]]
+                    width = max(map(len, texts)) + 2
+                    bare += [row[:first] + row[first + width:] for row in lines[index:index + 1 + rows]]
+                    cells += texts[1:]
+                    lines[index:index + 1 + rows] = [None] * (1 + rows)
+                    break
+            return bare + [line for line in lines if line is not None and not line.startswith("Local sessions")], cells
+
+        def bare(out):
+            data = json.loads(out)
+            for row in (*data["sessions"], *data["local_sessions"]):
+                del row["agent_state"]
+            return data
+
+        records = [{"status": "shell", "statusUpdatedAt": self.NOW - 5000}, {"status": 5}, {"status": "x" * 5000}]
+        without = [{}] * 3
+        lines, cells = table(self.states_of(("sessions", "status"), records, orca="waiting"))
+        self.assertEqual(cells, ["waiting", "background 5s", "-", "other"])
+        self.assertEqual((lines, ["-"] * 4), table(self.states_of(("sessions", "status"), without)))
+        command = ("sessions", "status", "--json")
+        self.assertEqual(bare(self.states_of(command, records, orca="waiting")), bare(self.states_of(command, without)))
+
+    def test_a_state_of_an_earlier_observation_does_not_stay(self):
+        # Found by mutation testing (review). The commands have no second guard on a row's mapping status.
+        first, second, third = (observation(tick) for tick in range(3))
+        second["sessions"][0].update(mapping_status="stale", mapping_source="orca_metadata", root=None, members=[],
+                                     instance_key=None)
+        self.plan(*(census([], tick) for tick in range(1, 4)))
+        planned = iter(((first, "waiting"), (second, None), (third, None)))
+
+        def probe(previous, *, states=None, **options):
+            result, word = next(planned)
+            if word:
+                states["orca:alpha"] = agent_state.from_orca(word)
+            return result
+
+        with mock.patch.object(session_monitor, "probe_sessions", side_effect=probe):
+            out, _ = self.command("sessions", "monitor", "--json", "--interval", "1", "--duration", "3")
+        rows = [json.loads(line)["sessions"][0] for line in out.splitlines()]
+        self.assertEqual([(row["mapping_status"], (row["agent_state"] or {}).get("state")) for row in rows],
+                         [("verified", "waiting"), ("stale", None), ("verified", None)])
+
+    def test_the_orca_source_alone_shows_what_it_showed(self):
+        for command in (("sessions", "status"), ("sessions", "status", "--json")):
+            with self.subTest(command=command):
+                out = self.states_of((*command, *ORCA_ONLY), [], orca="waiting")
+                self.assertNotRegex(out, "(?i)state|waiting")
+                self.assertEqual(out, self.states_of((*command, *ORCA_ONLY), []))
+
+    def test_a_state_is_not_recorded(self):
+        logs = []
+        for records, orca in (([{"status": "waiting", "statusUpdatedAt": self.NOW - 5000}] * 2, "working"),
+                              ([{}] * 2, None)):
+            out = self.states_of(("sessions", "monitor", "--record", "--json", "--interval", "1", "--duration", "3"),
+                                 records, orca=orca)
+            self.assertEqual(out.count('"state": "waiting", "source": "claude_session_file"'), 6 if orca else 0)
+            log = self.state / ".session-observations" / "observations.jsonl"
+            logs.append(log.read_bytes())
+            log.unlink()
+        self.assertEqual(len(logs[0].splitlines()), 3)
+        self.assertNotIn(b"agent_state", logs[0])
+        self.assertEqual(logs[0], logs[1])
 
     def test_status_on_a_machine_without_orca(self):
         root = self.claude_root()
@@ -647,7 +823,7 @@ class LocalSessionCommands(SessionFixture):
         self.assertFalse([line for line in out.splitlines() if line.startswith("claude:")])
         self.assertNotIn("held", out)
         tree, = [line.split() for line in out.splitlines() if line.startswith("tree:claude:")]
-        self.assertEqual(tree[1:6], ["process_tree", "pts/4", "claude", "unmapped", "320"])
+        self.assertEqual(tree[1:7], ["process_tree", "pts/4", "claude", "unmapped", "-", "320"])
         self.assertNotIn("Warning", out)
 
     # Found by mutation testing (review): behaviours of the observer that no test checked.

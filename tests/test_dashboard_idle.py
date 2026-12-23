@@ -16,8 +16,9 @@ from http.client import HTTPConnection
 from unittest import mock
 from urllib.parse import urlsplit
 
-from delta_resource import cli, dashboard, session_cache, session_monitor
-from delta_resource.session_monitor import Metadata
+from wsl_resource import agent_state, alerts, cli, dashboard, session_cache, session_monitor
+from wsl_resource.alerts import Rule
+from wsl_resource.session_monitor import Metadata
 
 if __package__:
     from .test_dashboard import controlled
@@ -241,6 +242,8 @@ class Idle(unittest.TestCase):
             "tick_seconds": round(elapsed, 6)}))
         self.enterContext(mock.patch.object(dashboard, "time", Clock(lambda: self.world.now)))
         self.enterContext(mock.patch.object(session_cache, "clock", lambda: self.world.now))
+        # The alerts of a frame name their run, which is new for every sampler; here frames are compared.
+        self.enterContext(mock.patch.object(dashboard.secrets, "token_hex", return_value="run"))
         stamp = self.enterContext(mock.patch.object(dashboard, "datetime"))
         stamp.now.return_value.isoformat.side_effect = lambda **_: str(round(self.world.now, 6))
         self.answer = lambda: BUNDLE
@@ -722,6 +725,215 @@ class Orca(Idle):
         self.assertEqual([n - start for n in sequences], [0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3])
 
 
+class Alerts(Idle):
+    """Alerts while nobody looks. Orca's list says what the agent of the one session reports."""
+
+    KEY = "orca:alpha"
+
+    def setUp(self):
+        super().setUp()
+        self.word = "working"
+
+    def orca(self, *args, states, **kwargs):
+        states[self.KEY] = agent_state.from_orca(self.word)
+        return super().orca()
+
+    def say(self, word):
+        self.word = word
+
+    def test_a_peek_carries_the_alerts(self):
+        self.make()
+        self.say("waiting")
+        frames = []
+        self.world.plan(14, lambda: frames.append(self.http(*PEEK)[1]["alerts"]))
+        self.world.plan(60, lambda: frames.append(self.http(*PEEK)[1]["alerts"]))
+        self.world.run(60.5)
+        early, late = frames
+        self.assertEqual(early, alerts.block("run", alerts.DEFAULTS))
+        self.assertEqual([alert["scope_id"] for alert in late["active"]], [self.KEY])
+        self.assertEqual({**late, "active": []}, early)
+
+    def alert(self):
+        """The tick in which the one alert there is began."""
+        alert, = self.world.sampler.read()["alerts"]["active"]
+        return float(alert["started_utc"]) - self.world.start
+
+    def test_a_pending_alert_ends_the_wait_once_at_its_time(self):
+        self.make()
+        self.world.plan(40, self.say, "waiting")
+        self.world.plan(66.9, self.world.look, "before")
+        self.world.run(150)
+        # Orca gives no time, so the 15 s count from the tick that saw it.
+        self.assertEqual(self.world.ticks[6:], [12, 52, 67, 107, 147])
+        self.assertEqual(self.alert(), 67)
+        (_, before), = self.world.named("before")
+        self.assertEqual((before["sampling"]["idle"], before["alerts"]["active"]), (True, []))
+        self.assertEqual(self.world.sampler._holds, set())
+
+    def test_a_wait_that_ends_in_time_asks_for_one_more_sample_only(self):
+        self.make()
+        self.world.plan(40, self.say, "waiting")
+        self.world.plan(60, self.say, "working")
+        self.world.run(150)
+        self.assertEqual(self.world.ticks[6:], [12, 52, 67, 107, 147])
+        self.assertEqual(self.world.sampler.read()["alerts"], alerts.block("run", alerts.DEFAULTS))
+
+    def test_any_pending_time_adds_at_most_one_sample_per_interval_and_a_past_one_adds_none(self):
+        for name, pending, gap in (("past", lambda now: now - 5, 40), ("now", lambda now: now, 40),
+                                   ("very soon", lambda now: now + 0.5, 2), ("far", lambda now: now + 1e9, 40),
+                                   ("half way", lambda now: now + 20, 20), ("none", lambda now: None, 40)):
+            with self.subTest(name):
+                self.world = World()
+                sampler = self.make()
+                engine = SimpleNamespace(update=lambda frame, changes, now, stamp, listing: alerts.Update(
+                    sampler._frame["alerts"], [], [], pending(now)))
+                sampler._alerts = engine
+                self.world.run(300)
+                idle = self.world.ticks[6:]
+                self.assertEqual({b - a for a, b in zip(idle, idle[1:])}, {gap})
+
+    def test_without_an_alert_about_an_agent_the_wait_is_the_old_one(self):
+        for rules in (None, (), (Rule("memory", 1, "percent", 15), Rule("job"))):
+            with self.subTest(rules):
+                self.world = World()
+                sampler = self.make(alert_rules=rules)
+                self.say("waiting")
+                self.world.run(100)
+                self.assertEqual(self.world.ticks[6:], [12, 52, 92])
+                self.assertIsNone(sampler._watch)
+                if rules:  # It could have begun at 15.
+                    self.assertEqual(self.alert(), 52)
+
+
+class Watched:
+    """Before the tests of another class: the same with a watch that never finds a change."""
+
+    def make(self, *args, **options):
+        sampler = super().make(*args, **options)
+        sampler._watch, self.looks = lambda: self.looks.append(self.world.now - self.world.start), []
+        return sampler
+
+
+class WatchedPace(Watched, Pace):
+    def test_it_looked_once_per_interval(self):
+        self.make()
+        self.world.run(60)
+        self.assertEqual(self.looks, [*range(14, 52, 2), 54, 56, 58])
+
+
+class WatchedHolds(Watched, Holds):
+    pass
+
+
+class WatchedPeeks(Watched, Peeks):
+    pass
+
+
+class WatchedFrames(Watched, Frames):
+    pass
+
+
+class Watch(Idle):
+    """An agent's record changes while nobody looks."""
+
+    def make(self, **options):
+        sampler = super().make(**options)
+        self.writes, self.looks = [], []
+        self.during = lambda: None
+
+        def changed():
+            now = self.world.now - self.world.start
+            self.looks.append(now)
+            self.assertFalse(sampler._lock.locked())
+            self.assertIs(threading.current_thread(), self.world.thread)
+            self.assertEqual((sampler._holds, sampler._idle), (set(), True))
+            found = any(self.world.ticks[-1] < at <= now for at in self.writes)
+            self.during()
+            return found
+
+        sampler._watch = changed
+        return sampler
+
+    def test_a_change_brings_a_sample_within_one_interval_and_the_dashboard_stays_idle(self):
+        self.make()
+        self.writes = [20.3]
+        self.world.plan(21.9, self.world.look)
+        self.world.plan(22.1, self.world.look)
+        self.world.run(110)
+        self.assertEqual(self.world.ticks[6:], [12, 22, 62, 102])
+        (_, before), (_, after) = self.world.named("look")
+        self.assertEqual((before["sampling"]["idle"], after["sampling"]["idle"]), (True, True))
+        self.assertEqual((after["sequence"], after["sampling"]["span_seconds"]), (before["sequence"] + 1, 10))
+        self.assertEqual(after["sampling"]["status"], "ok")
+        self.assertEqual(self.looks[:7], [14, 16, 18, 20, 22, 32, 34])  # ten seconds after a find
+
+    def test_a_record_that_changes_every_second_brings_one_sample_in_ten_seconds(self):
+        self.make()
+        self.writes = [second + 0.5 for second in range(600)]
+        self.world.run(600)
+        idle = self.world.ticks[6:]
+        self.assertEqual(idle, [12, *range(14, 600, 10)])
+        self.assertEqual(self.looks, idle[1:])
+
+    def test_a_change_in_the_quiet_ten_seconds_is_found_after_them(self):
+        self.make()
+        self.writes = [13, 15]
+        self.world.run(70)
+        self.assertEqual(self.world.ticks[6:], [12, 14, 24, 64])
+
+    def test_a_viewer_during_a_look_wakes_the_sampler_as_ever(self):
+        for found in ([], [20]):
+            with self.subTest(changed=bool(found)):
+                self.world = World()
+                self.make()
+                self.writes = found
+                self.during = lambda: self.world.now - self.world.start == 20 and self.world.ask()
+                self.world.run(26)
+                self.assertEqual(self.world.named("viewer waits"), [(20, None)])
+                (at, frame), = self.world.named("viewer")
+                self.assertEqual((at, frame["sampling"]["idle"]), (20, False))
+                self.assertEqual(self.world.ticks[6:], [12, 20, 22, 24])
+                self.assertEqual(self.looks, [14, 16, 18, 20])
+
+    def test_no_tick_follows_a_stop_during_a_look(self):
+        for found in ([], [20]):
+            with self.subTest(changed=bool(found)):
+                self.world = World()
+                sampler = self.make()
+                self.writes = found
+                self.during = lambda: self.world.now - self.world.start == 20 and sampler.stop()
+                self.world.run(60)
+                self.assertEqual((self.world.ticks[6:], self.looks[-1]), ([12], 20))
+
+    def test_a_look_that_fails_costs_that_look_alone(self):
+        def fail(now):
+            if now in failing:
+                raise failure
+
+        for failure in (MemoryError(), RuntimeError("text")):
+            for failing, ticks in (((20,), [12, 22, 32, 72]), (range(1000), [12, 52, 92])):
+                with self.subTest(failure=failure, once=len(failing) == 1):
+                    self.world = World()
+                    sampler = self.make()
+                    self.writes = [19, 31]  # the look at 20 fails; the next one finds the first change
+                    self.during = lambda: fail(self.world.now - self.world.start)
+                    self.world.run(100)
+                    self.assertEqual(self.world.ticks[6:], ticks)
+                    self.assertEqual(self.looks[:5], [14, 16, 18, 20, 22])
+                    self.assertEqual(sampler.read()["sampling"]["warnings"], [])
+
+    def test_who_watches(self):
+        agent = (Rule("waiting", seconds=15),), (Rule("finished", seconds=60),), alerts.DEFAULTS
+        for rules in (*agent, None, (), (Rule("memory", 90, "percent", 60), Rule("job"))):
+            for mode, sources in (("auto", None), ("auto", ("process-tree",)), ("orca", None)):
+                with self.subTest(rules=rules, mode=mode, sources=sources):
+                    claude = mode == "auto" and sources is None
+                    sampler = dashboard.Sampler(Path("unused"), 2, discovery=mode, session_sources=sources, **(
+                        {"claude_config_dir": Path("/unused")} if claude else {}), alert_rules=rules)
+                    self.addCleanup(sampler.close)
+                    self.assertEqual(sampler._watch is not None, claude and rules in agent)
+
+
 class Same(Idle):
     """With a viewer polling, or with idle sampling off, 0.9.1 and this version do the same."""
 
@@ -971,6 +1183,29 @@ class Threads(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             dashboard.serve(Path("unused"), port=0, interval=0.1, discovery="orca")
         self.assertLess(time.monotonic() - started, 4)
+
+
+class WatchedThreads(Threads):
+    """The same with a real look every interval, that is all the time at 0.1 s."""
+
+    def setUp(self):
+        super().setUp()
+        self.looks, quick = 0, self.quick
+
+        class Watching(quick):
+            def __init__(this, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                this._watch = self.look
+
+        self.quick = Watching
+
+    def look(self):
+        self.looks += 1
+
+    def test_it_looks_all_the_time_and_does_not_sample(self):
+        self.start()
+        self.until(lambda: self.looks > 3)
+        self.assertEqual(self.sampled, 1)
 
 
 class Loop(unittest.TestCase):

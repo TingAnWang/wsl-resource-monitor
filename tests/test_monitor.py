@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from delta_resource import cli, dashboard, monitor, sampling, session_monitor
+from wsl_resource import cli, dashboard, monitor, sampling, session_monitor
 
 
 _UUID = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"

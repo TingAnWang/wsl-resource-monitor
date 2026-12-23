@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from delta_resource import dashboard, monitor, process_monitor, records, sampling, session_cache, session_monitor
+from wsl_resource import dashboard, monitor, process_monitor, records, sampling, session_cache, session_monitor
 
 if __package__:
     from . import test_monitor as host_fixture

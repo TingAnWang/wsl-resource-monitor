@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from delta_resource import backend, cli, records, runner
+from wsl_resource import backend, cli, records, runner
 
 
 def _classify_071(post, cancelled=None, stopped=False):

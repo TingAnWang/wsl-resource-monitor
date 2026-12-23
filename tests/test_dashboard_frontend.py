@@ -21,7 +21,7 @@ class DashboardFrontendTest(unittest.TestCase):
     def test_page_recognizes_unconfirmed_agents_by_the_server_reason_code(self):
         # Rows carry reason codes from the server's fixed set; the page branches
         # on the code and keeps the sentence only for frames without codes.
-        from delta_resource import dashboard
+        from wsl_resource import dashboard
         app = (Path(dashboard.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("metadata_stale", dashboard._REASONS)
         self.assertIn('row.reasons.includes("metadata_stale")', app)
@@ -32,9 +32,9 @@ class DashboardFrontendTest(unittest.TestCase):
         # (amber) for exactly the codes that are failures of the monitor (contract rule 13).
         import json
         import re
-        from delta_resource import dashboard, session_sources
+        from wsl_resource import dashboard, session_sources
         root = Path(__file__).resolve().parent.parent
-        app = (root / "delta_resource" / "static" / "app.js").read_text(encoding="utf-8")
+        app = (root / "wsl_resource" / "static" / "app.js").read_text(encoding="utf-8")
         tests = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
         self.assertEqual(set(json.loads(re.search(r"const serverReasons = (\[.*?\]);", tests, re.S)[1])),
                          set(dashboard._REASONS))
@@ -49,7 +49,7 @@ class DashboardFrontendTest(unittest.TestCase):
     def test_documented_request_rate_matches_the_page(self):
         import re
         root = Path(__file__).resolve().parent.parent
-        app = (root / "delta_resource" / "static" / "app.js").read_text(encoding="utf-8")
+        app = (root / "wsl_resource" / "static" / "app.js").read_text(encoding="utf-8")
         docs = (root / "docs" / "DASHBOARD.md").read_text(encoding="utf-8")
         rate = re.search(r"burst: \d+, rate: ([0-9.]+),", app)[1]
         self.assertIn("at most %s requests per sampling interval" % rate, docs)

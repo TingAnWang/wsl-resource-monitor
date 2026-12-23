@@ -6,6 +6,8 @@ Run `bin/wsl-resource dashboard` from the project directory. The defaults are `-
 
 `--session-sources LIST` chooses where session rows come from, a comma-separated list of `orca`, `claude`, `codex` and `process-tree`. The default is `orca,claude,process-tree`. The default adapts to the discovery mode: `--discovery orca` keeps only `orca`, because the local sources need the process census, and `--discovery process` drops `orca`. An explicit list that names a source the mode excludes is a usage error (exit status 125), like `--agent-rules` with `--discovery orca`. `--session-labels LIST` turns on row labels, a comma-separated list of `directory` and `name`, or `none` (the default); labels need a local source, and `name` needs `claude`. `--claude-config-dir PATH` and `--codex-home PATH` select the agents' directories (default: `CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or `~/.codex`); each needs its source. At startup the dashboard prints the link, one line that reminds the reader to copy all of it, and a line that names the sources and labels in effect, for example `Session sources: orca, claude, process-tree; labels: none`. See [local session rows](#local-session-rows).
 
+`--alert NAME=VALUE` sets one alert rule and can be repeated; `--alerts off` turns alerts off. Without either, the server alerts when an agent has waited for its user for 15 seconds, when an agent finishes after at least 60 seconds of work, when a controlled job fails, and when the machine's memory has been at least 90% in use for 60 seconds. See [alerts](#alerts).
+
 Use `--orca-cli PATH` to select a trusted local Orca **IDE** executable. A bare program name is rejected. Explicitly selecting an unavailable executable produces a warning. `--process-scope all-readable` includes other readable Linux users. The default samples your user. `--agent-rules PATH` loads exact recognition rules once at startup and is valid only with auto or process discovery. Invalid rules refuse startup. See [process discovery](PROCESSES.md).
 
 Open the complete link printed at startup. Each launch chooses a new random 32-byte bearer secret. The link has the form `http://127.0.0.1:PORT/#token=SECRET`. Keep it private, including terminal scrollback. This credential authorizes local monitoring **and real test actions**. The browser removes the fragment and uses tab session storage. An API client must send the secret in the `Authorization` header. A restart requires the new link.
@@ -86,7 +88,7 @@ Check each selected case and cleanup together. Failure, inconclusive evidence or
 
 ## Reading a frame
 
-`schema` remains `delta-resource/dashboard-v1`. The top-level fields include `sequence`, `timestamp_utc`, `interval_seconds`, `sampling`, `host`, `aggregate`, `jobs`, `sessions` and `events`. Version 0.3 added `processes` and `process_discovery`. Version 0.6 added `session_sampling`. Version 0.7 added [`gpu_sampling` and retry metadata](#gpu-and-orca-source-metadata). Version 0.8 added the top-level `monitor` object, `process_discovery.totals` and `process_discovery.omitted`, `gpu_sampling.mode`, four `session_sampling.metadata_*` fields and `reasons` on each session row. Version 0.9 adds [local session rows](#local-session-rows) with their row fields, the top-level `session_discovery` object, and `process_discovery.notes` and `process_discovery.expected_gaps`. Version 0.9.2 adds [four fields in `sampling`](#sampling-while-nobody-looks). Clients should accept older frames missing those additions, null values and empty collections. Global sequence 0 has no published frame timestamp or age. A source attempt can already have its own timestamp and status.
+`schema` remains `delta-resource/dashboard-v1`. The top-level fields include `sequence`, `timestamp_utc`, `interval_seconds`, `sampling`, `host`, `aggregate`, `jobs`, `sessions` and `events`. Version 0.3 added `processes` and `process_discovery`. Version 0.6 added `session_sampling`. Version 0.7 added [`gpu_sampling` and retry metadata](#gpu-and-orca-source-metadata). Version 0.8 added the top-level `monitor` object, `process_discovery.totals` and `process_discovery.omitted`, `gpu_sampling.mode`, four `session_sampling.metadata_*` fields and `reasons` on each session row. Version 0.9 adds [local session rows](#local-session-rows) with their row fields, the top-level `session_discovery` object, and `process_discovery.notes` and `process_discovery.expected_gaps`. Version 0.9.2 adds [four fields in `sampling`](#sampling-while-nobody-looks). Version 0.10.0 adds [`agent_state`](#reported-agent-state) to each session row and the top-level [`alerts`](#alerts) object. Clients should accept older frames missing those additions, null values and empty collections. Global sequence 0 has no published frame timestamp or age. A source attempt can already have its own timestamp and status.
 
 `monitor` describes the dashboard server's own cost. It is null until the first published frame and keeps the values of the last fresh frame while a failure is republished. It contains `tick_seconds` (time from the start of that frame's collection until just before its publication), and the cumulative counters `cpu_seconds` (the server process), `children_cpu_seconds` (children already waited for plus the running GPU stream child) and `rss_bytes` (the server's resident memory). Each field is null when unreadable. Take differences of the CPU counters between two frames of the same server run for a rate, timed by each frame's collection start on a monotonic clock (receipt time minus `sampling.age_seconds`) rather than by `timestamp_utc`, which follows the wall clock and can step; the page shows their sum over up to the last 30 s of frames as a share of one core. The page also times its polls with `tick_seconds`. Without it (null, or a server older than this field) the page takes the period from `timestamp_utc` differences; a sampler that overruns its interval then draws repeated polls of the same frame, up to the page's limit of 1.25 requests per interval, but no skipped samples (simulated at a 2-second interval: 0.4 repeated polls per tick at 2.3-second ticks, 0.9 at 3-second ticks).
 
@@ -104,7 +106,7 @@ One foreground loop checks whether Orca is due, then samples the host, shared sl
 An authenticated `GET /api/snapshot` without the `Dashboard-Peek` header is a **viewer**, whatever client sends it. Static files, `/api/limit-tests` and refused requests are not. A dashboard that just started counts as viewed.
 
 - **Active.** One sample per `--interval`. No request waits.
-- **Idle.** When a sample ends and the last viewer came more than `max(10, 5 x interval)` seconds ago, the next sample starts one `--idle-interval` (default 40 seconds) after this one started. The GPU stream and the Orca keep-alive go on.
+- **Idle.** When a sample ends and the last viewer came more than `max(10, 5 x interval)` seconds ago, the next sample starts one `--idle-interval` (default 40 seconds) after this one started. The GPU stream and the Orca keep-alive go on. An alert about an agent can bring [a sample earlier](#what-an-alert-cannot-promise); the server stays idle, and the next idle interval counts from that sample.
 - **Waking.** A viewer ends the idle wait. If the last sample started less than one `--interval` ago, its frame is the answer and sampling goes on from it. Otherwise a sample starts at once and the request waits for it, at most two seconds. Several requests can wait for the same sample. If a sample is already in progress, its frame is the answer. After two seconds without a frame the reply is the frame the server has, with its true `age_seconds`. If every source failed in the last sample and that sample started less than one `--interval` ago, the reply is the frame before it, at once, with its true age and the status `error`. The next sample follows one `--interval` after the failed one.
 
 A **peek** is the same request with exactly one header `Dashboard-Peek: 1`. The reply is the current frame, up to one idle interval old while the server is idle. A peek never waits, does not start a sample, does not keep sampling active and does not cause an Orca metadata refresh. Use it for a client that wants to keep a history without making the server work, such as a page in a hidden tab. Servers before 0.9.2 ignore the header and treat the request as any other. A client can tell by `idle_interval_seconds`, which they do not send.
@@ -232,6 +234,39 @@ Local row reason codes add `no_session_identity`, `agent_file_settling`, `agent_
 
 With a local source on, `session_sampling` describes the merged session list: its `sequence` advances every tick, `interval_seconds` is the base interval, `status` is `ok` or `partial` while the local sources work (Orca absent is not a failure; Orca failing or out of date adds its warning), `error` when neither works, and `warnings` holds failure sentences only. `metadata_*` still describe Orca. Orca rows are included while the Orca source is `ok` or `partial`. Without a local source (`--discovery orca`, or `--session-sources orca`), `session_sampling` is the Orca source exactly as before. The 0.8.0 page shows local rows because of this; it labels the source line "Orca".
 
+### Reported agent state
+
+From 0.10.0 every session row, Orca's and local, has the key `agent_state`: what the agent reports about itself, as an object, or null.
+
+| Field | Value |
+| --- | --- |
+| `state` | `busy`, `idle`, `background`, `waiting` or `other`, as in the next table. |
+| `source` | `claude_session_file` (Claude Code's own session record) or `orca_agent_list` (Orca's list of agents). |
+| `age_seconds` | How long the agent has reported this state, rounded to 0.1 and never negative. Null for Orca, which gives no time, and when the record's time is missing, malformed or in the future. |
+
+| `state` | Claude Code's record says | Orca's list says | Meaning |
+| --- | --- | --- | --- |
+| `busy` | `busy` | `working` | The agent is working. For Claude Code this includes the session's background agents: the session reports `busy` while one of them runs. |
+| `idle` | `idle` | `done` | The agent has nothing to do. |
+| `background` | `shell` | | The agent's turn has ended, and commands it started still run. |
+| `waiting` | `waiting` | `waiting` | The agent waits for its user. |
+| `other` | any other text | any other text | A word this version does not know. The word itself is not passed on. |
+
+**The state is reported by the agent and not checked.** The monitor cannot tell whether an agent that says `busy` makes progress. The state is a label: it never changes a row's identity, mapping status, reasons or measurements. The rules `waiting` and `finished` for [alerts](#alerts) are decided from it.
+
+`agent_state` is null when:
+
+- the row's identity is not `verified`: an ambiguous row, a process tree without a session identity, an Orca row with another mapping status;
+- the agent's family has no source for it. For Codex, Gemini CLI, opencode and agents of custom rules no state is known outside Orca;
+- Claude Code's record has no usable `status`: the field is missing or not a text;
+- Orca calls the session inactive, or gives no state for it.
+
+For a verified Orca row whose root is a `claude` process, the state comes from Claude Code's own record while the source `claude` is on, with its age, and the record is looked at in every sample. Without a usable record it is Orca's word, which is as old as the last Orca observation and the metadata behind it. A record that cannot be read leaves no reason on the row.
+
+One pair of words is decided by time. When Orca's list says `waiting`, the record says `busy`, and that `busy` began before the list was fetched, the row shows Orca's `waiting`, with `source` `orca_agent_list` and no age. An agent can stand at a prompt while its record still says `busy`. A `busy` whose time is missing, malformed or in the future counts as older than the list. A `busy` that began with the list or after it is shown, because the prompt has been answered. If the answer leaves the record as it was, the row keeps `waiting` until the dashboard uses a newer list. Every other pair shows the record.
+
+What was seen in use: with Claude Code 2.1.354, live sessions reported `busy`, `shell` and, while a question dialog was open, `waiting`. `idle` was not seen. It is taken from descriptions of the format. A wait of another kind, such as a request for a permission, was not seen either, so such a session may report something else.
+
 ### Session discovery
 
 `session_discovery` is a top-level object in every frame:
@@ -240,7 +275,7 @@ With a local source on, `session_sampling` describes the merged session list: it
 | --- | --- |
 | `status` | `waiting` before the first tick; `ok`; `partial` when `coverage` is not empty; `unavailable` when no session source works. Without a local source it is the Orca source's status. |
 | `sources` | One object each for `orca`, `claude`, `codex` and `process_tree`: `enabled` (bool), `state` and `rows` (rows from that source). |
-| `sources.*.state` | `disabled` (not in the active sources); `waiting` (first result pending); `working`; `idle` (enabled, but no agent root of that kind to consult); `absent` (Orca: the optional CLI is not installed; Claude: the configuration directory has no `sessions` directory; Codex: the Codex home directory does not exist; for Claude and Codex this is known once a root of that agent was looked up, so with no such root the state reads `idle`); `failing` (Orca: a probe failed, a configured CLI is missing, metadata is incomplete or expired; Claude or Codex: an evidence read failed or a record was unreadable or unsupported; any local source: no usable census). |
+| `sources.*.state` | `disabled` (not in the active sources); `waiting` (first result pending); `working`; `idle` (enabled, but no agent root of that kind to consult for a local row; `claude` can read `idle` while the records of agents inside Orca are consulted for their [state](#reported-agent-state)); `absent` (Orca: the optional CLI is not installed; Claude: the configuration directory has no `sessions` directory; Codex: the Codex home directory does not exist; for Claude and Codex this is known once a root of that agent was looked up, so with no such root the state reads `idle`); `failing` (Orca: a probe failed, a configured CLI is missing, metadata is incomplete or expired; Claude or Codex: an evidence read failed or a record was unreadable or unsupported; any local source: no usable census). |
 | `rows` | Number of session rows in the frame. |
 | `roots` | Null without a local source. Otherwise counts of top-level agent roots in this tick: `seen` (found, before the cap), `shown` (with a local row), `orca` (left to an Orca row), `settling` (younger than 3 seconds), `held` (waiting for Orca), `hidden` (no session identity while `process-tree` is off), `truncated` (beyond the 64-row cap), `invalid` (an unusable root identity), `nested` (agent processes inside another root's tree) and `excluded` (agent processes outside the user scope or the monitor's PID namespace). |
 | `labels` | The labels in effect. |
@@ -317,12 +352,80 @@ Use only a non-null, unchanged `device_key` to connect consecutive samples. Brea
 
 An unsupported optional sensor may be null in an otherwise `ok` frame, including when the driver only supports the original query. Missing base readings, unidentified devices, omitted rows or a failed device probe produce warnings and partial coverage. While a timed-out GPU probe is pending, other host and job readings can continue. A new driver query must wait for both the retry deadline and confirmed exit of the preceding probe. Empty process data provides no evidence of ownership or inactivity. See [NVIDIA telemetry](MONITOR.md#nvidia-telemetry) for the driver queries, fallback and measurement boundaries.
 
+## Alerts
+
+From 0.10.0 the server decides, from each sample, when an alert begins and when it ends, and every frame carries the result in the top-level key `alerts`. A client shows or announces them; the server only prints one line in its terminal, local time and sentence, when an alert begins, and drops the line if the terminal has no room for it. The exception is a terminal of another user, as after `su`: the server cannot open it anew, and if nobody reads it until it is full, the dashboard can stop until somebody does. There is no reminder: an alert is one begin and one end.
+
+| Field in `alerts` | Meaning |
+| --- | --- |
+| `status` | `on`, or `off` with `--alerts off`. When off, the three lists are empty and nothing is evaluated. |
+| `run` | A text that is new for every start of the server. Alert IDs count within a run. |
+| `rules` | The rules that are on, each with `rule`, `limit` (a number or null), `unit` (`percent`, `bytes` or null) and `seconds` (a number or null). |
+| `active` | The alerts that have not ended, oldest first. At most 64: when more have not ended, the 64 that began last. One that is left out still ends as usual and is then in `recent`. |
+| `recent` | The alerts that have ended, the last to end first, at most 64. |
+
+| Field of an alert | Meaning |
+| --- | --- |
+| `id` | An integer from 1, higher for every alert that begins in this run. |
+| `rule` | The rule's name, as below. |
+| `scope`, `scope_id` | `session` with the `id` of the session row, `job` with the job's `id`, or `host` with null. The row can be gone while its alert is still listed. The `scope_id` of an active alert changes when its agent goes on under another row: tell alerts apart by `id`. |
+| `started_utc`, `ended_utc` | The time of the sample in which it began and ended. That is the `timestamp_utc` of the sample's frame, except after a failed sample: its frame keeps the earlier `timestamp_utc`, and these times are later. `ended_utc` is null while it is active. |
+| `value`, `limit` | The reading that began it and the rule's limit, in the rule's unit. Both are null for `waiting`, `finished` and `job`. |
+| `repeat` | True when the same rule on the same scope had ended at most 60 seconds before. The page lists such an alert and raises no notification for it, except for `waiting`: it closes a "waiting" notification when its alert ends, so the next wait needs one of its own. In two cases an alert that comes back within 60 seconds is not marked: its agent was neither busy nor waiting when its row's `id` changed, or the alert had ended after 60 seconds without a reading and the agent comes back under another row. |
+| `message` | One sentence, as below. |
+
+A published alert is never changed in place: when it ends it moves from `active` to `recent` with the same `id`. `finished` and `job` alerts end as they begin and are only ever in `recent`.
+
+### Alert rules
+
+`--alert NAME=VALUE` sets one rule. Repeat it for more; the last one for a name wins. `NAME=off` turns a rule off. `--alerts off` turns alerts off, whatever `--alert` says. Anything else ends with exit status 2 and a message that names the option. The start-up output names the rules in effect, for example `Alerts: waiting 15 s, finished 60 s, job, memory 90% for 60 s`.
+
+| `NAME` | `VALUE` | Default | The alert begins when | `message` |
+| --- | --- | --- | --- | --- |
+| `waiting` | `SECONDS` | `15` | an agent has reported `waiting` for that long. | `claude f49729d1 (pts/3) is waiting for you.` |
+| `finished` | `SECONDS` | `60` | an agent that was `busy` for at least that long reports `idle` or `background`. | `claude f49729d1 (pts/3) has finished its turn.` |
+| `job` | `on` | `on` | a controlled job failed, timed out, was stopped for memory, could not be started, or has a record that contradicts itself. | `A controlled job failed.`, `A controlled job timed out.`, `A controlled job was stopped for memory.`, `A controlled job could not be started.` or `The record of a controlled job contradicts itself.` |
+| `memory` | `PERCENT[/SECONDS]` | `90/60` | the machine's memory in use (total less available) was at or above the limit for that long. | `The machine is short of memory.` |
+| `swap` | `PERCENT[/SECONDS]` | `off` | the same for swap in use. | `The machine is short of swap.` |
+| `session-memory` | `MIB[/SECONDS]` | `off` | one session row's `metrics.memory_bytes` was at or above the limit for that long. | `claude f49729d1 (pts/3) has reached the memory limit set for alerts.` |
+| `gpu-memory` | `PERCENT[/SECONDS]` | `off` | one GPU's memory in use was at or above the limit for that long. Its scope is `host`. | `A GPU is short of memory.` |
+
+`SECONDS` is a number from 0.1 to 31,536,000, and `/SECONDS` is 60 when left out. `PERCENT` is an integer from 1 to 100. `MIB` is an integer from 16 to 1,073,741,824, as for `--memory-mib`; the frame gives the limit in bytes.
+
+A sentence holds the fixed words above and, for a session, the agent's family (`codex`, `claude`, `gemini`, `opencode` or `agy`, otherwise `An agent`), the first eight characters of its session ID and its terminal. What is not known is left out; Orca's rows carry no terminal. A session name, a folder or any other text of the user or the agent never gets into one.
+
+How a rule is judged:
+
+- `waiting` counts from the time the agent gives for its state (`agent_state.age_seconds`), so a dashboard that starts late alerts in its first sample. A state without a time, as from Orca, counts from the first sample that showed it. It is one alert for as long as the row says `waiting`, also when another source reports it.
+- **A new wait is a new alert**, also when the agent was answered and waits again between two samples. The server sees it by the agent's own time: when the state began more than 1 second later than the wait it knew, the first alert ends in that frame, and the new wait gets its own once it has lasted long enough. A `waiting` without a time, as from Orca, cannot show this: two waits close together can then count as one.
+- **One agent is one process, whatever row shows it.** A Claude agent inside Orca is the row `orca:ID` while Orca gives a usable list and `claude:ID` while it does not, and a row `terminal:ID` can become `orca:ID`. When a row is new, and the only row that has gone and had its `root_pid` is of the same agent family, everything goes on under the new row: the turn, the wait and the active alert, which keeps its `id`, `started_utc` and `message`. Two agents of one family that get the same process ID within a minute can therefore be taken for one.
+- `finished` needs a `busy` that this run of the server saw, and the state after it from the same source and the same process. An agent first seen `idle` gives none, nor does `busy` followed by `waiting`.
+- A number rule needs every reading of its time at or above the limit, and ends below 95% of it. A value that stays near the limit is one alert.
+- A missing reading neither begins nor ends an alert. After 60 seconds without a reading it ends. When a session row disappears although its source works, its alerts end at once, unless its agent goes on under another row.
+- `job` needs a failure that is new to this run of the server. Either the server saw the job in another status before, or the job was created after the last listing of the jobs that succeeded, as when it starts and fails between two samples. For a job that fails its status decides, not whether the frame has an event for it. For a kill for memory in a job that runs on the event decides: if the listing fails in that sample, no alert comes for the kill. So a job that had failed before the server started gives no alert, nor does an old record that moves into the list of 64 jobs. A record without a usable creation time counts as old. One that could not be checked (`record_consistent` null) says nothing either way.
+- A row whose `agent_state` is null never matches `waiting` or `finished`.
+
+Each begin and each end is also an [event](#retention-and-events) of kind `alert`: the sentence, or the sentence after `Ended: `. An alert that ends as it begins makes one event. The severity is `error` for `job`, `info` for `finished` and for every end, and `warning` for the others. The `scope_id` of an event about the machine or a GPU is `host`.
+
+### What an alert cannot promise
+
+- **It is as late as the sample that finds it.** With somebody looking that is one `--interval`. While the server is idle, two things bring a sample before the idle interval is over, as long as `waiting` or `finished` is on. Once per `--interval` the server looks whether the record of a Claude session that it knows has changed (one `stat` for each, nothing is opened) and then samples at once, at most once in 10 seconds; and it samples when a pending alert can begin. The server stays idle all the while.
+- **While nobody looks, the other changes wait for the idle sample.** A `memory`, `swap`, `gpu-memory` or `session-memory` alert, a failed job and a session that has just started can be one idle interval late, 40 seconds by default. A state that only Orca knows can be later still, see the next point. A value that rises above a limit and falls again between two samples is not seen.
+- **A `waiting` from Orca's list is as old as that list.** It can begin up to about half a minute late while somebody looks. While nobody does, the server fetches the list at every second idle sample and uses it at the next one, so with the defaults it can begin up to about two minutes late. A prompt that was answered can keep its alert until the next list is used, unless the agent's own record shows the answer: about 36 seconds while somebody looks, up to about two minutes while nobody does.
+- **A wait that only Orca's list reports can end while that list fails.** If the agent's own record says something else, such as `busy`, the row shows that and the alert ends. With the list the wait comes back as another alert, a `repeat` if that is within 60 seconds. An agent without a record of its state, such as Codex, has no state meanwhile: its alert stays for up to 60 seconds and goes on if the list is back by then. After that it ends, and the wait comes back as a new alert.
+- **An agent without a row cannot wait.** When its process has no row at all in a frame although the sources work, its alert ends. If the row comes back and still says `waiting`, that is another alert.
+- **A new wait can count as the one before it** when it begins within one sample of a sleep of the machine, or after the clock of the machine was set back. The old alert then stays active for it.
+- **The state is the agent's own word.** An agent that reports nothing, or reports `busy` at a prompt without Orca saying `waiting`, gives no `waiting` alert. See [reported agent state](#reported-agent-state). `finished` says that a turn ended, not that the work succeeded, and the turn need not be one that the user started.
+- **A `job` alert needs the job in the list.** A job that is outside the 64 listed jobs when it ends gives none. If the server saw it running and it comes back into the list later, its alert comes then. A job that fails while the listing of jobs fails alerts with the next listing that succeeds.
+- **Nothing is kept across a restart.** A new run has no alerts, a new `run` and IDs from 1. A wait that still goes on is a new alert there.
+- **The evaluation can fail.** The frame then carries the last `alerts` again, and `sampling` has the warning `Alert evaluation failed.` The other readings go on.
+
 ## Retention and events
 
 Each dashboard sampler can keep up to 128 [completed event summaries](RECORDS.md#completed-job-history-in-the-dashboard) with a 4 MiB budget for summaries and keys. It validates the current event bytes on each reuse. Live jobs can [share manager and ancestor checks](MONITOR.md#observing-several-live-jobs) for one snapshot. Each job still needs its own current identity and counter checks. Neither optimization changes stored logs, writer behavior, retention limits or control decisions.
 
 The server retains the latest frame, the last GPU and Orca results, bounded probe baselines and up to 96 events in memory. The browser holds up to 180 frames, including while live chart drawing is deferred. Cached sessions do not generate new observation events. At most 64 jobs are projected, prioritizing running and stopping jobs and then recent history. Host output is capped at 16 GPU rows. Session discovery already limits observations to 64 rows and 1,024 total members. Duplicate session keys are omitted. Truncation is reported. The existing job probe still scans its store before projection, so a large history or a held record lock can delay a frame.
 
-Events are ordered oldest first. IDs are unique within a server run. UTC timestamps identify the observing frame. Job and session status changes, first sightings after startup and session instance changes describe what the probes saw. Local rows take part from 0.9 (see [local session rows](#local-session-rows) for their severities). A failed job listing breaks the comparison. The next successful listing establishes a new baseline without reporting all the recovered jobs as new. Individual process changes do not generate controller events. A disappearance cannot prove an exit.
+Events are ordered oldest first. IDs are unique within a server run. UTC timestamps identify the observing frame. Job and session status changes, first sightings after startup and session instance changes describe what the probes saw. Local rows take part from 0.9 (see [local session rows](#local-session-rows) for their severities). A failed job listing breaks the comparison. The next successful listing establishes a new baseline without reporting all the recovered jobs as new. Individual process changes do not generate controller events. The begin and the end of an [alert](#alerts) are events of kind `alert`. A disappearance cannot prove an exit.
 
 Positive changes in throttled periods or OOM kills require two consecutive live readings with the same boot, cgroup path and device/inode identity, and increasing sample time. Initial totals, resets and final receipts create no counter deltas. A job and its parent slice may both report an increase. This bounded history can miss short-lived activity.

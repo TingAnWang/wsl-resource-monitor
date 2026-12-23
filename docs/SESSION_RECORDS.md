@@ -47,7 +47,7 @@ For example, two jobs lasting four and six seconds with two seconds of overlap c
 
 ## Reading process observations
 
-`first_sample_utc` and `last_sample_utc` locate the saved rows. CPU intervals use monotonic nanoseconds within one boot. The recorder keeps `metrics.interval_start_monotonic_ns` and `metrics.interval_end_monotonic_ns` from the [observation protocol](SESSION_OBSERVATIONS.md). The end must equal the snapshot clock. A first sample can show RSS and process counts while CPU remains unknown.
+`first_sample_utc` and `last_sample_utc` locate the saved rows. CPU intervals use monotonic nanoseconds within one boot. The [state an agent reports about itself](SESSION_OBSERVATIONS.md#the-state-an-agent-reports) is not recorded. The recorder keeps `metrics.interval_start_monotonic_ns` and `metrics.interval_end_monotonic_ns` from the [observation protocol](SESSION_OBSERVATIONS.md). The end must equal the snapshot clock. A first sample can show RSS and process counts while CPU remains unknown.
 
 - Both retained endpoints need a verified local mapping, a supported agent, matching session and instance keys, agent, handle, terminal incarnation, execution host, mapping source, and root PID, start ticks, UID, PID namespace and cgroup identity. The instance digest alone is insufficient. A changed binding starts a separate instance.
 - Both snapshots must explicitly establish complete metadata and census coverage and supply a truncation flag. Each eligible row must cover an inclusive, untruncated tree. Global truncation can result from another tree hitting its member cap. A fully covered row remains usable in that case. Missing or ambiguous mapping evidence prevents attribution.
@@ -104,6 +104,6 @@ For a full or torn log, stop recording in all terminals and preserve the origina
 
 ## Python entry points
 
-`delta_resource.session_records.append_observation(state_dir, snapshot, *, labels=False)` returns the log `Path` on success and raises `ValueError` or `OSError` on refusal. `labels=True` writes to the labelled file. `summarize(state_dir, session_key=None)` returns the JSON-safe `delta-resource/session-report-v1` object. `render_summary(summary)` returns the corresponding text. A read of a missing store creates nothing.
+`wsl_resource.session_records.append_observation(state_dir, snapshot, *, labels=False)` returns the log `Path` on success and raises `ValueError` or `OSError` on refusal. `labels=True` writes to the labelled file. `summarize(state_dir, session_key=None)` returns the JSON-safe `delta-resource/session-report-v1` object. `render_summary(summary)` returns the corresponding text. A read of a missing store creates nothing.
 
 Session reporting covers local Linux evidence only. Provider inference and billing, Windows or external services, GPU quotas, pressure-triggered intervention, checkpoints and automatic agent restarts remain outside its scope.

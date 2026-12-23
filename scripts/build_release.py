@@ -40,6 +40,8 @@ PUBLIC = (
     "docs/VALIDATION.md",
     "examples/agents.toml",
     "tests/test_agent_evidence.py",
+    "tests/test_agent_state.py",
+    "tests/test_alerts.py",
     "tests/test_capabilities.py",
     "tests/test_census_recognised.py",
     "tests/test_controller_locking.py",
@@ -93,8 +95,8 @@ def collect():
     if (project["name"], project["version"], project["readme"]) != (
             "wsl-resource", install.VERSION, "DISTRIBUTION_README.md"):
         raise ValueError("Public package metadata disagrees with the installer")
-    if project.get("scripts") != {"wsl-resource": "delta_resource.cli:main"}:
-        raise ValueError("The public command must invoke delta_resource.cli:main")
+    if project.get("scripts") != {"wsl-resource": "wsl_resource.cli:main"}:
+        raise ValueError("The public command must invoke wsl_resource.cli:main")
     files["README.md"] = files["DISTRIBUTION_README.md"]
     for name, data in files.items():
         if name.endswith(".md"):
